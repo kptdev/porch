@@ -74,7 +74,7 @@ func (r *PackageRevisionReconciler) deleteFromGit(ctx context.Context, pr *porch
 		Namespace: pr.Namespace,
 		Name:      pr.Spec.RepositoryName,
 	}
-	err = r.ContentCache.DeletePackage(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
+	err = r.ContentAccess.DeletePackage(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
 	if repository.IsNotFoundError(err) {
 		// get rid of err to prevent telemetry recording an expected error as an errored operation
 		err = nil
