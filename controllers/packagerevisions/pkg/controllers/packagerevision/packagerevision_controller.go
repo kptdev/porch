@@ -191,7 +191,7 @@ func (r *PackageRevisionReconciler) reconcileLifecycle(ctx context.Context, pr *
 		return ctrl.Result{RequeueAfter: reconciledRetryInterval}, nil
 	}
 
-	if currentLifecycle == desiredLifecycle {
+	if lifecycleMatches(string(currentLifecycle), string(desiredLifecycle)) {
 		statusErr := r.tryUpdateStatus(ctx, pr, content, "", "", readyCondition(pr.Generation, metav1.ConditionTrue, porchv1alpha2.ReasonReady, ""))
 		if statusErr != nil {
 			log.Error(statusErr, "failed to apply status")
@@ -229,12 +229,8 @@ func (r *PackageRevisionReconciler) reconcileLifecycle(ctx context.Context, pr *
 
 	defer measureLifecycleUpdate(ctx, pr, currentLifecycle, desiredLifecycle)(&err)
 
-	// User-created packages have Spec.Source set (Init, CloneFrom, etc).
-	// Discovered packages have nil Source.
-	isUserCreated := pr.Spec.Source != nil
-	// Advance the backend one allowed hop per reconcile (next), passing isUserCreated
-	// so discovered packages skip the git push.
-	updated, err := r.ContentAccess.UpdateLifecycle(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName, next, isUserCreated)
+	// Advance the backend one allowed hop per reconcile (next).
+	updated, err := r.ContentAccess.UpdateLifecycle(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName, next)
 	if err != nil {
 		// Transient git/cache failures (e.g. connection reset) stay Pending and
 		// requeue until they recover or the deadline is hit; genuine failures are
@@ -636,4 +632,12 @@ func (r *PackageRevisionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		log.V(1).Info("PackageRevision controller successfully registered")
 	}
 	return err
+}
+
+// lifecycleMatches reports whether the content's lifecycle already satisfies the desired
+// one. Published and DeletionProposed are not distinguished in the content.
+func lifecycleMatches(current, desired string) bool {
+	return current == desired ||
+		(porchv1alpha2.LifecycleIsPublished(porchv1alpha2.PackageRevisionLifecycle(current)) &&
+			porchv1alpha2.LifecycleIsPublished(porchv1alpha2.PackageRevisionLifecycle(desired)))
 }
