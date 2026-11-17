@@ -30,6 +30,7 @@ import (
 	mockengine "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/engine"
 	mockprrstore "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/prrstore"
 	mockrepo "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/repository"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -62,8 +63,8 @@ func TestUpdateRejectsInvalidPartialQuery(t *testing.T) {
 
 	// then
 	require.Nil(t, result)
-	require.False(t, created)
-	require.True(t, apierrors.IsBadRequest(err))
+	assert.False(t, created)
+	assert.True(t, apierrors.IsBadRequest(err))
 	require.ErrorContains(t, err, "multiple partial values found")
 }
 
@@ -80,8 +81,8 @@ func TestUpdateRequiresNamespace(t *testing.T) {
 
 	// then
 	require.Nil(t, result)
-	require.False(t, created)
-	require.True(t, apierrors.IsBadRequest(err))
+	assert.False(t, created)
+	assert.True(t, apierrors.IsBadRequest(err))
 	require.ErrorContains(t, err, "namespace must be specified")
 }
 
@@ -103,8 +104,8 @@ func TestUpdateReturnsConflictWhenPackageIsLocked(t *testing.T) {
 
 	// then
 	require.Nil(t, result)
-	require.False(t, created)
-	require.True(t, apierrors.IsConflict(err))
+	assert.False(t, created)
+	assert.True(t, apierrors.IsConflict(err))
 	require.ErrorContains(t, err, "already in progress")
 }
 
@@ -123,8 +124,8 @@ func TestUpdateReturnsErrorWhenPackageRevisionNotFound(t *testing.T) {
 
 	// then
 	require.Nil(t, result)
-	require.False(t, created)
-	require.True(t, apierrors.IsNotFound(err))
+	assert.False(t, created)
+	assert.True(t, apierrors.IsNotFound(err))
 }
 
 func TestUpdateReturnsErrorWhenGetResourcesFails(t *testing.T) {
@@ -145,7 +146,7 @@ func TestUpdateReturnsErrorWhenGetResourcesFails(t *testing.T) {
 
 	// then
 	require.Nil(t, result)
-	require.False(t, created)
+	assert.False(t, created)
 	require.ErrorContains(t, err, "read failed")
 }
 
@@ -167,7 +168,7 @@ func TestUpdateReturnsErrorWhenUpdatedObjectFails(t *testing.T) {
 
 	// then
 	require.Nil(t, result)
-	require.False(t, created)
+	assert.False(t, created)
 	require.ErrorContains(t, err, "cannot build updated object")
 }
 
@@ -192,7 +193,7 @@ func TestUpdateReturnsErrorWhenValidationFails(t *testing.T) {
 
 	// then
 	require.Nil(t, result)
-	require.False(t, created)
+	assert.False(t, created)
 	require.ErrorContains(t, err, "validation failed")
 }
 
@@ -214,8 +215,8 @@ func TestUpdateReturnsNotFoundWhenRepositoryIsMissing(t *testing.T) {
 
 	// then
 	require.Nil(t, result)
-	require.False(t, created)
-	require.True(t, apierrors.IsNotFound(err))
+	assert.False(t, created)
+	assert.True(t, apierrors.IsNotFound(err))
 }
 
 func TestUpdateReturnsInternalErrorWhenRepositoryGetFails(t *testing.T) {
@@ -234,8 +235,8 @@ func TestUpdateReturnsInternalErrorWhenRepositoryGetFails(t *testing.T) {
 
 	// then
 	require.Nil(t, result)
-	require.False(t, created)
-	require.True(t, apierrors.IsInternalError(err))
+	assert.False(t, created)
+	assert.True(t, apierrors.IsInternalError(err))
 }
 
 func TestUpdateReturnsInternalErrorWhenEngineUpdateFails(t *testing.T) {
@@ -258,8 +259,8 @@ func TestUpdateReturnsInternalErrorWhenEngineUpdateFails(t *testing.T) {
 
 	// then
 	require.Nil(t, result)
-	require.False(t, created)
-	require.True(t, apierrors.IsInternalError(err))
+	assert.False(t, created)
+	assert.True(t, apierrors.IsInternalError(err))
 	require.ErrorContains(t, err, "engine update failed")
 }
 
@@ -315,8 +316,8 @@ func TestUpdateReturnsInternalErrorWhenMakeResultFails(t *testing.T) {
 
 	// then
 	require.Nil(t, result)
-	require.False(t, created)
-	require.True(t, apierrors.IsInternalError(err))
+	assert.False(t, created)
+	assert.True(t, apierrors.IsInternalError(err))
 	require.ErrorContains(t, err, "result load failed")
 }
 
@@ -346,11 +347,11 @@ func TestUpdateCompleteReplaceReturnsAllResourcesAndRenderStatus(t *testing.T) {
 
 	// then
 	require.NoError(t, err)
-	require.False(t, created)
+	assert.False(t, created)
 	updated, ok := result.(*porchapi.PackageRevisionResources)
-	require.True(t, ok)
-	require.Equal(t, updatedResources.Spec.Resources, updated.Spec.Resources)
-	require.Equal(t, "render warning", updated.Status.RenderStatus.ErrorSummary)
+	assert.True(t, ok)
+	assert.Equal(t, updatedResources.Spec.Resources, updated.Spec.Resources)
+	assert.Equal(t, "render warning", updated.Status.RenderStatus.ErrorSummary)
 }
 
 func TestUpdateConvertsInternalPackageRevisionResources(t *testing.T) {
@@ -377,8 +378,8 @@ func TestUpdateConvertsInternalPackageRevisionResources(t *testing.T) {
 
 	// then
 	require.Nil(t, result)
-	require.False(t, created)
-	require.True(t, apierrors.IsBadRequest(err))
+	assert.False(t, created)
+	assert.True(t, apierrors.IsBadRequest(err))
 	require.ErrorContains(t, err, "could not convert to external type")
 }
 
@@ -402,7 +403,7 @@ func TestUpdateV1Alpha2WritesWithoutRenderAndPatchesAnnotation(t *testing.T) {
 	mockClient.On("Patch", mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything).
 		Run(func(args mock.Arguments) {
 			pr := args.Get(1).(*porchv1alpha2.PackageRevision)
-			require.Equal(t, testPRRResourceVersion, pr.Annotations[porchv1alpha2.AnnotationRenderRequest])
+			assert.Equal(t, testPRRResourceVersion, pr.Annotations[porchv1alpha2.AnnotationRenderRequest])
 		}).Return(nil)
 
 	packagerevisionresources.store = mockPRRStore
@@ -416,10 +417,10 @@ func TestUpdateV1Alpha2WritesWithoutRenderAndPatchesAnnotation(t *testing.T) {
 
 	// then
 	require.NoError(t, err)
-	require.True(t, created) // v1alpha2 path returns created=true
+	assert.True(t, created) // v1alpha2 path returns created=true
 	updated, ok := result.(*porchapi.PackageRevisionResources)
-	require.True(t, ok)
-	require.Equal(t, updatedResources.Spec.Resources, updated.Spec.Resources)
+	assert.True(t, ok)
+	assert.Equal(t, updatedResources.Spec.Resources, updated.Spec.Resources)
 	mockClient.AssertCalled(t, "Patch", mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything)
 }
 
@@ -484,8 +485,8 @@ func TestUpdateV1Alpha2ReturnsInternalErrorWhenEngineUpdateFails(t *testing.T) {
 
 	// then
 	require.Nil(t, result)
-	require.False(t, created)
-	require.True(t, apierrors.IsInternalError(err))
+	assert.False(t, created)
+	assert.True(t, apierrors.IsInternalError(err))
 	require.ErrorContains(t, err, "v1alpha2 write failed")
 }
 
@@ -514,9 +515,9 @@ func TestUpdateV1Alpha2RejectsPushToPublishedPackage(t *testing.T) {
 
 	// then: rejected with Forbidden; no write attempted.
 	require.Nil(t, result)
-	require.False(t, created)
+	assert.False(t, created)
 	require.Error(t, err)
-	require.True(t, apierrors.IsForbidden(err))
+	assert.True(t, apierrors.IsForbidden(err))
 	mockPRRStore.AssertNotCalled(t, "WriteResources", mock.Anything, mock.Anything, mock.Anything)
 }
 
@@ -599,7 +600,7 @@ func TestDiffNewAndChanged(t *testing.T) {
 			got := packagerevisionresources.diffNewAndChanged(tc.old, tc.new)
 
 			// then
-			require.Equal(t, tc.want, got)
+			assert.Equal(t, tc.want, got)
 		})
 	}
 }
@@ -615,7 +616,7 @@ func TestPatchRenderRequestAnnotationSetsAnnotation(t *testing.T) {
 	// then
 	got := &porchv1alpha2.PackageRevision{}
 	require.NoError(t, fakeClient.Get(context.Background(), client.ObjectKey{Namespace: testPRRNamespace, Name: testPRRName}, got))
-	require.Equal(t, testPRRResourceVersion, got.Annotations[porchv1alpha2.AnnotationRenderRequest])
+	assert.Equal(t, testPRRResourceVersion, got.Annotations[porchv1alpha2.AnnotationRenderRequest])
 }
 
 func TestPatchRenderRequestAnnotationPreservesOtherAnnotations(t *testing.T) {
@@ -629,8 +630,8 @@ func TestPatchRenderRequestAnnotationPreservesOtherAnnotations(t *testing.T) {
 	// then
 	got := &porchv1alpha2.PackageRevision{}
 	require.NoError(t, fakeClient.Get(context.Background(), client.ObjectKey{Namespace: testPRRNamespace, Name: testPRRName}, got))
-	require.Equal(t, "me", got.Annotations["keep"])
-	require.Equal(t, testPRRResourceVersion, got.Annotations[porchv1alpha2.AnnotationRenderRequest])
+	assert.Equal(t, "me", got.Annotations["keep"])
+	assert.Equal(t, testPRRResourceVersion, got.Annotations[porchv1alpha2.AnnotationRenderRequest])
 }
 
 func TestPatchRenderRequestAnnotationOverwritesExistingRenderRequest(t *testing.T) {
@@ -644,7 +645,7 @@ func TestPatchRenderRequestAnnotationOverwritesExistingRenderRequest(t *testing.
 	// then
 	got := &porchv1alpha2.PackageRevision{}
 	require.NoError(t, fakeClient.Get(context.Background(), client.ObjectKey{Namespace: testPRRNamespace, Name: testPRRName}, got))
-	require.Equal(t, testPRRResourceVersion, got.Annotations[porchv1alpha2.AnnotationRenderRequest])
+	assert.Equal(t, testPRRResourceVersion, got.Annotations[porchv1alpha2.AnnotationRenderRequest])
 }
 
 func TestPatchRenderRequestAnnotationIgnoresMissingPackageRevision(t *testing.T) {
@@ -657,7 +658,7 @@ func TestPatchRenderRequestAnnotationIgnoresMissingPackageRevision(t *testing.T)
 	// then
 	list := &porchv1alpha2.PackageRevisionList{}
 	require.NoError(t, fakeClient.List(context.Background(), list))
-	require.Empty(t, list.Items)
+	assert.Empty(t, list.Items)
 }
 
 func TestPatchRenderRequestAnnotationIgnoresPatchFailure(t *testing.T) {
