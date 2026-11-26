@@ -17,6 +17,7 @@ package cachetypes
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -81,6 +82,10 @@ type PRRStore = prrstore.PRRStore
 type CacheWithPRR interface {
 	SetPRRStore(prrStore PRRStore)
 }
+
+// ErrUpstreamReferencesIncomplete means not every possible dependent could be checked. The
+// references returned with it are the ones confirmed.
+var ErrUpstreamReferencesIncomplete = errors.New("too many Kptfiles mention the upstream to check them all")
 
 // DownstreamReference is a package revision that uses an upstream.
 type DownstreamReference struct {
