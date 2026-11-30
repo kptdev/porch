@@ -168,13 +168,6 @@ func firstConflict(items []configapi.Repository, attempted *configapi.Repository
 	return nil
 }
 
-// NormalizeURL converts a repository URL to a comparable format by replacing
-// protocol separators and path characters with dashes.
-func NormalizeURL(url string) string {
-	replace := strings.NewReplacer("://", "---", ":", "-", "/", "-")
-	return replace.Replace(url)
-}
-
 // IsConflict checks whether two repositories conflict based on their git location.
 // Conflict rules:
 //  1. Same URL, branch, and directory in the same namespace
@@ -188,8 +181,12 @@ func IsConflict(existing, attempted *configapi.Repository) bool {
 		return false
 	}
 
-	existingURL := NormalizeURL(existing.Spec.Git.Repo)
-	attemptedURL := NormalizeURL(attempted.Spec.Git.Repo)
+	// URLs are compared exactly. Each distinct URL gets its own git cache directory,
+	// so URLs that only look alike (for example .../a/b.git and .../a-b.git) are
+	// different repositories and do not conflict. This also matches the exact-match
+	// field selector used to find candidates.
+	existingURL := existing.Spec.Git.Repo
+	attemptedURL := attempted.Spec.Git.Repo
 
 	existingDir := strings.Trim(existing.Spec.Git.Directory, "/")
 	attemptedDir := strings.Trim(attempted.Spec.Git.Directory, "/")

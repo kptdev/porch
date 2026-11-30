@@ -30,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
 
@@ -202,24 +203,6 @@ func TestHandleUpdateWithConflict(t *testing.T) {
 	resp := validator.Handle(context.Background(), req)
 	assert.False(t, resp.Allowed)
 	assert.Contains(t, resp.Result.Message, "conflict")
-}
-
-// TestNormalizeURL tests URL normalization.
-func TestNormalizeURL(t *testing.T) {
-	tests := []struct {
-		input    string
-		expected string
-	}{
-		{"http://172.18.255.200:3000/porch/myrepo.git", "http---172.18.255.200-3000-porch-myrepo.git"},
-		{"https://github.com/org/repo.git", "https---github.com-org-repo.git"},
-		{"ssh://git@host.com:2222/repo.git", "ssh---git@host.com-2222-repo.git"},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.input, func(t *testing.T) {
-			assert.Equal(t, tc.expected, NormalizeURL(tc.input))
-		})
-	}
 }
 
 // TestIsNestedConflict tests nested directory detection.
@@ -620,28 +603,6 @@ func TestDeleteOperation(t *testing.T) {
 	resp := validator.Handle(context.Background(), req)
 	assert.True(t, resp.Allowed)
 	assert.Contains(t, resp.Result.Message, "validated successfully")
-}
-
-// TestNormalizeURLVariants tests URL normalization with various formats
-func TestNormalizeURLVariants(t *testing.T) {
-	tests := []struct {
-		input    string
-		expected string
-	}{
-		{"http://example.com/repo.git", "http---example.com-repo.git"},
-		{"https://github.com:443/org/repo.git", "https---github.com-443-org-repo.git"},
-		{"ssh://git@host.com:2222/repo.git", "ssh---git@host.com-2222-repo.git"},
-		{"git@github.com:org/repo.git", "git@github.com-org-repo.git"},
-		{"http://localhost:8080/path/to/repo.git", "http---localhost-8080-path-to-repo.git"},
-		{"file:///local/path/repo.git", "file----local-path-repo.git"},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.input, func(t *testing.T) {
-			result := NormalizeURL(tc.input)
-			assert.Equal(t, tc.expected, result)
-		})
-	}
 }
 
 // TestBranchHandling tests that different branches don't conflict
@@ -1143,6 +1104,84 @@ func TestFieldSelectorFallbackListErrorOnLaterPage(t *testing.T) {
 
 	assert.False(t, resp.Allowed)
 	assert.Contains(t, resp.Result.Message, "could not list repositories")
+}
+
+// newSelectorClient returns a fake client that applies the spec.git.repo and
+// spec.git.branch field selectors, like an API server serving the Repository CRD's
+// selectableFields. Unlike a mock, it really filters the list by the selector.
+func newSelectorClient(objs ...client.Object) client.Reader {
+	index := func(get func(*configapi.GitRepository) string) client.IndexerFunc {
+		return func(o client.Object) []string {
+			repo := o.(*configapi.Repository)
+			if repo.Spec.Git == nil {
+				return nil
+			}
+			return []string{get(repo.Spec.Git)}
+		}
+	}
+	return fake.NewClientBuilder().
+		WithScheme(newScheme()).
+		WithIndex(&configapi.Repository{}, "spec.git.repo", index(func(g *configapi.GitRepository) string { return g.Repo })).
+		WithIndex(&configapi.Repository{}, "spec.git.branch", index(func(g *configapi.GitRepository) string { return g.Branch })).
+		WithObjects(objs...).
+		Build()
+}
+
+// TestConflictCheckWithFieldSelectors runs the conflict check with the field selectors
+// applied. URLs are compared exactly, so URLs that only look alike are different
+// repositories (each gets its own git cache directory) and do not conflict.
+func TestConflictCheckWithFieldSelectors(t *testing.T) {
+	tests := []struct {
+		name        string
+		existing    *configapi.Repository
+		attempted   *configapi.Repository
+		wantAllowed bool
+	}{
+		{
+			name:        "same URL, branch and directory is denied",
+			existing:    makeRepo("existing", "ns1", "https://git.example/a/b.git", "dir1", "main"),
+			attempted:   makeRepo("new", "ns1", "https://git.example/a/b.git", "dir1", "main"),
+			wantAllowed: false,
+		},
+		{
+			name:        "same URL with a nested directory is denied",
+			existing:    makeRepo("existing", "ns1", "https://git.example/a/b.git", "dir1", "main"),
+			attempted:   makeRepo("new", "ns1", "https://git.example/a/b.git", "dir1/sub", "main"),
+			wantAllowed: false,
+		},
+		{
+			name:        "slash and dash URLs are different repositories",
+			existing:    makeRepo("existing", "ns1", "https://git.example/a-b.git", "dir1", "main"),
+			attempted:   makeRepo("new", "ns1", "https://git.example/a/b.git", "dir1", "main"),
+			wantAllowed: true,
+		},
+		{
+			name:        "port and path segment URLs are different repositories",
+			existing:    makeRepo("existing", "ns1", "http://host:3000/x.git", "dir1", "main"),
+			attempted:   makeRepo("new", "ns1", "http://host/3000/x.git", "dir1", "main"),
+			wantAllowed: true,
+		},
+		{
+			name:        "same URL on another branch is allowed",
+			existing:    makeRepo("existing", "ns1", "https://git.example/a/b.git", "dir1", "dev"),
+			attempted:   makeRepo("new", "ns1", "https://git.example/a/b.git", "dir1", "main"),
+			wantAllowed: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			validator := NewRepositoryValidator(newSelectorClient(tt.existing))
+			resp := validator.Handle(context.Background(), admission.Request{
+				AdmissionRequest: admissionv1.AdmissionRequest{
+					Operation: admissionv1.Create,
+					Object:    runtime.RawExtension{Raw: marshalRepo(t, tt.attempted)},
+					Namespace: tt.attempted.Namespace,
+				},
+			})
+			assert.Equal(t, tt.wantAllowed, resp.Allowed, "response: %v", resp.Result)
+		})
+	}
 }
 
 // TestMatchConditionsOnCreateOperation verifies webhook validates on CREATE operations
