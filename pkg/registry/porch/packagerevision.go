@@ -435,27 +435,55 @@ const maxBlockersListed = 20
 
 // checkIfUpstreamIsReferenced refuses deletion while dependents exist, and names them. Fails closed.
 func (r *packageCommon) checkIfUpstreamIsReferenced(ctx context.Context, apiPkgRev *porchapi.PackageRevision) error {
-	klog.Infof("[API] Checking if upstream PackageRevision is referenced: %s", apiPkgRev.Name)
+	klog.V(3).InfoS("[API] Checking if upstream PackageRevision is referenced", pctx.LogMetadataFrom(ctx)...)
 	ns, _ := genericapirequest.NamespaceFrom(ctx)
 	// One extra, to detect truncation.
 	refs, err := r.cad.FindAllUpstreamReferencesInRepositories(ctx, ns, apiPkgRev.Name, maxBlockersListed+1)
 	if errors.Is(err, cachetypes.ErrUpstreamReferencesIncomplete) {
-		klog.Warningf("[API] Upstream references of PackageRevision %s could not all be checked", apiPkgRev.Name)
+		klog.InfoS("[API] Upstream references of PackageRevision could not all be checked",
+			pctx.LogMetadataFromWithExtras(ctx, blockerLogFields(refs)...)...)
 		return apierrors.NewForbidden(porchapi.Resource("packagerevisions"), apiPkgRev.Name,
 			errors.New(incompleteMessage(ns, refs)))
 	}
 	if err != nil {
-		klog.Warningf("[API] Failed to check if upstream is referenced for PackageRevision %s: %v", apiPkgRev.Name, err)
+		klog.ErrorS(err, "[API] Failed to check if upstream is referenced for PackageRevision", pctx.LogMetadataFrom(ctx)...)
 		return apierrors.NewInternalError(fmt.Errorf("cannot verify upstream references (retry later): %w", err))
 	}
 	if len(refs) == 0 {
-		klog.Infof("[API] PackageRevision %s is not referenced as upstream", apiPkgRev.Name)
+		klog.V(3).InfoS("[API] PackageRevision is not referenced as upstream", pctx.LogMetadataFrom(ctx)...)
 		return nil
 	}
 
-	klog.Infof("[API] PackageRevision %s is referenced as upstream by %d package revision(s)", apiPkgRev.Name, len(refs))
+	klog.InfoS("[API] PackageRevision is referenced as upstream",
+		pctx.LogMetadataFromWithExtras(ctx, blockerLogFields(refs)...)...)
 	return apierrors.NewForbidden(porchapi.Resource("packagerevisions"), apiPkgRev.Name,
 		errors.New(blockedMessage(ns, refs)))
+}
+
+// maxBlockersLogged caps how many dependents are named in a log line. It is lower than
+// maxBlockersListed because the full list is already returned to the client.
+const maxBlockersLogged = 5
+
+// blockerLogFields returns key/value pairs for logging: the dependents found (capped
+// at maxBlockersLogged names) and, when names were left out, how many were omitted.
+func blockerLogFields(refs []cachetypes.DownstreamReference) []any {
+	shown := refs
+	if len(shown) > maxBlockersLogged {
+		shown = shown[:maxBlockersLogged]
+	}
+	names := make([]string, 0, len(shown))
+	for _, ref := range shown {
+		name := ref.Name
+		if ref.Subpackage != "" {
+			name += " (subpackage " + ref.Subpackage + ")"
+		}
+		names = append(names, name)
+	}
+	fields := []any{"referencedBy", len(refs), "blockers", names}
+	if omitted := len(refs) - len(shown); omitted > 0 {
+		fields = append(fields, "blockersOmitted", omitted)
+	}
+	return fields
 }
 
 // incompleteMessage refuses a deletion whose dependents could not all be checked.
