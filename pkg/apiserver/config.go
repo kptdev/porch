@@ -110,11 +110,7 @@ type ExtraConfig struct {
 
 	ProbePort int
 
-	RenderWorkerNum            int
-	RenderWorkQueueSize        int
-	LargePackageThresholdBytes int64
-	MaxConcurrentLargeRenders  int
-	AsyncRendering             bool
+	RenderOptions configtypes.RenderOptions
 }
 
 // Config defines the config for the apiserver
@@ -455,10 +451,10 @@ func (c *completedConfig) New(ctx context.Context) (manager.Manager, *PorchServe
 
 	// make configurable the workQueue channel buffer size
 	rendersheduler := renderscheduler.NewRenderScheduler(
-		renderscheduler.WithWorkQueueSize(c.ExtraConfig.RenderWorkQueueSize),
-		renderscheduler.WithWorkerNum(c.ExtraConfig.RenderWorkerNum),
-		renderscheduler.WithLargePackageThreshold(c.ExtraConfig.LargePackageThresholdBytes),
-		renderscheduler.WithMaxConcurrentLargeRenders(c.ExtraConfig.MaxConcurrentLargeRenders),
+		renderscheduler.WithWorkQueueSize(c.ExtraConfig.RenderOptions.RenderWorkQueueSize),
+		renderscheduler.WithWorkerNum(c.ExtraConfig.RenderOptions.RenderWorkerNum),
+		renderscheduler.WithLargePackageThreshold(c.ExtraConfig.RenderOptions.LargePackageThresholdBytes),
+		renderscheduler.WithMaxConcurrentLargeRenders(c.ExtraConfig.RenderOptions.MaxConcurrentLargeRenders),
 	)
 
 	var cacheImpl cachetypes.Cache
@@ -497,7 +493,7 @@ func (c *completedConfig) New(ctx context.Context) (manager.Manager, *PorchServe
 	cad, err := c.deps.newEngine(
 		engine.WithCache(cacheImpl),
 		engine.WithRenderScheduler(rendersheduler),
-		engine.WithAsyncRendering(c.ExtraConfig.AsyncRendering),
+		engine.WithAsyncRendering(c.ExtraConfig.RenderOptions.AsyncRendering),
 		engine.WithLifecyclePolicy(c.ExtraConfig.Global.LifecyclePolicy),
 		engine.WithBuiltinFunctionRuntime(c.ExtraConfig.FunctionStore),
 		engine.WithGRPCFunctionRuntime(c.ExtraConfig.GRPCRuntimeOptions, c.ExtraConfig.FunctionStore),
@@ -541,7 +537,7 @@ func (c *completedConfig) New(ctx context.Context) (manager.Manager, *PorchServe
 		return nil, nil, fmt.Errorf("failed to register PorchServer instance to manager: %w", err)
 	}
 
-	if c.ExtraConfig.AsyncRendering {
+	if c.ExtraConfig.RenderOptions.AsyncRendering {
 		if err = mgr.Add(rendersheduler); err != nil {
 			return nil, nil, fmt.Errorf("failed to register RenderScheduler to manager: %w", err)
 		}

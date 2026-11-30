@@ -141,7 +141,7 @@ func NewCommandStartPorchServer(ctx context.Context, defaults *PorchServerOption
 }
 
 // Validate validates PorchServerOptions
-func (o PorchServerOptions) Validate() error {
+func (o *PorchServerOptions) Validate() error {
 	errors := []error{}
 	errors = append(errors, o.RecommendedOptions.Validate()...)
 
@@ -347,16 +347,12 @@ func (o *PorchServerOptions) buildExtraConfig() apiserver.ExtraConfig {
 			DbPushDraftsToGit:          o.Server.DbPushDraftsToGit,
 			AsyncRendering:             o.Server.AsyncRendering,
 		},
-		RenderWorkerNum:            o.Server.RenderWorkerNum,
-		RenderWorkQueueSize:        o.Server.RenderWorkQueueSize,
-		LargePackageThresholdBytes: o.Server.LargePackageThresholdBytes,
-		MaxConcurrentLargeRenders:  o.Server.MaxConcurrentLargeRenders,
-		AsyncRendering:             o.Server.AsyncRendering,
-		PodNameSpace:               o.Server.PodNamespace,
-		PodEvaluatorOptions:        podEval,
-		Global:                     o.Global,
-		ProbePort:                  o.Server.ProbePort,
-		HAOptions:                  o.Server.HA,
+		RenderOptions:       o.Server.RenderOptions,
+		PodNameSpace:        o.Server.PodNamespace,
+		PodEvaluatorOptions: podEval,
+		Global:              o.Global,
+		ProbePort:           o.Server.ProbePort,
+		HAOptions:           o.Server.HA,
 	}
 }
 
@@ -375,7 +371,7 @@ func (o *PorchServerOptions) LogConfig() {
 }
 
 // RunPorchServer starts a new PorchServer given PorchServerOptions
-func (o PorchServerOptions) RunPorchServer(ctx context.Context) error {
+func (o *PorchServerOptions) RunPorchServer(ctx context.Context) error {
 	config, err := o.Config()
 	if err != nil {
 		return err

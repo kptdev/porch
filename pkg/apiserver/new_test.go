@@ -106,8 +106,7 @@ func TestNewRegistersRenderSchedulerWhenAsyncRendering(t *testing.T) {
 		CoreAPIKubeconfigPath: kubeconfig,
 		HAOptions:             configtypes.HAConfig{LeaderElection: true},
 		CacheOptions:          cachetypes.CacheOptions{CacheType: cachetypes.CRCacheType},
-		AsyncRendering:        true,
-		RenderWorkerNum:       1,
+		RenderOptions:         configtypes.RenderOptions{AsyncRendering: true, RenderWorkerNum: 1},
 	})
 
 	fakeCache := mockcachetypes.NewMockCache(t)

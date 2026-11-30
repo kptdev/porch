@@ -26,7 +26,8 @@ import (
 
 // Decimal units are powers of 1000.
 const (
-	KB DataSize = 1000
+	B  DataSize = 1
+	KB          = B * 1000
 	MB          = KB * 1000
 	GB          = MB * 1000
 )
@@ -41,8 +42,8 @@ const (
 // units maps the unit names accepted by parse to their size in bytes.
 // Names without an "i" are decimal. Names with an "i" are binary.
 var units = map[string]DataSize{
-	"":    1,
-	"B":   1,
+	"":    B,
+	"B":   B,
 	"K":   KB,
 	"KB":  KB,
 	"KI":  KiB,

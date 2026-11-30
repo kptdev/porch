@@ -272,7 +272,7 @@ func TestAsyncRenderingFlagParsing(t *testing.T) {
 	assert.True(t, opts.Server.AsyncRendering)
 
 	extra := opts.buildExtraConfig()
-	assert.True(t, extra.AsyncRendering)
+	assert.True(t, extra.RenderOptions.AsyncRendering)
 	assert.True(t, extra.CacheOptions.AsyncRendering)
 }
 
@@ -430,7 +430,7 @@ func TestBuildExtraConfig(t *testing.T) {
 	assert.Equal(t, "example.com/", extra.Global.DefaultImagePrefix)
 	assert.True(t, extra.HAOptions.LeaderElection)
 	assert.Equal(t, 15*time.Second, extra.HAOptions.LeaseDuration.Duration)
-	assert.False(t, extra.AsyncRendering)
+	assert.False(t, extra.RenderOptions.AsyncRendering)
 	assert.False(t, extra.CacheOptions.AsyncRendering)
 }
 
