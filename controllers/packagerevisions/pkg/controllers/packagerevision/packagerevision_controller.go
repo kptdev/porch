@@ -304,8 +304,7 @@ func (r *PackageRevisionReconciler) lifecycleMatchesCache(ctx context.Context, p
 	var err error
 	defer measurePkgRevGet(ctx, pr)(&err)
 
-	var content repository.PackageContent
-	content, err = r.ContentCache.GetPackageContent(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
+	content, err := r.ContentCache.GetPackageContent(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
 	if err != nil {
 		return false
 	}

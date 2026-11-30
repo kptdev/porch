@@ -20,7 +20,6 @@ import (
 
 	"github.com/kptdev/porch/api/porch/key"
 	porchapi "github.com/kptdev/porch/api/porch/v1alpha1"
-	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
 	"github.com/kptdev/porch/internal/telemetry"
 	"github.com/kptdev/porch/pkg/repository"
 	pctx "github.com/kptdev/porch/pkg/util/context"
@@ -93,8 +92,7 @@ func (r *packageRevisions) List(ctx context.Context, options *metainternalversio
 		},
 	}
 
-	var filter *repository.ListPackageRevisionFilter
-	filter, err = parsePackageRevisionFieldSelector(options, ns)
+	filter, err := parsePackageRevisionFieldSelector(options, ns)
 	if err != nil {
 		return nil, WrapIfNotApiError(err)
 	}
@@ -201,8 +199,7 @@ func (r *packageRevisions) Create(ctx context.Context, runtimeObject runtime.Obj
 	}.K8SName()
 	ctx = pctx.WithPackageRevision(ctx, prName)
 
-	var repositoryObj *configapi.Repository
-	repositoryObj, err = r.getRepositoryObj(ctx, types.NamespacedName{Name: repositoryName, Namespace: ns})
+	repositoryObj, err := r.getRepositoryObj(ctx, types.NamespacedName{Name: repositoryName, Namespace: ns})
 	if err != nil {
 		return nil, err
 	}
@@ -245,14 +242,12 @@ func (r *packageRevisions) Create(ctx context.Context, runtimeObject runtime.Obj
 	}
 	defer pkgMutex.Unlock()
 
-	var createdRepoPkgRev repository.PackageRevision
-	createdRepoPkgRev, err = r.cad.CreatePackageRevision(ctx, repositoryObj, newApiPkgRev, parentPackage)
+	createdRepoPkgRev, err := r.cad.CreatePackageRevision(ctx, repositoryObj, newApiPkgRev, parentPackage)
 	if err != nil {
 		return nil, WrapIfNotApiError(err)
 	}
 
-	var createdApiPkgRev *porchapi.PackageRevision
-	createdApiPkgRev, err = createdRepoPkgRev.GetPackageRevision(ctx)
+	createdApiPkgRev, err := createdRepoPkgRev.GetPackageRevision(ctx)
 	if err != nil {
 		return nil, WrapIfNotApiError(err)
 	}

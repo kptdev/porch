@@ -94,8 +94,7 @@ func (r *packageRevisionResources) List(ctx context.Context, options *metaintern
 
 	ns, _ := genericapirequest.NamespaceFrom(ctx)
 
-	var filter *repository.ListPackageRevisionFilter
-	filter, err = parsePackageRevisionResourcesFieldSelector(options, ns)
+	filter, err := parsePackageRevisionResourcesFieldSelector(options, ns)
 	if err != nil {
 		return nil, WrapIfNotApiError(err)
 	}
@@ -179,11 +178,7 @@ func (r *packageRevisionResources) Update(ctx context.Context, pkgRevK8sName str
 	)
 	defer measurePkgRevResourcesUpdate(ctx, pkgRevK8sName, &oldRepoPkgRev)(&err)
 
-	var (
-		parsedName       string
-		resourceSelector selector.PRRUpdate
-	)
-	parsedName, resourceSelector, err = selector.ParsePRRUpdate(pkgRevK8sName)
+	parsedName, resourceSelector, err := selector.ParsePRRUpdate(pkgRevK8sName)
 	if err != nil {
 		return nil, false, apierrors.NewBadRequest(err.Error())
 	}
@@ -227,8 +222,8 @@ func (r *packageRevisionResources) Update(ctx context.Context, pkgRevK8sName str
 		return nil, false, err
 	}
 
-	var newRuntimeObj runtime.Object
-	if newRuntimeObj, err = objInfo.UpdatedObject(ctx, oldApiPkgRevResources); err != nil {
+	newRuntimeObj, err := objInfo.UpdatedObject(ctx, oldApiPkgRevResources)
+	if err != nil {
 		klog.Infof("update failed to construct UpdatedObject: %v", err)
 		return nil, false, err
 	}
@@ -253,8 +248,7 @@ func (r *packageRevisionResources) Update(ctx context.Context, pkgRevK8sName str
 	}
 	klog.InfoS("[API] Update operation started for PackageRevisionResources", pctx.LogMetadataFrom(ctx)...)
 
-	var prKey key.PackageRevisionKey
-	prKey, err = key.PkgRevK8sName2Key(namespace, parsedName)
+	prKey, err := key.PkgRevK8sName2Key(namespace, parsedName)
 	if err != nil {
 		return nil, false, err
 	}

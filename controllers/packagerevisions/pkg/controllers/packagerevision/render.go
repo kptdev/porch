@@ -200,8 +200,7 @@ func (r *PackageRevisionReconciler) executeRender(ctx context.Context, pr *porch
 	var err error
 	defer measurePkgRevResourcesUpdate(ctx, pr)(&err)
 
-	var resources map[string]string
-	resources, err = r.readPackageResources(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
+	resources, err := r.readPackageResources(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
 	if err != nil {
 		// Transient cache/git errors: requeue and retry. Non-transient errors are terminal.
 		if result := r.requeueOrFailRender(ctx, pr, err, "read resources for render"); result != nil {
@@ -223,8 +222,8 @@ func (r *PackageRevisionReconciler) executeRender(ctx context.Context, pr *porch
 	}
 
 	requested := pr.Annotations[porchv1alpha2.AnnotationRenderRequest]
-	var stale *ctrl.Result
-	if stale, err = r.checkRenderStale(ctx, pr, requested); err != nil {
+	stale, err := r.checkRenderStale(ctx, pr, requested)
+	if err != nil {
 		return nil, err
 	} else if stale != nil {
 		return stale, nil
@@ -417,11 +416,13 @@ func (r *PackageRevisionReconciler) verifyResourcesAvailable(ctx context.Context
 			case <-time.After(retryDelays[attempt]):
 				// Delay completed, continue to next attempt
 			case <-ctx.Done():
-				return nil, fmt.Errorf("context canceled during resource verification: %w", ctx.Err())
+				err = fmt.Errorf("context canceled during resource verification: %w", ctx.Err())
+				return nil, err
 			}
 		}
 
-		content, err := r.ContentCache.GetPackageContent(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
+		var content repository.PackageContent
+		content, err = r.ContentCache.GetPackageContent(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
 		if err != nil {
 			if attempt < maxRetries {
 				log.V(2).Info("package not accessible in cache, retrying", "attempt", attempt+1, "error", err)
@@ -437,18 +438,21 @@ func (r *PackageRevisionReconciler) verifyResourcesAvailable(ctx context.Context
 		}
 
 		// Load and return full resources
-		resources, err := content.GetResourceContents(ctx)
+		var resources map[string]string
+		resources, err = content.GetResourceContents(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("failed to load resources after verification: %w", err)
 		}
 
 		if len(resources) == 0 {
-			return nil, fmt.Errorf("no resources found after render - package is empty after rendering")
+			err = fmt.Errorf("no resources found after render - package is empty after rendering")
+			return nil, err
 		}
 
 		return resources, nil
 	}
 
 	// Should not reach here
-	return nil, fmt.Errorf("verification loop exited unexpectedly")
+	err = fmt.Errorf("verification loop exited unexpectedly")
+	return nil, err
 }

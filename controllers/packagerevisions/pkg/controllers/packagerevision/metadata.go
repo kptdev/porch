@@ -20,7 +20,6 @@ import (
 
 	kptfilev1 "github.com/kptdev/kpt/api/kptfile/v1"
 	"github.com/kptdev/porch/api/porch/key"
-	"github.com/kptdev/porch/pkg/repository"
 
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -81,24 +80,21 @@ func (r *PackageRevisionReconciler) readAndParseKptfile(ctx context.Context, rep
 	log := log.FromContext(ctx)
 
 	var err error
-	var content repository.PackageContent
 	defer measurePkgRevResourcesGet(ctx, pr)(&err)
 
-	content, err = r.ContentCache.GetPackageContent(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
+	content, err := r.ContentCache.GetPackageContent(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
 	if err != nil {
 		log.Error(err, "failed to get package content")
 		return nil, kptfilev1.KptFile{}, err
 	}
 
-	var resources map[string]string
-	resources, err = content.GetResourceContents(ctx)
+	resources, err := content.GetResourceContents(ctx)
 	if err != nil {
 		log.Error(err, "failed to read resources")
 		return nil, kptfilev1.KptFile{}, err
 	}
 
-	var kf kptfilev1.KptFile
-	kf, err = kptfileFromResources(resources)
+	kf, err := kptfileFromResources(resources)
 	if err != nil {
 		log.Error(err, "failed to parse Kptfile")
 		return nil, kptfilev1.KptFile{}, err
@@ -126,8 +122,7 @@ func (r *PackageRevisionReconciler) applyAndWriteMetadata(ctx context.Context, r
 	defer measurePkgRevResourcesUpdate(ctx, pr)(&err)
 
 	// Create draft and write updated resources.
-	var draft repository.PackageRevisionDraftSlim
-	draft, err = r.ContentCache.CreateDraftFromExisting(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
+	draft, err := r.ContentCache.CreateDraftFromExisting(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
 	if err != nil {
 		log.Error(err, "failed to create draft")
 		return false, err
