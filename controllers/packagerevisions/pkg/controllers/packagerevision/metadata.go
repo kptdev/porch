@@ -79,6 +79,9 @@ func (r *PackageRevisionReconciler) reconcilePackageMetadata(ctx context.Context
 func (r *PackageRevisionReconciler) readAndParseKptfile(ctx context.Context, repoKey key.RepositoryKey, pr *porchv1alpha2.PackageRevision) (map[string]string, kptfilev1.KptFile, error) {
 	log := log.FromContext(ctx)
 
+	var err error
+	defer measurePkgRevResourcesGet(ctx, pr)(&err)
+
 	content, err := r.ContentCache.GetPackageContent(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
 	if err != nil {
 		log.Error(err, "failed to get package content")
@@ -116,6 +119,8 @@ func (r *PackageRevisionReconciler) applyAndWriteMetadata(ctx context.Context, r
 		return false, err
 	}
 
+	defer measurePkgRevResourcesUpdate(ctx, pr)(&err)
+
 	// Create draft and write updated resources.
 	draft, err := r.ContentCache.CreateDraftFromExisting(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
 	if err != nil {
@@ -126,12 +131,12 @@ func (r *PackageRevisionReconciler) applyAndWriteMetadata(ctx context.Context, r
 	// UpdateResources is a full replace — include all files to avoid data loss.
 	resources["Kptfile"] = string(updatedKfBytes)
 	log.Info("metadata sync writing resources", "resourceCount", len(resources))
-	if err := draft.UpdateResources(ctx, resources, "metadata-sync"); err != nil {
+	if err = draft.UpdateResources(ctx, resources, "metadata-sync"); err != nil {
 		log.Error(err, "failed to write resources")
 		return false, err
 	}
 
-	if err := r.ContentCache.CloseDraft(ctx, repoKey, draft, 0); err != nil {
+	if err = r.ContentCache.CloseDraft(ctx, repoKey, draft, 0); err != nil {
 		log.Error(err, "failed to close draft")
 		return false, err
 	}

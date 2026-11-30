@@ -22,10 +22,16 @@ import (
 
 	"github.com/kptdev/porch/api/porch/key"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
+	"github.com/kptdev/porch/internal/telemetry"
 	mockclient "github.com/kptdev/porch/test/mockery/mocks/external/sigs.k8s.io/controller-runtime/pkg/client"
 	mockrepository "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/repository"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 )
@@ -797,4 +803,159 @@ func TestVerifyResourcesAvailable_FinalRetrySucceeds(t *testing.T) {
 
 	assert.NoError(t, err)
 	assert.Equal(t, expectedResources, resources)
+}
+
+// The deferred recorder in verifyResourcesAvailable reads a local err variable, and the function
+// has unnamed results, so every failing return has to leave that variable set. These tests
+// check that the outcome telemetry records always agrees with the error the function returns.
+func TestVerifyResourcesAvailable_RecordsOutcome(t *testing.T) {
+	const operation = "GetPackageRevisionResources"
+
+	forAnyContext := func(cache *mockrepository.MockContentCache) *mockrepository.MockContentCache_GetPackageContent_Call {
+		return cache.EXPECT().GetPackageContent(mock.Anything, key.RepositoryKey{}, "test-pkg", "v1")
+	}
+
+	tests := []struct {
+		name      string
+		cancelled bool // run with an already-cancelled context
+		wantErr   bool
+		setup     func(cache *mockrepository.MockContentCache, content *mockrepository.MockPackageContent)
+	}{
+		{
+			name: "success on the first attempt",
+			setup: func(cache *mockrepository.MockContentCache, content *mockrepository.MockPackageContent) {
+				forAnyContext(cache).Return(content, nil).Once()
+				content.EXPECT().GetResourceContents(mock.Anything).Return(map[string]string{"Kptfile": "x"}, nil).Once()
+			},
+		},
+		{
+			// The failed first attempt must not leave its error behind once a retry succeeds.
+			name: "success after a failed attempt",
+			setup: func(cache *mockrepository.MockContentCache, content *mockrepository.MockPackageContent) {
+				forAnyContext(cache).Return(nil, errors.New("cache miss")).Once()
+				forAnyContext(cache).Return(content, nil).Once()
+				content.EXPECT().GetResourceContents(mock.Anything).Return(map[string]string{"Kptfile": "x"}, nil).Once()
+			},
+		},
+		{
+			name:    "package not accessible on any attempt",
+			wantErr: true,
+			setup: func(cache *mockrepository.MockContentCache, _ *mockrepository.MockPackageContent) {
+				forAnyContext(cache).Return(nil, errors.New("cache unavailable")).Times(3)
+			},
+		},
+		{
+			// Regression: err was shadowed in the loop body, so this was recorded as a success.
+			name:    "resources cannot be read",
+			wantErr: true,
+			setup: func(cache *mockrepository.MockContentCache, content *mockrepository.MockPackageContent) {
+				forAnyContext(cache).Return(content, nil).Once()
+				content.EXPECT().GetResourceContents(mock.Anything).Return(nil, errors.New("failed to read resources")).Once()
+			},
+		},
+		{
+			// Regression: the error was created without being assigned to err, so this was
+			// recorded as a success.
+			name:    "package has no resources",
+			wantErr: true,
+			setup: func(cache *mockrepository.MockContentCache, content *mockrepository.MockPackageContent) {
+				forAnyContext(cache).Return(content, nil).Once()
+				content.EXPECT().GetResourceContents(mock.Anything).Return(map[string]string{}, nil).Once()
+			},
+		},
+		{
+			// The first attempt fails, then the wait before the retry observes the cancelled context.
+			name:      "context cancelled while waiting to retry",
+			cancelled: true,
+			wantErr:   true,
+			setup: func(cache *mockrepository.MockContentCache, _ *mockrepository.MockPackageContent) {
+				forAnyContext(cache).Return(nil, errors.New("cache miss")).Once()
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reader := setupMetricsReader(t)
+
+			cache := mockrepository.NewMockContentCache(t)
+			content := mockrepository.NewMockPackageContent(t)
+			tt.setup(cache, content)
+
+			ctx := context.Background()
+			if tt.cancelled {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			}
+
+			r := &PackageRevisionReconciler{ContentCache: cache}
+			pr := &porchv1alpha2.PackageRevision{
+				Spec: porchv1alpha2.PackageRevisionSpec{PackageName: "test-pkg", WorkspaceName: "v1"},
+			}
+
+			_, err := r.verifyResourcesAvailable(ctx, key.RepositoryKey{}, pr)
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+
+			want := map[string]uint64{"success": 1}
+			if tt.wantErr {
+				want = map[string]uint64{"error": 1}
+			}
+			assert.Equal(t, want, recordedOutcomes(t, reader, operation),
+				"exactly one observation, with an outcome that matches the returned error")
+		})
+	}
+}
+
+// setupMetricsReader installs a manual OTel reader as the global meter provider and creates
+// the Porch instruments on it, so what the code under test records can be read back.
+func setupMetricsReader(t *testing.T) *sdkmetric.ManualReader {
+	t.Helper()
+
+	previous := otel.GetMeterProvider()
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	otel.SetMeterProvider(mp)
+	t.Cleanup(func() {
+		otel.SetMeterProvider(previous)
+		_ = mp.Shutdown(context.Background())
+	})
+
+	require.NoError(t, telemetry.InitMetrics())
+	return reader
+}
+
+// recordedOutcomes returns the number of porch_api_call_duration_seconds observations for the
+// given v1alpha2 operation, keyed by operation_outcome.
+func recordedOutcomes(t *testing.T, reader *sdkmetric.ManualReader, operation string) map[string]uint64 {
+	t.Helper()
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &rm))
+
+	outcomes := map[string]uint64{}
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name != "porch_api_call_duration_seconds" {
+				continue
+			}
+			hist, ok := m.Data.(metricdata.Histogram[float64])
+			require.Truef(t, ok, "unexpected data type %T", m.Data)
+			for _, dp := range hist.DataPoints {
+				if v, _ := dp.Attributes.Value(attribute.Key("operation")); v.AsString() != operation {
+					continue
+				}
+				if v, _ := dp.Attributes.Value(attribute.Key("api_version")); v.AsString() != telemetry.APIVersionV1Alpha2 {
+					continue
+				}
+				outcome, _ := dp.Attributes.Value(attribute.Key("operation_outcome"))
+				outcomes[outcome.AsString()] += dp.Count
+			}
+		}
+	}
+	return outcomes
 }

@@ -1,4 +1,4 @@
-// Copyright 2022 The kpt Authors
+// Copyright 2022, 2026 The kpt Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -25,6 +25,7 @@ import (
 	"github.com/kptdev/porch/api/porch/key"
 	porchapi "github.com/kptdev/porch/api/porch/v1alpha1"
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
+	"github.com/kptdev/porch/internal/telemetry"
 	"github.com/kptdev/porch/pkg/externalrepo/fake"
 	"github.com/kptdev/porch/pkg/repository"
 	mockclient "github.com/kptdev/porch/test/mockery/mocks/external/sigs.k8s.io/controller-runtime/pkg/client"
@@ -33,6 +34,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/internalversion"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -221,6 +226,7 @@ func TestGet(t *testing.T) {
 		mockPkgRev,
 	}, nil).Once()
 	mockPkgRev.On("KubeObjectName").Return(pkgRevName)
+	mockPkgRev.On("Lifecycle", mock.Anything).Return(porchapi.PackageRevisionLifecycle(""), nil).Once()
 	mockPkgRev.On("GetPackageRevision", mock.Anything).Return(nil, errors.New("error getting package revision"))
 
 	result, err = packagerevisions.Get(ctx, pkgRevName, &metav1.GetOptions{})
@@ -842,12 +848,88 @@ func TestCheckIfUpstreamIsReferenced(t *testing.T) {
 	}
 }
 
+// Create reads err through a deferred recorder, so a failing parent lookup must leave the
+// function-scope err set. Declaring err inside the lookup's if-block (p, err := ...) would
+// shadow it and record the failure as a success.
+func TestCreate_ParentLookup_RecordsOutcome(t *testing.T) {
+	tests := []struct {
+		name      string
+		setup     func(mockEngine *mockengine.MockCaDEngine)
+		wantError bool
+	}{
+		{
+			// Positive control: the found parent is the one handed to the engine.
+			name: "parent found",
+			setup: func(mockEngine *mockengine.MockCaDEngine) {
+				mockEngine.On("ListPackageRevisions", mock.Anything, mock.Anything).
+					Return([]repository.PackageRevision{packageRevision}, nil).Once()
+				mockEngine.On("CreatePackageRevision", mock.Anything, mock.Anything, mock.Anything, packageRevision).
+					Return(packageRevision, nil).Once()
+			},
+		},
+		{
+			name: "parent not found",
+			setup: func(mockEngine *mockengine.MockCaDEngine) {
+				mockEngine.On("ListPackageRevisions", mock.Anything, mock.Anything).
+					Return([]repository.PackageRevision{}, nil).Once()
+			},
+			wantError: true,
+		},
+		{
+			name: "listing the parent fails",
+			setup: func(mockEngine *mockengine.MockCaDEngine) {
+				mockEngine.On("ListPackageRevisions", mock.Anything, mock.Anything).
+					Return(nil, errors.New("cache unavailable")).Once()
+			},
+			wantError: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reader := setupMetricsReader(t)
+			mockClient, mockEngine := setup(t)
+			mockClient.On("Get", mock.Anything, mock.Anything, mock.AnythingOfType("*v1alpha1.Repository"), mock.Anything).Return(nil).Maybe()
+			tt.setup(mockEngine)
+
+			ctx := request.WithNamespace(context.TODO(), "someDummyNamespace")
+			newPkgRev := &porchapi.PackageRevision{
+				Spec: porchapi.PackageRevisionSpec{
+					RepositoryName: "repo",
+					PackageName:    "test-package",
+					WorkspaceName:  "v1",
+					Parent:         &porchapi.ParentReference{Name: "repo.1234567890.ws"},
+					Tasks:          []porchapi.Task{{Type: porchapi.TaskTypeInit}},
+				},
+			}
+
+			result, err := packagerevisions.Create(ctx, newPkgRev, nil, &metav1.CreateOptions{})
+
+			want := map[string]uint64{"success": 1}
+			if tt.wantError {
+				require.Error(t, err)
+				assert.Nil(t, result)
+				assert.ErrorContains(t, err, "cannot get parent package")
+				want = map[string]uint64{"error": 1}
+			} else {
+				require.NoError(t, err)
+				assert.NotNil(t, result)
+			}
+
+			// A Create with an Init task is recorded as operation=InitPackageRevision.
+			assert.Equal(t, want, recordedOutcomes(t, reader, "InitPackageRevision"),
+				"exactly one observation, with an outcome that matches the returned error")
+		})
+	}
+}
+
 func TestUpdate(t *testing.T) {
 	mockClient, mockEngine := setup(t)
 	mockClient.On("Get", mock.Anything, mock.Anything, mock.AnythingOfType("*v1alpha1.Repository"), mock.Anything).Return(nil).Maybe()
 	mockWatcherManager := mockengine.NewMockWatcherManager(t)
 	mockEngine.On("ObjectCache").Return(mockWatcherManager).Maybe()
 	mockWatcherManager.On("WatchPackageRevisions", mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+
 	ctx := request.WithNamespace(context.TODO(), "someDummyNamespace")
 	pkgRevName := "repo.1234567890.ws"
 
@@ -879,6 +961,7 @@ func TestUpdate(t *testing.T) {
 	mockEngine.On("ListPackageRevisions", mock.Anything, mock.Anything).Return([]repository.PackageRevision{
 		draftPackageRevision,
 	}, nil).Once()
+
 	mockEngine.On("UpdatePackageRevision", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(draftPackageRevision, nil).Once()
 
 	objInfo := &mockUpdatedObjectInfo{
@@ -949,4 +1032,53 @@ func (m *mockUpdatedObjectInfo) UpdatedObject(ctx context.Context, oldObj runtim
 
 func (m *mockUpdatedObjectInfo) Preconditions() *metav1.Preconditions {
 	return nil
+}
+
+// setupMetricsReader installs a manual OTel reader as the global meter provider and creates
+// the Porch instruments on it, so what the code under test records can be read back.
+func setupMetricsReader(t *testing.T) *sdkmetric.ManualReader {
+	t.Helper()
+
+	previous := otel.GetMeterProvider()
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	otel.SetMeterProvider(mp)
+	t.Cleanup(func() {
+		otel.SetMeterProvider(previous)
+		_ = mp.Shutdown(context.Background())
+	})
+
+	require.NoError(t, telemetry.InitMetrics())
+	return reader
+}
+
+// recordedOutcomes returns the number of porch_api_call_duration_seconds observations for the
+// given v1alpha1 operation, keyed by operation_outcome.
+func recordedOutcomes(t *testing.T, reader *sdkmetric.ManualReader, operation string) map[string]uint64 {
+	t.Helper()
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &rm))
+
+	outcomes := map[string]uint64{}
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name != "porch_api_call_duration_seconds" {
+				continue
+			}
+			hist, ok := m.Data.(metricdata.Histogram[float64])
+			require.Truef(t, ok, "unexpected data type %T", m.Data)
+			for _, dp := range hist.DataPoints {
+				if v, _ := dp.Attributes.Value(attribute.Key("operation")); v.AsString() != operation {
+					continue
+				}
+				if v, _ := dp.Attributes.Value(attribute.Key("api_version")); v.AsString() != telemetry.APIVersionV1Alpha1 {
+					continue
+				}
+				outcome, _ := dp.Attributes.Value(attribute.Key("operation_outcome"))
+				outcomes[outcome.AsString()] += dp.Count
+			}
+		}
+	}
+	return outcomes
 }
