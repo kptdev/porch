@@ -220,12 +220,10 @@ func (r *packageRevisions) Create(ctx context.Context, runtimeObject runtime.Obj
 
 	var parentPackage repository.PackageRevision
 	if newApiPkgRev.Spec.Parent != nil && newApiPkgRev.Spec.Parent.Name != "" {
-		var p repository.PackageRevision
-		p, err = r.getRepoPkgRev(ctx, newApiPkgRev.Spec.Parent.Name)
+		parentPackage, err = r.getRepoPkgRev(ctx, newApiPkgRev.Spec.Parent.Name)
 		if err != nil {
 			return nil, fmt.Errorf("cannot get parent package %q: %w", newApiPkgRev.Spec.Parent.Name, err)
 		}
-		parentPackage = p
 	}
 
 	pkgMutexKey := uncreatedPackageMutexKey(newApiPkgRev)
@@ -321,8 +319,7 @@ func (r *packageRevisions) Update(ctx context.Context, pkgRevK8sName string, obj
 
 	ctx = pctx.WithNewRequestIDAndPackageRevision(ctx, pkgRevK8sName)
 
-	var ok bool
-	updatedPkgRev, ok, lifecycleAfter, err = r.updatePackageRevision(ctx, pkgRevK8sName, objInfo, createValidation, updateValidation, forceAllowCreate)
+	updatedPkgRev, ok, lifecycleAfter, err := r.updatePackageRevision(ctx, pkgRevK8sName, objInfo, createValidation, updateValidation, forceAllowCreate)
 	if err != nil {
 		klog.ErrorS(err, "[API] PackageRevision update operation failed", pctx.LogMetadataFrom(ctx)...)
 	}
