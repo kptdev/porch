@@ -1030,6 +1030,121 @@ func TestFieldIndexFallback(t *testing.T) {
 	assert.True(t, resp.Allowed, "expected allowed, got: %s", resp.Result.Message)
 }
 
+// expectList routes both shapes of List call the webhook makes to fn: the field-selector
+// attempt (one option) and the paginated fallback (limit and continue options). The mock
+// matches variadic options by count, so each shape needs its own expectation.
+func expectList(r *mockclient.MockReader, fn func(context.Context, client.ObjectList, ...client.ListOption) error) {
+	r.EXPECT().List(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(fn).Maybe()
+	r.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).RunAndReturn(fn).Maybe()
+}
+
+// TestFieldSelectorFallbackPaginates verifies that when field selectors are rejected the
+// webhook pages through every Repository, so a duplicate beyond the first page (e.g. past
+// a server-side page cap) is still detected.
+func TestFieldSelectorFallbackPaginates(t *testing.T) {
+	tests := []struct {
+		name          string
+		attempted     *configapi.Repository
+		wantAllowed   bool
+		wantListCalls int
+	}{
+		{
+			name:          "duplicate on the last page is denied",
+			attempted:     makeRepo("new", "ns1", "http://gitea/dup.git", "dir1", "main"),
+			wantAllowed:   false,
+			wantListCalls: 3, // selector attempt + page 1 + page 2
+		},
+		{
+			name:          "no duplicate reads every page and is allowed",
+			attempted:     makeRepo("new", "ns1", "http://gitea/unique.git", "dir1", "main"),
+			wantAllowed:   true,
+			wantListCalls: 4, // selector attempt + page 1 + page 2 + page 3
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pages := map[string]struct {
+				items []configapi.Repository
+				next  string
+			}{
+				"":      {items: []configapi.Repository{*makeRepo("a", "ns1", "http://gitea/a.git", "dir1", "main")}, next: "page2"},
+				"page2": {items: []configapi.Repository{*makeRepo("b", "ns1", "http://gitea/dup.git", "dir1", "main")}, next: "page3"},
+				"page3": {items: []configapi.Repository{*makeRepo("c", "ns1", "http://gitea/c.git", "dir1", "main")}},
+			}
+
+			calls := 0
+			mockReader := mockclient.NewMockReader(t)
+			expectList(mockReader,
+				func(_ context.Context, obj client.ObjectList, opts ...client.ListOption) error {
+					calls++
+					listOpts := &client.ListOptions{}
+					listOpts.ApplyOptions(opts)
+
+					if listOpts.FieldSelector != nil {
+						return fmt.Errorf("field label not supported: spec.git.repo")
+					}
+					assert.Equal(t, int64(repositoryListPageSize), listOpts.Limit, "fallback must request bounded pages")
+
+					page, ok := pages[listOpts.Continue]
+					require.True(t, ok, "unexpected continue token %q", listOpts.Continue)
+					list := obj.(*configapi.RepositoryList)
+					list.Items = append([]configapi.Repository{}, page.items...)
+					list.Continue = page.next
+					return nil
+				})
+
+			validator := NewRepositoryValidator(mockReader)
+			req := admission.Request{
+				AdmissionRequest: admissionv1.AdmissionRequest{
+					Operation: admissionv1.Create,
+					Object:    runtime.RawExtension{Raw: marshalRepo(t, tt.attempted)},
+					Namespace: "ns1",
+				},
+			}
+
+			resp := validator.Handle(context.Background(), req)
+			assert.Equal(t, tt.wantAllowed, resp.Allowed)
+			assert.Equal(t, tt.wantListCalls, calls)
+		})
+	}
+}
+
+// TestFieldSelectorFallbackListErrorOnLaterPage verifies a failure on a later page is
+// surfaced as an error instead of being treated as "no conflict".
+func TestFieldSelectorFallbackListErrorOnLaterPage(t *testing.T) {
+	mockReader := mockclient.NewMockReader(t)
+	expectList(mockReader,
+		func(_ context.Context, obj client.ObjectList, opts ...client.ListOption) error {
+			listOpts := &client.ListOptions{}
+			listOpts.ApplyOptions(opts)
+			switch {
+			case listOpts.FieldSelector != nil:
+				return fmt.Errorf("field label not supported")
+			case listOpts.Continue == "":
+				list := obj.(*configapi.RepositoryList)
+				list.Items = []configapi.Repository{*makeRepo("a", "ns1", "http://gitea/a.git", "dir1", "main")}
+				list.Continue = "page2"
+				return nil
+			default:
+				return fmt.Errorf("connection reset")
+			}
+		})
+
+	validator := NewRepositoryValidator(mockReader)
+	repo := makeRepo("new", "ns1", "http://gitea/new.git", "dir1", "main")
+	resp := validator.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Object:    runtime.RawExtension{Raw: marshalRepo(t, repo)},
+			Namespace: "ns1",
+		},
+	})
+
+	assert.False(t, resp.Allowed)
+	assert.Contains(t, resp.Result.Message, "could not list repositories")
+}
+
 // TestMatchConditionsOnCreateOperation verifies webhook validates on CREATE operations
 // The matchConditions expression includes "request.operation == 'CREATE'"
 func TestMatchConditionsOnCreateOperation(t *testing.T) {

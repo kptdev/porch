@@ -43,6 +43,7 @@ func TestSetupFieldIndexesRegistersAllIndexes(t *testing.T) {
 		string(porchv1alpha2.PkgRevSelectorWorkspaceName),
 		string(porchv1alpha2.PkgRevSelectorRevision),
 		webhooks.UpstreamNameIndex,
+		webhooks.WorkspaceKeyIndex,
 	}
 	require.Len(idx.funcs, len(want))
 	pr := &porchv1alpha2.PackageRevision{

@@ -1236,6 +1236,33 @@ func TestValidateWorkspaceUniqueness(t *testing.T) {
 	assert.Contains(t, err.Error(), "workspace")
 }
 
+// TestValidateWorkspaceUniquenessIgnoresOtherKeys verifies that PackageRevisions that
+// differ in repository, package or workspace, or live in another namespace, do not
+// trip the indexed uniqueness check.
+func TestValidateWorkspaceUniquenessIgnoresOtherKeys(t *testing.T) {
+	mk := func(name, ns, repo, pkg, ws string) *v1alpha2.PackageRevision {
+		return &v1alpha2.PackageRevision{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+			Spec:       v1alpha2.PackageRevisionSpec{RepositoryName: repo, PackageName: pkg, WorkspaceName: ws},
+		}
+	}
+
+	c := newFakeClientBuilder().WithObjects(
+		mk("other-repo", "default", "repo-b", "pkg", "ws"),
+		mk("other-pkg", "default", "repo-a", "pkg2", "ws"),
+		mk("other-ws", "default", "repo-a", "pkg", "ws2"),
+		mk("other-ns", "other", "repo-a", "pkg", "ws"),
+	).Build()
+	validator := NewPackageRevisionValidator(c, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+
+	assert.NoError(t, validator.validateWorkspaceUniqueness(context.Background(), mk("new", "default", "repo-a", "pkg", "ws")))
+
+	// The same key in the same namespace is still rejected, but the object itself is skipped.
+	require.NoError(t, c.Create(context.Background(), mk("dup", "default", "repo-a", "pkg", "ws")))
+	assert.Error(t, validator.validateWorkspaceUniqueness(context.Background(), mk("new", "default", "repo-a", "pkg", "ws")))
+	assert.NoError(t, validator.validateWorkspaceUniqueness(context.Background(), mk("dup", "default", "repo-a", "pkg", "ws")))
+}
+
 // TestUnmarshalInto tests the unmarshalInto helper method.
 func TestUnmarshalInto(t *testing.T) {
 	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), lifecycle.Options{AllowDirectPublicationFromDraft: true})
@@ -1881,6 +1908,11 @@ func newFakeClientBuilder() *fake.ClientBuilder {
 	_ = v1alpha2.AddToScheme(clientgoscheme.Scheme)
 	// Mirrors the controller's index: names of clone and upgrade upstreams only.
 	return fake.NewClientBuilder().WithIndex(&v1alpha2.PackageRevision{},
+		WorkspaceKeyIndex,
+		func(o client.Object) []string {
+			pr := o.(*v1alpha2.PackageRevision)
+			return []string{WorkspaceKey(pr.Spec.RepositoryName, pr.Spec.PackageName, pr.Spec.WorkspaceName)}
+		}).WithIndex(&v1alpha2.PackageRevision{},
 		UpstreamNameIndex,
 		func(o client.Object) []string {
 			pr := o.(*v1alpha2.PackageRevision)
