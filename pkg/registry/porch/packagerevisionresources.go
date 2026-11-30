@@ -288,7 +288,7 @@ func (r *packageRevisionResources) Get(ctx context.Context, pkgRevK8sName string
 		return r.getV1Alpha2(ctx, namespace, parsedName, prKey, resourceSelector)
 	}
 
-	return r.getV1Alpha1(ctx, namespace, parsedName, resourceSelector)
+	return r.getV1Alpha1(ctx, namespace, parsedName, resourceSelector, &pkg)
 }
 
 // getV1Alpha2 handles reads for v1alpha2 repositories (PRRStore-based, database-only).
@@ -351,10 +351,11 @@ func (r *packageRevisionResources) getV1Alpha2(ctx context.Context, namespace, n
 
 // getV1Alpha1 handles reads for v1alpha1 repositories (CAD engine/git-backed).
 func (r *packageRevisionResources) getV1Alpha1(ctx context.Context, namespace, name string,
-	resourceSelector selector.PRRGet) (runtime.Object, error) {
+	resourceSelector selector.PRRGet, pkgOut *repository.PackageRevision) (runtime.Object, error) {
 
 	// Get package from CAD engine
 	pkg, err := r.getRepoPkgRevForResources(ctx, name)
+	*pkgOut = pkg
 	if err != nil {
 		klog.Errorf("[API] Get operation failed for v1alpha1 PackageRevisionResources %s: %v", name, err)
 		return nil, WrapIfNotApiError(err)
@@ -426,7 +427,7 @@ func (r *packageRevisionResources) Update(ctx context.Context, pkgRevK8sName str
 
 	var repositoryObj v1alpha1.Repository
 	repositoryID := types.NamespacedName{Namespace: prKey.RKey().Namespace, Name: prKey.RKey().Name}
-	if err := r.coreClient.Get(ctx, repositoryID, &repositoryObj); err != nil {
+	if err = r.coreClient.Get(ctx, repositoryID, &repositoryObj); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, false, apierrors.NewNotFound(porchapi.PackageRevisionResourcesGVR.GroupResource(), repositoryID.Name)
 		}
@@ -438,7 +439,7 @@ func (r *packageRevisionResources) Update(ctx context.Context, pkgRevK8sName str
 		return r.updateV1Alpha2(ctx, namespace, parsedName, prKey, resourceSelector, objInfo, updateValidation)
 	}
 
-	return r.updateV1Alpha1(ctx, namespace, parsedName, &repositoryObj, resourceSelector, objInfo, updateValidation)
+	return r.updateV1Alpha1(ctx, namespace, parsedName, &repositoryObj, resourceSelector, objInfo, updateValidation, &oldRepoPkgRev)
 }
 
 // updateV1Alpha2 handles updates for v1alpha2 repositories (PRRStore-based, database-only).
@@ -549,10 +550,12 @@ func (r *packageRevisionResources) updateV1Alpha2(ctx context.Context, namespace
 // updateV1Alpha1 handles updates for v1alpha1 repositories (CAD engine-based, git-backed).
 // Uses the traditional workflow: read from CAD engine, update via engine, render resources.
 func (r *packageRevisionResources) updateV1Alpha1(ctx context.Context, namespace, name string, repositoryObj *v1alpha1.Repository,
-	resourceSelector selector.PRRUpdate, objInfo rest.UpdatedObjectInfo, updateValidation rest.ValidateObjectUpdateFunc) (runtime.Object, bool, error) {
+	resourceSelector selector.PRRUpdate, objInfo rest.UpdatedObjectInfo, updateValidation rest.ValidateObjectUpdateFunc,
+	oldRepoPkgRevOut *repository.PackageRevision) (runtime.Object, bool, error) {
 
 	// Get package from CAD engine
 	oldRepoPkgRev, err := r.getRepoPkgRevForResources(ctx, name)
+	*oldRepoPkgRevOut = oldRepoPkgRev
 	if err != nil {
 		klog.Errorf("[API] Update operation failed for v1alpha1 PackageRevisionResources %s: %v", name, err)
 		return nil, false, err
@@ -585,15 +588,14 @@ func (r *packageRevisionResources) updateV1Alpha1(ctx context.Context, namespace
 		newObj = obj
 	case *porch.PackageRevisionResources: // internal version
 		newObj = &porchapi.PackageRevisionResources{}
-		if err = r.scheme.Convert(obj, newObj, nil); err != nil {
-
+		if err := r.scheme.Convert(obj, newObj, nil); err != nil {
 			return nil, false, apierrors.NewBadRequest(fmt.Sprintf("could not convert to external type %T", obj))
 		}
 	}
 
 	// Validate
 	if updateValidation != nil {
-		err = updateValidation(ctx, newObj, oldApiPkgRevResources)
+		err := updateValidation(ctx, newObj, oldApiPkgRevResources)
 		if err != nil {
 			klog.Infof("update failed validation: %v", err)
 			return nil, false, err

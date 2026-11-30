@@ -21,7 +21,6 @@ import (
 
 	kptfilev1 "github.com/kptdev/kpt/api/kptfile/v1"
 	apiporch "github.com/kptdev/porch/api/porch"
-	"github.com/kptdev/porch/api/porch/v1alpha1"
 	porchapi "github.com/kptdev/porch/api/porch/v1alpha1"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
@@ -203,8 +202,6 @@ func TestUpdateReturnsNotFoundWhenRepositoryIsMissing(t *testing.T) {
 	// Repository lookup fails with NotFound
 	mockClient.On("Get", mock.Anything, mock.Anything, mock.AnythingOfType("*v1alpha1.Repository"), mock.Anything).
 		Return(apierrors.NewNotFound(configapi.TypeRepository.GroupResource(), "repo"))
-
-	mockPkgRev.On("Lifecycle", mock.Anything).Return(porchapi.PackageRevisionLifecycleDraft)
 
 	// when
 	result, created, err := packagerevisionresources.Update(
