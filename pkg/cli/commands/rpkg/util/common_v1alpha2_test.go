@@ -35,7 +35,7 @@ func TestPackageAlreadyExistsV1Alpha2(t *testing.T) {
 		t.Fatalf("error creating scheme: %v", err)
 	}
 
-	c := withFieldIndexes(fake.NewClientBuilder()).
+	c := withFieldIndexes(t, fake.NewClientBuilder()).
 		WithScheme(scheme).
 		WithObjects(&porchv1alpha2.PackageRevision{
 			TypeMeta: metav1.TypeMeta{
@@ -71,11 +71,9 @@ func TestPackageAlreadyExistsV1Alpha2(t *testing.T) {
 
 // withFieldIndexes mirrors fakeindex.WithV1Alpha2FieldIndexes; that package imports util, so it
 // cannot be used here.
-func withFieldIndexes(b *fake.ClientBuilder) *fake.ClientBuilder {
+func withFieldIndexes(t *testing.T, b *fake.ClientBuilder) *fake.ClientBuilder {
 	scheme := runtime.NewScheme()
-	if err := porchv1alpha2.AddToScheme(scheme); err != nil {
-		panic(err)
-	}
+	require.NoError(t, porchv1alpha2.AddToScheme(scheme))
 	b = b.WithScheme(scheme)
 	for _, sel := range porchv1alpha2.PackageRevisionSelectableFields {
 		if sel == porchv1alpha2.PkgRevSelectorName || sel == porchv1alpha2.PkgRevSelectorNamespace {
@@ -113,14 +111,14 @@ func TestListV1Alpha2PackageRevisionsByFields(t *testing.T) {
 	}
 
 	t.Run("server-side field selector", func(t *testing.T) {
-		c := withFieldIndexes(fake.NewClientBuilder()).WithScheme(scheme).WithObjects(objs...).Build()
+		c := withFieldIndexes(t, fake.NewClientBuilder()).WithScheme(scheme).WithObjects(objs...).Build()
 		got, err := ListV1Alpha2PackageRevisionsByFields(context.Background(), c, "ns", byRepoPkg, 0)
 		require.NoError(t, err)
 		assert.ElementsMatch(t, []string{"repo.pkg.v1", "repo.pkg.v2"}, prNames(got))
 	})
 
 	t.Run("revision selector", func(t *testing.T) {
-		c := withFieldIndexes(fake.NewClientBuilder()).WithScheme(scheme).WithObjects(objs...).Build()
+		c := withFieldIndexes(t, fake.NewClientBuilder()).WithScheme(scheme).WithObjects(objs...).Build()
 		got, err := ListV1Alpha2PackageRevisionsByFields(context.Background(), c, "ns", client.MatchingFields{
 			string(porchv1alpha2.PkgRevSelectorPackageName): "pkg",
 			string(porchv1alpha2.PkgRevSelectorRevision):    "2",
@@ -148,7 +146,7 @@ func TestListV1Alpha2PackageRevisionsByFields(t *testing.T) {
 	})
 
 	t.Run("follows continue tokens past empty pages", func(t *testing.T) {
-		base := withFieldIndexes(fake.NewClientBuilder()).WithScheme(scheme).WithObjects(objs...).Build()
+		base := withFieldIndexes(t, fake.NewClientBuilder()).WithScheme(scheme).WithObjects(objs...).Build()
 		calls := 0
 		c := interceptor.NewClient(base, interceptor.Funcs{
 			List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
@@ -169,7 +167,7 @@ func TestListV1Alpha2PackageRevisionsByFields(t *testing.T) {
 		assert.Equal(t, 2, calls)
 	})
 	t.Run("stops following tokens once the limit is reached", func(t *testing.T) {
-		base := withFieldIndexes(fake.NewClientBuilder()).WithScheme(scheme).WithObjects(objs...).Build()
+		base := withFieldIndexes(t, fake.NewClientBuilder()).WithScheme(scheme).WithObjects(objs...).Build()
 		calls := 0
 		c := interceptor.NewClient(base, interceptor.Funcs{
 			List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
@@ -187,7 +185,7 @@ func TestListV1Alpha2PackageRevisionsByFields(t *testing.T) {
 		assert.Equal(t, 1, calls)
 	})
 	t.Run("error on a later page is returned", func(t *testing.T) {
-		base := withFieldIndexes(fake.NewClientBuilder()).WithScheme(scheme).Build()
+		base := withFieldIndexes(t, fake.NewClientBuilder()).WithScheme(scheme).Build()
 		calls := 0
 		c := interceptor.NewClient(base, interceptor.Funcs{
 			List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {

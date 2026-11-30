@@ -1324,9 +1324,7 @@ type listCounter struct {
 func newListCounter(t *testing.T, objs ...client.Object) *listCounter {
 	t.Helper()
 	scheme, err := createV1Alpha2Scheme()
-	if err != nil {
-		t.Fatalf("error creating scheme: %v", err)
-	}
+	require.NoError(t, err, "error creating scheme")
 	lc := &listCounter{}
 	base := fakeindex.WithV1Alpha2FieldIndexes(fake.NewClientBuilder()).WithScheme(scheme).WithObjects(objs...).Build()
 	lc.WithWatch = interceptor.NewClient(base, interceptor.Funcs{
