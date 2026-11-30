@@ -200,7 +200,7 @@ func (r *PackageRevisionReconciler) reconcileLifecycle(ctx context.Context, pr *
 		if err := r.validateRenderStateBeforePublish(pr); err != nil {
 			log.Info("lifecycle transition blocked by render guard", "name", pr.Name, "reason", err.Error())
 			r.updateStatus(ctx, pr, content, "", "", readyCondition(pr.Generation, metav1.ConditionFalse, porchv1alpha2.ReasonPending, err.Error()))
-			return ctrl.Result{Requeue: true}, nil
+			return ctrl.Result{RequeueAfter: reconciledRetryInterval}, nil
 		}
 	}
 
@@ -238,7 +238,7 @@ func (r *PackageRevisionReconciler) reconcileLifecycle(ctx context.Context, pr *
 	if next != string(desiredLifecycle) {
 		r.updateStatus(ctx, pr, updated, "", "", readyCondition(pr.Generation, metav1.ConditionFalse, porchv1alpha2.ReasonPending,
 			fmt.Sprintf("advancing lifecycle toward %s", desiredLifecycle)))
-		return ctrl.Result{Requeue: true}, nil
+		return ctrl.Result{RequeueAfter: reconciledRetryInterval}, nil
 	}
 
 	statusErr := r.tryUpdateStatus(ctx, pr, updated, "", "", readyCondition(pr.Generation, metav1.ConditionTrue, porchv1alpha2.ReasonReady, ""))
@@ -255,7 +255,7 @@ func (r *PackageRevisionReconciler) reconcileLifecycle(ctx context.Context, pr *
 		}
 		// One follow-up pass (the match path) rechecks latest-revision labels against
 		// concurrently published siblings, and retries any status write that failed here.
-		return ctrl.Result{Requeue: true}, nil
+		return ctrl.Result{RequeueAfter: reconciledRetryInterval}, nil
 	}
 
 	return requeueOnStatusError(statusErr, refreshErr), nil
@@ -266,7 +266,7 @@ func (r *PackageRevisionReconciler) reconcileLifecycle(ctx context.Context, pr *
 func requeueOnStatusError(errs ...error) ctrl.Result {
 	for _, err := range errs {
 		if err != nil {
-			return ctrl.Result{Requeue: true}
+			return ctrl.Result{RequeueAfter: reconciledRetryInterval}
 		}
 	}
 	return ctrl.Result{}
@@ -286,7 +286,7 @@ func (r *PackageRevisionReconciler) reconcilePublished(ctx context.Context, pr *
 	if pr.Name == latestName {
 		if err := r.createMainPackageRevision(ctx, pr, repoKey); err != nil {
 			log.Error(err, "failed to create/update main PackageRevision", "name", pr.Name)
-			return ctrl.Result{Requeue: true}
+			return ctrl.Result{RequeueAfter: reconciledRetryInterval}
 		}
 	}
 	return ctrl.Result{}
