@@ -24,6 +24,7 @@ import (
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
 	configtypes "github.com/kptdev/porch/config/types"
 	externalrepotypes "github.com/kptdev/porch/pkg/externalrepo/types"
+	"github.com/kptdev/porch/pkg/renderscheduler"
 	"github.com/kptdev/porch/pkg/repository"
 	"k8s.io/apimachinery/pkg/watch"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -47,6 +48,7 @@ type CacheOptions struct {
 	CRCacheOptions             configtypes.CRCacheOptions
 	DbPushDraftsToGit          bool
 	RepoSyncFrequency          time.Duration
+	AsyncRendering             bool
 }
 
 const DefaultDBCacheDriver string = "pgx"
@@ -75,7 +77,7 @@ var (
 )
 
 type CacheFactory interface {
-	NewCache(ctx context.Context, options CacheOptions) (Cache, error)
+	NewCache(ctx context.Context, options CacheOptions, renderScheduler *renderscheduler.RenderScheduler) (Cache, error)
 }
 
 type RepoPRChangeNotifier interface {

@@ -31,7 +31,7 @@ import (
 
 	clientset "github.com/kptdev/porch/api/generated/clientset/versioned"
 	informers "github.com/kptdev/porch/api/generated/informers/externalversions"
-	sampleopenapi "github.com/kptdev/porch/api/generated/openapi"
+	porchopenapi "github.com/kptdev/porch/api/generated/openapi"
 	porchapi "github.com/kptdev/porch/api/porch/v1alpha1"
 	"github.com/kptdev/porch/config/loader"
 	configtypes "github.com/kptdev/porch/config/types"
@@ -187,6 +187,9 @@ func (o *PorchServerOptions) Complete() error {
 
 	if o.Server.CacheType == string(cachetypes.CRCacheType) {
 		klog.Warning("CR cache is deprecated and will be removed in a future release; migrate to --cache-type=DB")
+		if o.Server.AsyncRendering {
+			return fmt.Errorf("async-rendering is not supported on the CR cache")
+		}
 	}
 
 	if o.Server.CacheType == string(cachetypes.DBCacheType) {
@@ -303,11 +306,11 @@ func (o *PorchServerOptions) Config() (*apiserver.Config, error) {
 
 	serverConfig := genericapiserver.NewRecommendedConfig(apiserver.Codecs)
 
-	serverConfig.OpenAPIConfig = genericapiserver.DefaultOpenAPIConfig(sampleopenapi.GetOpenAPIDefinitions, openapi.NewDefinitionNamer(apiserver.Scheme))
+	serverConfig.OpenAPIConfig = genericapiserver.DefaultOpenAPIConfig(porchopenapi.GetOpenAPIDefinitions, openapi.NewDefinitionNamer(apiserver.Scheme))
 	serverConfig.OpenAPIConfig.Info.Title = OpenAPITitle
 	serverConfig.OpenAPIConfig.Info.Version = OpenAPIVersion
 
-	serverConfig.OpenAPIV3Config = genericapiserver.DefaultOpenAPIV3Config(sampleopenapi.GetOpenAPIDefinitions, openapi.NewDefinitionNamer(apiserver.Scheme))
+	serverConfig.OpenAPIV3Config = genericapiserver.DefaultOpenAPIV3Config(porchopenapi.GetOpenAPIDefinitions, openapi.NewDefinitionNamer(apiserver.Scheme))
 	serverConfig.OpenAPIConfig.Info.Title = OpenAPITitle
 	serverConfig.OpenAPIConfig.Info.Version = OpenAPIVersion
 	serverConfig.MaxRequestBodyBytes = int64(o.Global.MaxGrpcMessageSize)
@@ -342,12 +345,18 @@ func (o *PorchServerOptions) buildExtraConfig() apiserver.ExtraConfig {
 			CRCacheOptions:             o.Server.Lists,
 			DBCacheOptions:             o.Server.DB,
 			DbPushDraftsToGit:          o.Server.DbPushDraftsToGit,
+			AsyncRendering:             o.Server.AsyncRendering,
 		},
-		PodNameSpace:        o.Server.PodNamespace,
-		PodEvaluatorOptions: podEval,
-		Global:              o.Global,
-		ProbePort:           o.Server.ProbePort,
-		HAOptions:           o.Server.HA,
+		RenderWorkerNum:            o.Server.RenderWorkerNum,
+		RenderWorkQueueSize:        o.Server.RenderWorkQueueSize,
+		LargePackageThresholdBytes: o.Server.LargePackageThresholdBytes,
+		MaxConcurrentLargeRenders:  o.Server.MaxConcurrentLargeRenders,
+		AsyncRendering:             o.Server.AsyncRendering,
+		PodNameSpace:               o.Server.PodNamespace,
+		PodEvaluatorOptions:        podEval,
+		Global:                     o.Global,
+		ProbePort:                  o.Server.ProbePort,
+		HAOptions:                  o.Server.HA,
 	}
 }
 

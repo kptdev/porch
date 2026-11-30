@@ -256,7 +256,7 @@ commands:
           name: kptfile.kpt.dev
       kind: ResourceList
     stderr: |
-      Error: Internal error occurred: Operation cannot be fulfilled on packagerevisionresources.porch.kpt.dev "git.test-package.push": the object has been modified; please apply your changes to the latest version and try again 
+      Error: Operation cannot be fulfilled on packagerevisionresources.porch.kpt.dev "git.test-package.push": the object has been modified; please apply your changes to the latest version and try again 
     exitCode: 1
     yaml: true
   - args:
@@ -270,7 +270,7 @@ commands:
       - sh
       - -c
       - |
-        echo "pipeline:\n  mutators:\n  - image: ghcr.io/kptdev/krm-functions-catalog/set-namespace:v0.4.5\n    configMap:\n      namespace: example-ns\n  - image: ghcr.io/kptdev/krm-functions-catalog/set-annotations:v0.1.7\n" >> /tmp/porch-e2e/testing-invalid-render/Kptfile
+        echo "pipeline:\n  mutators:\n  - image: set-namespace:v0.4.5\n    configMap:\n      namespace: example-ns\n  - image: set-annotations:v0.1.7\n" >> /tmp/porch-e2e/testing-invalid-render/Kptfile
   - args:
       - porchctl
       - rpkg

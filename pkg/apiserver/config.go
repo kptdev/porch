@@ -33,6 +33,7 @@ import (
 	cachetypes "github.com/kptdev/porch/pkg/cache/types"
 	"github.com/kptdev/porch/pkg/engine"
 	"github.com/kptdev/porch/pkg/registry/porch"
+	"github.com/kptdev/porch/pkg/renderscheduler"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -67,6 +68,11 @@ var (
 	// completeScheme is a singleton for the complete scheme with all types
 	completeScheme *runtime.Scheme
 	schemeOnce     sync.Once
+	KptLogOptions  = runneroptions.LogOptions{
+		PkgNameFormat: "repo.%s.v1",
+		PkgNameSep:    ".",
+		PkgNameID:     runneroptions.DirName,
+	}
 )
 
 func init() {
@@ -103,6 +109,12 @@ type ExtraConfig struct {
 	FunctionStore *functionconfigs.FunctionConfigStore
 
 	ProbePort int
+
+	RenderWorkerNum            int
+	RenderWorkQueueSize        int
+	LargePackageThresholdBytes int64
+	MaxConcurrentLargeRenders  int
+	AsyncRendering             bool
 }
 
 // Config defines the config for the apiserver
@@ -115,7 +127,7 @@ type Config struct {
 // Production uses defaultServerDeps(); tests override selected fields.
 type serverDeps struct {
 	newManager func(cfg *rest.Config, opts ctrl.Options) (manager.Manager, error)
-	getCache   func(ctx context.Context, opts cachetypes.CacheOptions) (cachetypes.Cache, error)
+	getCache   func(ctx context.Context, opts cachetypes.CacheOptions, renderScheduler *renderscheduler.RenderScheduler) (cachetypes.Cache, error)
 	newEngine  func(opts ...engine.EngineOption) (engine.CaDEngine, error)
 	// registerFCController, when non-nil, replaces registerFunctionConfigController.
 	registerFCController func(mgr manager.Manager) error
@@ -441,6 +453,14 @@ func (c *completedConfig) New(ctx context.Context) (manager.Manager, *PorchServe
 	c.ExtraConfig.CacheOptions.ExternalRepoOptions.UserInfoProvider = userInfoProvider
 	c.ExtraConfig.CacheOptions.ExternalRepoOptions.RepoOperationRetryAttempts = c.ExtraConfig.CacheOptions.RepoOperationRetryAttempts
 
+	// make configurable the workQueue channel buffer size
+	rendersheduler := renderscheduler.NewRenderScheduler(
+		renderscheduler.WithWorkQueueSize(c.ExtraConfig.RenderWorkQueueSize),
+		renderscheduler.WithWorkerNum(c.ExtraConfig.RenderWorkerNum),
+		renderscheduler.WithLargePackageThreshold(c.ExtraConfig.LargePackageThresholdBytes),
+		renderscheduler.WithMaxConcurrentLargeRenders(c.ExtraConfig.MaxConcurrentLargeRenders),
+	)
+
 	var cacheImpl cachetypes.Cache
 	err = retry.OnError(
 		c.deps.cacheRetry,
@@ -450,7 +470,7 @@ func (c *completedConfig) New(ctx context.Context) (manager.Manager, *PorchServe
 		},
 		func() error {
 			var err error
-			cacheImpl, err = c.deps.getCache(ctx, c.ExtraConfig.CacheOptions)
+			cacheImpl, err = c.deps.getCache(ctx, c.ExtraConfig.CacheOptions, rendersheduler)
 			return err
 		})
 
@@ -476,6 +496,8 @@ func (c *completedConfig) New(ctx context.Context) (manager.Manager, *PorchServe
 
 	cad, err := c.deps.newEngine(
 		engine.WithCache(cacheImpl),
+		engine.WithRenderScheduler(rendersheduler),
+		engine.WithAsyncRendering(c.ExtraConfig.AsyncRendering),
 		engine.WithLifecyclePolicy(c.ExtraConfig.Global.LifecyclePolicy),
 		engine.WithBuiltinFunctionRuntime(c.ExtraConfig.FunctionStore),
 		engine.WithGRPCFunctionRuntime(c.ExtraConfig.GRPCRuntimeOptions, c.ExtraConfig.FunctionStore),
@@ -485,6 +507,7 @@ func (c *completedConfig) New(ctx context.Context) (manager.Manager, *PorchServe
 		engine.WithReferenceResolver(referenceResolver),
 		engine.WithUserInfoProvider(userInfoProvider),
 		engine.WithWatcherManager(watcherMgr),
+		engine.WithKubeClient(coreClient),
 		engine.WithRepoOperationRetryAttempts(c.ExtraConfig.CacheOptions.RepoOperationRetryAttempts),
 	)
 	if err != nil {
@@ -506,6 +529,7 @@ func (c *completedConfig) New(ctx context.Context) (manager.Manager, *PorchServe
 		GenericAPIServer: genericServer,
 		coreClient:       coreClient,
 		cache:            cacheImpl,
+		renderScheduler:  rendersheduler,
 		leaderElect:      c.ExtraConfig.HAOptions.LeaderElection,
 	}
 
@@ -515,6 +539,12 @@ func (c *completedConfig) New(ctx context.Context) (manager.Manager, *PorchServe
 
 	if err = mgr.Add(porchServer); err != nil {
 		return nil, nil, fmt.Errorf("failed to register PorchServer instance to manager: %w", err)
+	}
+
+	if c.ExtraConfig.AsyncRendering {
+		if err = mgr.Add(rendersheduler); err != nil {
+			return nil, nil, fmt.Errorf("failed to register RenderScheduler to manager: %w", err)
+		}
 	}
 
 	return mgr, porchServer, nil

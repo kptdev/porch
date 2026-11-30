@@ -40,6 +40,7 @@ spec:
     cacheType: DB # kpt-set: ${cacheType}
     cacheDirectory: /cache
     dbPushDraftsToGit: false # kpt-set: ${pushDraftsToGit}
+    asyncRendering: false # kpt-set: ${asyncRendering}
     functionRunnerAddress: function-runner.porch-system.svc.cluster.local:9445
     repoOperationRetryAttempts: 3
     podNamespace: porch-fn-system

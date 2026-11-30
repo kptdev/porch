@@ -40,6 +40,7 @@ Supported Flags:
   --fn-runner-warm-up-pod-cache BOOL  ... disable warm-up-pod-cache on porch-server
   --porch-cache-type TYPE             ... porch cache type (CR or DB)
   --db-push-drafts-to-git BOOL        ... enable db-push-drafts-to-git flag for porch-server and repo controller
+  --async-rendering BOOL              ... enable --async-rendering flag for porch-server
   --create-v1alpha2-rpkg BOOL         ... enable v1alpha2 PackageRevision CRD creation by repo controller
   --allow-direct-publication-from-draft BOOL
                                       ... allow Draft → Published on porch-server and PR controller
@@ -58,6 +59,7 @@ GHCR_IMAGE_PREFIX=""
 FN_RUNNER_WARM_UP_POD_CACHE="true"
 PORCH_CACHE_TYPE="DB"
 DB_PUSH_DRAFTS_TO_GIT="false"
+ASYNC_RENDERING="false"
 CREATE_V1ALPHA2_RPKG="false"
 ALLOW_DIRECT_PUBLICATION_FROM_DRAFT="false"
 
@@ -105,6 +107,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --db-push-drafts-to-git)
       DB_PUSH_DRAFTS_TO_GIT="${2}"
+      shift 2
+      ;;
+    --async-rendering)
+      ASYNC_RENDERING="${2}"
       shift 2
       ;;
     --create-v1alpha2-rpkg)
@@ -324,6 +330,8 @@ function main() {
 
   add_setter pushDraftsToGit "${DB_PUSH_DRAFTS_TO_GIT}"
 
+  add_setter asyncRendering "${ASYNC_RENDERING}"
+
   if [[ "${CREATE_V1ALPHA2_RPKG}" == "true" ]]; then
     enable_v1alpha2_packagerevisions
   fi
@@ -377,7 +385,7 @@ function main() {
 
   customize_controller_reconcilers
   apply_porch_config_setters
-  
+
   customize_image \
     "ghcr.io/kptdev/porch-function-runner:latest" \
     "${FUNCTION_IMAGE}"

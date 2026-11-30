@@ -264,6 +264,18 @@ func TestHAFlagParsing(t *testing.T) {
 	assert.Equal(t, 15*time.Second, opts.Server.HA.LeaseDuration.Duration)
 }
 
+func TestAsyncRenderingFlagParsing(t *testing.T) {
+	opts := NewPorchServerOptions(os.Stdout, os.Stderr)
+	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	opts.AddFlags(fs)
+	require.NoError(t, fs.Parse([]string{"--async-rendering=true"}))
+	assert.True(t, opts.Server.AsyncRendering)
+
+	extra := opts.buildExtraConfig()
+	assert.True(t, extra.AsyncRendering)
+	assert.True(t, extra.CacheOptions.AsyncRendering)
+}
+
 func TestDataSizeFlagParsing(t *testing.T) {
 	testCases := map[string]struct {
 		args                     []string
@@ -337,12 +349,35 @@ func TestCompleteUppercasesCacheType(t *testing.T) {
 	assert.Equal(t, "CR", opts.Server.CacheType)
 }
 
+func TestCompleteRejectsAsyncRenderingWithCRCache(t *testing.T) {
+	opts := NewPorchServerOptions(os.Stdout, os.Stderr)
+	opts.Server.CacheType = "CR"
+	opts.Server.AsyncRendering = true
+
+	err := opts.Complete()
+	require.ErrorContains(t, err, "async-rendering is not supported on the CR cache")
+}
+
+func TestCompleteAllowsAsyncRenderingWithDBCache(t *testing.T) {
+	opts := NewPorchServerOptions(os.Stdout, os.Stderr)
+	opts.Server.CacheType = "DB"
+	opts.Server.Database.Host = "db-host"
+	opts.Server.Database.Port = "db-port"
+	opts.Server.Database.Name = "db-name"
+	opts.Server.Database.User = "db-user"
+	opts.Server.Database.Password = "db-password"
+	opts.Server.AsyncRendering = true
+
+	require.NoError(t, opts.Complete())
+}
+
 func TestNewPorchServerOptionsDefaults(t *testing.T) {
 	opts := NewPorchServerOptions(os.Stdout, os.Stderr)
 
 	assert.Nil(t, opts.RecommendedOptions.Etcd)
 	assert.Equal(t, 0, opts.Server.ProbePort)
 	assert.False(t, opts.Server.HA.LeaderElection)
+	assert.False(t, opts.Server.AsyncRendering)
 }
 
 func TestBuildExtraConfig(t *testing.T) {
@@ -395,6 +430,8 @@ func TestBuildExtraConfig(t *testing.T) {
 	assert.Equal(t, "example.com/", extra.Global.DefaultImagePrefix)
 	assert.True(t, extra.HAOptions.LeaderElection)
 	assert.Equal(t, 15*time.Second, extra.HAOptions.LeaseDuration.Duration)
+	assert.False(t, extra.AsyncRendering)
+	assert.False(t, extra.CacheOptions.AsyncRendering)
 }
 
 func TestConfigMapsExtraConfig(t *testing.T) {

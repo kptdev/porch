@@ -52,10 +52,23 @@ type Server struct {
 
 	PodEvaluator PodEvaluatorOptions `flagPrefix:""`
 
+	// Embedded without tags so the flag and file keys stay at the top level.
+	RenderOptions
+
 	ProbePort int `usage:"If > 0, start serving controller-runtime /healthz and /readyz on this port (in addition to the API server's built-in probes at --secure-port); a liveness-style check is available as /healthz/livez"`
 
 	HA      HAConfig `flagPrefix:""`
 	Serving Serving  `flagPrefix:""`
+}
+
+// RenderOptions configures the render scheduler used for asynchronous rendering.
+type RenderOptions struct {
+	RenderWorkerNum     int `default:"25" usage:"The number of go routines started for asynchronous KRM function evaluation"`
+	RenderWorkQueueSize int `default:"100" usage:"The length of the KRM function processor's queue"`
+	// TODO: switch to datasize
+	LargePackageThresholdBytes int64 `default:"52428800" usage:"Package resources size at or above which a render is treated as large; concurrent large renders are limited by --max-concurrent-large-renders"`
+	MaxConcurrentLargeRenders  int   `default:"1" usage:"Maximum number of large package renders that may run at a time; additional large renders are waitlisted"`
+	AsyncRendering             bool  `usage:"If true, KRM function pipeline evaluation is scheduled asynchronously; if false, rendering stays synchronous"`
 }
 
 type PodEvaluatorOptions struct {
