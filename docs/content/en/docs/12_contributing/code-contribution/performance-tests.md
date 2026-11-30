@@ -243,7 +243,6 @@ When `-enable-prometheus=true`, the test process exports the following OpenTelem
 
 | Metric name | Type | Unit | Description |
 |-------------|------|------|-------------|
-| `porch_perf_operation_duration_seconds` | Histogram | seconds | Duration of each performance-test operation |
 | `porch_perf_operations_total` | Counter | — | Total number of performance-test operations |
 | `porch_perf_repositories_created_total` | Counter | — | Repositories created during the test |
 | `porch_perf_packages_created_total` | Counter | — | Packages created during the test |
@@ -256,7 +255,7 @@ When `-enable-prometheus=true`, the test process exports the following OpenTelem
 
 | Metric | Attributes |
 |--------|------------|
-| `porch_perf_operation_duration_seconds`, `porch_perf_operations_total` | `operation`, `api_version`, `repository`, `package`, `status` (`success` or `error`) |
+| `porch_perf_operations_total` | `operation`, `api_version`, `repository`, `package`, `status` (`success` or `error`) |
 | `porch_perf_package_revisions_total` | `operation`, `status` |
 | `porch_perf_lifecycle_transition_duration_seconds` | `from_state`, `to_state`, `api_version`, `repository`, `package`, `status` |
 | `porch_perf_test_run_info` | `test_name`, `namespace`, `api_version`, `start_time` |
@@ -288,7 +287,6 @@ The `operation` attribute uses these keys:
 
 Histogram bucket boundaries:
 
-- `porch_perf_operation_duration_seconds`: 0.01, 0.05, 0.1, 0.5, 1, 2, 5, 10, 30, 60, 120 seconds
 - `porch_perf_lifecycle_transition_duration_seconds`: 0.1, 0.5, 1, 2, 5, 10, 30, 60 seconds
 
 ### Server-Side Metrics During a Test Run

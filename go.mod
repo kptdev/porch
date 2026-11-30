@@ -4,6 +4,8 @@ go 1.26.8
 
 replace k8s.io/apiserver v0.37.0 => ./third_party/k8s.io/apiserver-v0.37.0
 
+replace github.com/kptdev/porch/api => ./api
+
 // TODO: Comment the line below out when the next version of the API is released.
 // replace github.com/kptdev/porch/api => ./api
 
@@ -20,7 +22,7 @@ require (
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/joho/godotenv v1.5.1
 	github.com/kptdev/kpt v1.0.2-pre.4
-	github.com/kptdev/kpt/api v1.1.1-pre.2
+	github.com/kptdev/kpt/api v1.1.1-pre.3
 	github.com/kptdev/krm-functions-catalog/functions/go/apply-replacements v0.1.7
 	github.com/kptdev/krm-functions-catalog/functions/go/apply-setters v0.3.1
 	github.com/kptdev/krm-functions-catalog/functions/go/set-namespace v0.4.7

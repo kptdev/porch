@@ -21,6 +21,7 @@ import (
 
 	kptfilev1 "github.com/kptdev/kpt/api/kptfile/v1"
 	apiporch "github.com/kptdev/porch/api/porch"
+	"github.com/kptdev/porch/api/porch/v1alpha1"
 	porchapi "github.com/kptdev/porch/api/porch/v1alpha1"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
@@ -86,6 +87,7 @@ func TestUpdateRequiresNamespace(t *testing.T) {
 func TestUpdateReturnsConflictWhenPackageIsLocked(t *testing.T) {
 	// given
 	setupResourcesTest(t)
+
 	lockedName := "repo.locked-pkg.ws"
 	pkgMutex := getMutexForPackage(getPackageMutexKey(testPRRNamespace, lockedName))
 	pkgMutex.Lock()
@@ -131,6 +133,7 @@ func TestUpdateReturnsErrorWhenGetResourcesFails(t *testing.T) {
 	stubRepositoryGet(mockClient, nil)
 	stubListedPackageRevision(mockEngine, mockPkgRev, testPRRName)
 	mockPkgRev.On("GetResources", mock.Anything).Return(nil, errors.New("read failed"))
+	mockPkgRev.On("Lifecycle", mock.Anything).Return(porchapi.PackageRevisionLifecycleDraft)
 
 	// when
 	result, created, err := packagerevisionresources.Update(
@@ -152,6 +155,7 @@ func TestUpdateReturnsErrorWhenUpdatedObjectFails(t *testing.T) {
 	stubRepositoryGet(mockClient, nil)
 	stubListedPackageRevision(mockEngine, mockPkgRev, testPRRName)
 	mockPkgRev.On("GetResources", mock.Anything).Return(testPRRResources(map[string]string{kptfilev1.KptFileName: "old"}), nil)
+	mockPkgRev.On("Lifecycle", mock.Anything).Return(porchapi.PackageRevisionLifecycleDraft)
 
 	// when
 	result, created, err := packagerevisionresources.Update(
@@ -173,6 +177,7 @@ func TestUpdateReturnsErrorWhenValidationFails(t *testing.T) {
 	stubRepositoryGet(mockClient, nil)
 	stubListedPackageRevision(mockEngine, mockPkgRev, testPRRName)
 	mockPkgRev.On("GetResources", mock.Anything).Return(testPRRResources(map[string]string{kptfilev1.KptFileName: "old"}), nil)
+	mockPkgRev.On("Lifecycle", mock.Anything).Return(porchapi.PackageRevisionLifecycleDraft)
 	validate := func(context.Context, runtime.Object, runtime.Object) error {
 		return errors.New("validation failed")
 	}
@@ -201,6 +206,8 @@ func TestUpdateReturnsNotFoundWhenRepositoryIsMissing(t *testing.T) {
 	mockClient.On("Get", mock.Anything, mock.Anything, mock.AnythingOfType("*v1alpha1.Repository"), mock.Anything).
 		Return(apierrors.NewNotFound(configapi.TypeRepository.GroupResource(), "repo")).Once()
 
+	mockPkgRev.On("Lifecycle", mock.Anything).Return(porchapi.PackageRevisionLifecycleDraft)
+
 	// when
 	result, created, err := packagerevisionresources.Update(
 		namespacedPRRContext(),
@@ -224,6 +231,7 @@ func TestUpdateReturnsInternalErrorWhenRepositoryGetFails(t *testing.T) {
 		Return(nil).Once()
 	mockClient.On("Get", mock.Anything, mock.Anything, mock.AnythingOfType("*v1alpha1.Repository"), mock.Anything).
 		Return(errors.New("etcd unavailable")).Once()
+	mockPkgRev.On("Lifecycle", mock.Anything).Return(porchapi.PackageRevisionLifecycle("UNKNOWN"))
 
 	// when
 	result, created, err := packagerevisionresources.Update(
@@ -247,7 +255,8 @@ func TestUpdateReturnsInternalErrorWhenEngineUpdateFails(t *testing.T) {
 	stubListedPackageRevision(mockEngine, mockPkgRev, testPRRName)
 	mockPkgRev.On("GetResources", mock.Anything).Return(testPRRResources(map[string]string{kptfilev1.KptFileName: "old"}), nil)
 	mockEngine.On("UpdatePackageResources", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-		Return(nil, (*porchapi.RenderStatus)(nil), errors.New("engine update failed"))
+		Return(nil, (*kptfilev1.RenderStatus)(nil), errors.New("engine update failed"))
+	mockPkgRev.On("Lifecycle", mock.Anything).Return(porchapi.PackageRevisionLifecycleDraft)
 
 	// when
 	result, created, err := packagerevisionresources.Update(
@@ -263,6 +272,36 @@ func TestUpdateReturnsInternalErrorWhenEngineUpdateFails(t *testing.T) {
 	require.ErrorContains(t, err, "engine update failed")
 }
 
+func TestUpdatePreservesConflictWhenEngineReturnsConflict(t *testing.T) {
+	// given
+	mockClient, mockEngine := setupResourcesTest(t)
+	mockPkgRev := mockrepo.NewMockPackageRevision(t)
+	stubRepositoryGet(mockClient, nil)
+	stubListedPackageRevision(mockEngine, mockPkgRev, testPRRName)
+	mockPkgRev.On("GetResources", mock.Anything).Return(testPRRResources(map[string]string{kptfilev1.KptFileName: "old"}), nil)
+	mockPkgRev.On("Lifecycle", mock.Anything).Return(porchapi.PackageRevisionLifecycle("Draft"))
+	conflict := apierrors.NewConflict(
+		porchapi.Resource("packagerevisionresources"),
+		testPRRName,
+		errors.New("the object has been modified; please apply your changes to the latest version and try again"),
+	)
+	mockEngine.On("UpdatePackageResources", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		Return(nil, (*kptfilev1.RenderStatus)(nil), conflict)
+
+	// when
+	result, created, err := packagerevisionresources.Update(
+		namespacedPRRContext(),
+		testPRRName,
+		testUpdatedObjectInfo(map[string]string{kptfilev1.KptFileName: "new"}),
+		nil, nil, false, &metav1.UpdateOptions{})
+
+	// then
+	require.Nil(t, result)
+	require.False(t, created)
+	require.True(t, apierrors.IsConflict(err))
+	require.ErrorContains(t, err, "the object has been modified")
+}
+
 func TestUpdateReturnsInternalErrorWhenMakeResultFails(t *testing.T) {
 	// given
 	mockClient, mockEngine := setupResourcesTest(t)
@@ -272,8 +311,9 @@ func TestUpdateReturnsInternalErrorWhenMakeResultFails(t *testing.T) {
 	stubListedPackageRevision(mockEngine, mockPkgRev, testPRRName)
 	mockPkgRev.On("GetResources", mock.Anything).Return(oldResources, nil).Once()
 	mockEngine.On("UpdatePackageResources", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-		Return(mockPkgRev, (*porchapi.RenderStatus)(nil), nil)
+		Return(mockPkgRev, (*kptfilev1.RenderStatus)(nil), nil)
 	mockPkgRev.On("GetResources", mock.Anything).Return(nil, errors.New("result load failed")).Once()
+	mockPkgRev.On("Lifecycle", mock.Anything).Return(porchapi.PackageRevisionLifecycleDraft)
 
 	// when
 	result, created, err := packagerevisionresources.Update(
@@ -297,13 +337,14 @@ func TestUpdateCompleteReplaceReturnsAllResourcesAndRenderStatus(t *testing.T) {
 		kptfilev1.KptFileName: "new-kptfile",
 		testReadmeFile:        "new-readme",
 	})
-	renderStatus := &porchapi.RenderStatus{Err: "render warning"}
+	renderStatus := &kptfilev1.RenderStatus{ErrorSummary: "render warning"}
 	stubRepositoryGet(mockClient, nil)
 	stubListedPackageRevision(mockEngine, mockPkgRev, testPRRName)
 	mockPkgRev.On("GetResources", mock.Anything).Return(testPRRResources(map[string]string{kptfilev1.KptFileName: "old"}), nil).Once()
 	mockEngine.On("UpdatePackageResources", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		Return(mockPkgRev, renderStatus, nil)
 	mockPkgRev.On("GetResources", mock.Anything).Return(updatedResources, nil).Once()
+	mockPkgRev.On("Lifecycle", mock.Anything).Return(porchapi.PackageRevisionLifecycleDraft)
 
 	// when
 	result, created, err := packagerevisionresources.Update(
@@ -318,7 +359,7 @@ func TestUpdateCompleteReplaceReturnsAllResourcesAndRenderStatus(t *testing.T) {
 	updated, ok := result.(*porchapi.PackageRevisionResources)
 	require.True(t, ok)
 	require.Equal(t, updatedResources.Spec.Resources, updated.Spec.Resources)
-	require.Equal(t, "render warning", updated.Status.RenderStatus.Err)
+	require.Equal(t, "render warning", updated.Status.RenderStatus.ErrorSummary)
 }
 
 func TestUpdateConvertsInternalPackageRevisionResources(t *testing.T) {
@@ -328,6 +369,7 @@ func TestUpdateConvertsInternalPackageRevisionResources(t *testing.T) {
 	stubRepositoryGet(mockClient, nil)
 	stubListedPackageRevision(mockEngine, mockPkgRev, testPRRName)
 	mockPkgRev.On("GetResources", mock.Anything).Return(testPRRResources(map[string]string{kptfilev1.KptFileName: "old"}), nil)
+	mockPkgRev.On("Lifecycle", mock.Anything).Return(porchapi.PackageRevisionLifecycleDraft)
 
 	// when
 	result, created, err := packagerevisionresources.Update(
@@ -356,6 +398,8 @@ func TestUpdateV1Alpha2WritesWithoutRenderAndPatchesAnnotation(t *testing.T) {
 	updatedResources := testPRRResources(map[string]string{kptfilev1.KptFileName: "new-kptfile"})
 	stubRepositoryGet(mockClient, v1alpha2Repository())
 	stubListedPackageRevision(mockEngine, mockPkgRev, testPRRName)
+
+	mockPkgRev.On("Lifecycle", mock.Anything).Return(v1alpha1.PackageRevisionLifecycle(""), nil).Once()
 	mockPkgRev.On("GetResources", mock.Anything).Return(testPRRResources(map[string]string{kptfilev1.KptFileName: "old"}), nil).Once()
 	mockEngine.On("UpdatePackageResourcesWithoutRender", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		Return(mockPkgRev, nil)
@@ -390,12 +434,42 @@ func TestUpdateV1Alpha2WritesWithoutRenderAndPatchesAnnotation(t *testing.T) {
 	mockClient.AssertCalled(t, "Patch", mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything)
 }
 
+func TestUpdateV1Alpha2DisableRenderSkipsRenderRequest(t *testing.T) {
+	// given
+	mockClient, mockEngine := setupResourcesTest(t)
+	mockPkgRev := mockrepo.NewMockPackageRevision(t)
+	updatedResources := testPRRResources(map[string]string{kptfilev1.KptFileName: "new-kptfile"})
+	updatedResources.Spec.DisableRender = true
+	stubRepositoryGet(mockClient, v1alpha2Repository())
+	stubListedPackageRevision(mockEngine, mockPkgRev, testPRRName)
+	mockPkgRev.On("GetResources", mock.Anything).Return(testPRRResources(map[string]string{kptfilev1.KptFileName: "old"}), nil).Once()
+	mockPkgRev.On("Lifecycle", mock.Anything).Return(porchapi.PackageRevisionLifecycle("Draft"))
+	mockEngine.On("UpdatePackageResourcesWithoutRender", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		Return(mockPkgRev, nil)
+	mockPkgRev.On("GetResources", mock.Anything).Return(updatedResources, nil).Once()
+
+	// when
+	result, created, err := packagerevisionresources.Update(
+		namespacedPRRContext(),
+		testPRRName,
+		&mockUpdatedObjectInfo{updatedObj: updatedResources},
+		nil, nil, false, &metav1.UpdateOptions{})
+
+	// then
+	require.NoError(t, err)
+	require.False(t, created)
+	_, ok := result.(*porchapi.PackageRevisionResources)
+	require.True(t, ok)
+	mockClient.AssertNotCalled(t, "Patch", mock.Anything, mock.Anything, mock.Anything)
+}
+
 func TestUpdateV1Alpha2ReturnsInternalErrorWhenEngineUpdateFails(t *testing.T) {
 	// given
 	mockClient, mockEngine := setupResourcesTest(t)
 	mockPkgRev := mockrepo.NewMockPackageRevision(t)
 	stubRepositoryGet(mockClient, v1alpha2Repository())
 	stubListedPackageRevision(mockEngine, mockPkgRev, testPRRName)
+	mockPkgRev.On("Lifecycle", mock.Anything).Return(v1alpha1.PackageRevisionLifecycle(""), nil).Once()
 	mockPkgRev.On("GetResources", mock.Anything).Return(testPRRResources(map[string]string{kptfilev1.KptFileName: "old"}), nil)
 	mockEngine.On("UpdatePackageResourcesWithoutRender", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		Return(nil, errors.New("v1alpha2 write failed"))

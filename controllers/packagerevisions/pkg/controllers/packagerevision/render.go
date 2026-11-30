@@ -29,7 +29,6 @@ import (
 	"github.com/kptdev/kpt/pkg/lib/kptops"
 	"github.com/kptdev/porch/api/porch/key"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
-	"github.com/kptdev/porch/internal/telemetry"
 	"github.com/kptdev/porch/pkg/repository"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -211,8 +210,9 @@ func isPushOnRenderFailure(pr *porchv1alpha2.PackageRevision) bool {
 // executeRender performs the render, handles failure/stale, and writes results.
 func (r *PackageRevisionReconciler) executeRender(ctx context.Context, pr *porchv1alpha2.PackageRevision, repoKey key.RepositoryKey) (*ctrl.Result, error) {
 	log := log.FromContext(ctx)
-	start := time.Now()
-	defer telemetry.RecordControllerOperation(telemetry.ResourcePackageRevisionResources, "UPDATE", start)
+
+	var err error
+	defer measurePkgRevResourcesUpdate(ctx, pr)(&err)
 
 	resources, err := r.readPackageResources(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
 	if err != nil {
@@ -236,13 +236,14 @@ func (r *PackageRevisionReconciler) executeRender(ctx context.Context, pr *porch
 	}
 
 	requested := pr.Annotations[porchv1alpha2.AnnotationRenderRequest]
-	if stale, err := r.checkRenderStale(ctx, pr, requested); err != nil {
+	stale, err := r.checkRenderStale(ctx, pr, requested)
+	if err != nil {
 		return nil, err
 	} else if stale != nil {
 		return stale, nil
 	}
 
-	if result.err != nil {
+	if err = result.err; err != nil {
 		log.Error(result.err, "render pipeline failed", "fnResults", result.results)
 		if isPushOnRenderFailure(pr) {
 			log.Info("persisting partial resources (push-on-render-failure)")
@@ -252,7 +253,7 @@ func (r *PackageRevisionReconciler) executeRender(ctx context.Context, pr *porch
 		return nil, fmt.Errorf("render pipeline failed: %w", result.err)
 	}
 
-	if err := r.writeRenderedResources(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName, result.resources); err != nil {
+	if err = r.writeRenderedResources(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName, result.resources); err != nil {
 		// Transient write errors: requeue and retry. Render already succeeded.
 		if result := r.requeueOrFailRender(ctx, pr, err, "write rendered resources"); result != nil {
 			return result, nil
@@ -418,6 +419,9 @@ func (r *PackageRevisionReconciler) verifyResourcesAvailable(ctx context.Context
 	retryDelays := []time.Duration{0, 100 * time.Millisecond, 500 * time.Millisecond}
 	maxRetries := len(retryDelays) - 1
 
+	var err error
+	defer measurePkgRevResourcesGet(ctx, pr)(&err)
+
 	for attempt := 0; attempt < len(retryDelays); attempt++ {
 		if attempt > 0 {
 			// Use context-aware wait instead of time.Sleep to respect cancellation
@@ -426,11 +430,13 @@ func (r *PackageRevisionReconciler) verifyResourcesAvailable(ctx context.Context
 			case <-time.After(retryDelays[attempt]):
 				// Delay completed, continue to next attempt
 			case <-ctx.Done():
-				return nil, fmt.Errorf("context canceled during resource verification: %w", ctx.Err())
+				err = fmt.Errorf("context canceled during resource verification: %w", ctx.Err())
+				return nil, err
 			}
 		}
 
-		content, err := r.ContentCache.GetPackageContent(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
+		var content repository.PackageContent
+		content, err = r.ContentCache.GetPackageContent(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
 		if err != nil {
 			if attempt < maxRetries {
 				log.V(2).Info("package not accessible in cache, retrying", "attempt", attempt+1, "error", err)
@@ -446,18 +452,21 @@ func (r *PackageRevisionReconciler) verifyResourcesAvailable(ctx context.Context
 		}
 
 		// Load and return full resources
-		resources, err := content.GetResourceContents(ctx)
+		var resources map[string]string
+		resources, err = content.GetResourceContents(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("failed to load resources after verification: %w", err)
 		}
 
 		if len(resources) == 0 {
-			return nil, fmt.Errorf("no resources found after render - package is empty after rendering")
+			err = fmt.Errorf("no resources found after render - package is empty after rendering")
+			return nil, err
 		}
 
 		return resources, nil
 	}
 
 	// Should not reach here
-	return nil, fmt.Errorf("verification loop exited unexpectedly")
+	err = fmt.Errorf("verification loop exited unexpectedly")
+	return nil, err
 }
