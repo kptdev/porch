@@ -1223,6 +1223,66 @@ func TestSourceFailsWhenCacheMissesPackage(t *testing.T) {
 	}
 }
 
+// TestDraftCallsRequeueWhileCacheMissesRepository covers kptdev/porch#1386: a
+// draft call in a source step whose repository is missing from the cache must
+// requeue in the transient-retry state, as the cache lookups do, not fail. The
+// attempt still counts as an error in the operation metric.
+func TestDraftCallsRequeueWhileCacheMissesRepository(t *testing.T) {
+	missing := fmt.Errorf("%w: default/my-repo", repository.ErrRepositoryNotFound)
+	initSource := sourceStepCase{spec: porchv1alpha2.PackageRevisionSpec{
+		Source: &porchv1alpha2.PackageSource{Init: &porchv1alpha2.PackageInitSpec{}}}}
+
+	for name, tc := range map[string]struct {
+		step      sourceStepCase
+		operation string
+		expect    func(*testing.T, *mockrepository.MockContentCache)
+	}{
+		"create new draft": {
+			step:      initSource,
+			operation: "InitPackageRevision",
+			expect: func(_ *testing.T, cache *mockrepository.MockContentCache) {
+				cache.EXPECT().CreateNewDraft(mock.Anything, mock.Anything, "my-pkg", "ws-1", "Draft").Return(nil, missing)
+			},
+		},
+		"close draft": {
+			step:      initSource,
+			operation: "InitPackageRevision",
+			expect: func(_ *testing.T, cache *mockrepository.MockContentCache) {
+				draft := &fakeDraftSlim{}
+				cache.EXPECT().CreateNewDraft(mock.Anything, mock.Anything, "my-pkg", "ws-1", "Draft").Return(draft, nil)
+				cache.EXPECT().CloseDraft(mock.Anything, mock.Anything, draft, 0).Return(missing)
+			},
+		},
+		"create draft from existing": {
+			step:      sourceStepCases()["subpackage clone"],
+			operation: "Subpackage ClonePackageRevision",
+			expect: func(t *testing.T, cache *mockrepository.MockContentCache) {
+				content := mockrepository.NewMockPackageContent(t)
+				content.EXPECT().GetResourceContents(mock.Anything).Return(map[string]string{
+					"Kptfile": "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: my-pkg\n",
+				}, nil)
+				content.EXPECT().GetLock(mock.Anything).Return(kptfilev1.Upstream{}, kptfilev1.Locator{}, nil)
+				cache.EXPECT().GetPackageContent(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(content, nil)
+				cache.EXPECT().CreateDraftFromExisting(mock.Anything, mock.Anything, "my-pkg", "ws-1").Return(nil, missing)
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			reader := setupMetricsReader(t)
+			cache := mockrepository.NewMockContentCache(t)
+			tc.expect(t, cache)
+
+			ready, result := runSourceStep(t, cache, tc.step)
+
+			assert.Contains(t, ready.Message, "not found")
+			assert.Equal(t, transientRetryReasonInternal, ready.Reason, "a draft call on a repository missing from the cache must stay in transient retry")
+			require.NotNil(t, result)
+			assert.Equal(t, reconciledRetryInterval, result.RequeueAfter)
+			assert.Equal(t, map[string]uint64{"error": 1}, recordedOutcomes(t, reader, tc.operation))
+		})
+	}
+}
+
 func gitRepositorySpec(name string) *configapi.Repository {
 	return &configapi.Repository{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name},
