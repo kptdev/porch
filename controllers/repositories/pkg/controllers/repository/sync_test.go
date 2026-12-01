@@ -25,7 +25,9 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
 	api "github.com/kptdev/porch/api/porchconfig/v1alpha1"
 	configtypes "github.com/kptdev/porch/config/types"
 	"github.com/kptdev/porch/pkg/repository"
@@ -1882,6 +1884,8 @@ func TestSyncRepositoryPkgRevSyncCondition(t *testing.T) {
 		createV1Alpha2     bool
 		dbDiscoveryErr     error
 		crListErr          error
+		crItems            []porchv1alpha2.PackageRevision
+		deleteErr          error
 		connectivityErr    error
 		wantKeep           bool
 		wantRemove         bool
@@ -1926,6 +1930,18 @@ func TestSyncRepositoryPkgRevSyncCondition(t *testing.T) {
 			wantMessageContain: "etcd unavailable",
 		},
 		{
+			name:           "failed PackageRevision delete is PartialSyncFailure",
+			annotated:      true,
+			createV1Alpha2: true,
+			crItems: []porchv1alpha2.PackageRevision{{
+				ObjectMeta: metav1.ObjectMeta{Name: "stale-pr", Namespace: "test-ns", Labels: map[string]string{RepositoryLabel: "test-repo"}},
+			}},
+			deleteErr:          errors.New("delete denied"),
+			wantStatus:         metav1.ConditionFalse,
+			wantReason:         api.ReasonPartialSyncFailure,
+			wantMessageContain: "1 of 1 PackageRevisions failed to sync: stale-pr: delete denied",
+		},
+		{
 			name:               "clean CR sync is SyncComplete",
 			annotated:          true,
 			createV1Alpha2:     true,
@@ -1965,7 +1981,12 @@ func TestSyncRepositoryPkgRevSyncCondition(t *testing.T) {
 					mockCache.EXPECT().ListPackageRevisions(ctx, mock.Anything).Return(nil, tt.dbDiscoveryErr)
 					if tt.dbDiscoveryErr == nil {
 						mockClient.EXPECT().List(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevisionList"), mock.Anything, mock.Anything).
-							Return(tt.crListErr)
+							Run(func(_ context.Context, list client.ObjectList, _ ...client.ListOption) {
+								list.(*porchv1alpha2.PackageRevisionList).Items = tt.crItems
+							}).Return(tt.crListErr)
+						for range tt.crItems {
+							mockClient.EXPECT().Delete(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision")).Return(tt.deleteErr).Once()
+						}
 					}
 				}
 			}

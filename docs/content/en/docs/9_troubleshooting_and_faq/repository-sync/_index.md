@@ -152,7 +152,7 @@ kubectl get repository <repo-name> -n <namespace> \
   -o jsonpath='{.status.conditions[?(@.type=="PackageRevisionSyncComplete")]}'
 
 # Check the controller logs for the failed PackageRevisions
-kubectl logs -n porch-system deployment/porch-controllers | grep "Failed to build PackageRevision\|Failed to apply PackageRevision\|Failed to delete stale PackageRevision"
+kubectl logs -n porch-system deployment/porch-controllers | grep "Failed to apply PackageRevision\|Failed to seed PackageRevision\|Failed to delete stale PackageRevision"
 ```
 
 **Solutions** (by condition reason):
@@ -160,7 +160,7 @@ kubectl logs -n porch-system deployment/porch-controllers | grep "Failed to buil
 - `SyncFailed`: the PackageRevision sync could not run. Check the message and the controller logs.
 - `V1Alpha2SyncDisabled`: start the controller with `--repositories.create-v1alpha2-rpkg=true`, or remove the `porch.kpt.dev/v1alpha2-migration` annotation if the repository should not use v1alpha2.
 
-The condition is re-evaluated only at the next full sync. To schedule one sooner (by default one minute later), run `porchctl repo sync <repo-name> -n <namespace>`.
+The condition reflects the last full sync, so after fixing the cause it stays `False` until the next one. Full syncs run every `--repositories.full-sync-frequency` (default 1 hour), or on the repository's `spec.sync.schedule`. To run one sooner, use `porchctl repo sync <repo-name> -n <namespace>`. It schedules a one-time full sync, by default one minute from now; use `--run-once` to choose a different time.
 
 ### One-time Sync Not Triggering
 

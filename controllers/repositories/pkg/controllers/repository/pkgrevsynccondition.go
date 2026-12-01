@@ -82,7 +82,7 @@ func (u pkgRevSyncConditionUpdate) resolve(existing []metav1.Condition) *metav1.
 func pkgRevSyncResultCondition(repo *configapi.Repository, result packageRevisionSyncResult) metav1.Condition {
 	if len(result.Failures) == 0 {
 		return newPkgRevSyncCondition(repo, metav1.ConditionTrue, configapi.ReasonSyncComplete,
-			fmt.Sprintf("%d of %d PackageRevisions synced", result.Total, result.Total))
+			fmt.Sprintf("%d of %d PackageRevisions synced%s", result.Total, result.Total, skippedSuffix(result)))
 	}
 	return newPkgRevSyncCondition(repo, metav1.ConditionFalse, configapi.ReasonPartialSyncFailure,
 		formatPkgRevSyncFailures(result))
@@ -115,6 +115,14 @@ func newPkgRevSyncCondition(repo *configapi.Repository, status metav1.ConditionS
 	}
 }
 
+// skippedSuffix returns " (N user-created PackageRevisions skipped)", or "" when none were skipped.
+func skippedSuffix(result packageRevisionSyncResult) string {
+	if result.Skipped == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" (%d user-created PackageRevisions skipped)", result.Skipped)
+}
+
 // formatPkgRevSyncFailures renders e.g.
 // "13 of 18 PackageRevisions failed to sync: a: err; b: err; c: err; and 10 more".
 // Failures are sorted by name so the message is stable across syncs.
@@ -133,6 +141,6 @@ func formatPkgRevSyncFailures(result packageRevisionSyncResult) string {
 		details = append(details, fmt.Sprintf("and %d more", rest))
 	}
 
-	return fmt.Sprintf("%d of %d PackageRevisions failed to sync: %s",
-		len(failures), result.Total, strings.Join(details, "; "))
+	return fmt.Sprintf("%d of %d PackageRevisions failed to sync%s: %s",
+		len(failures), result.Total, skippedSuffix(result), strings.Join(details, "; "))
 }

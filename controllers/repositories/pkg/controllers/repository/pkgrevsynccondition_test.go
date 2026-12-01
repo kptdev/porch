@@ -46,6 +46,15 @@ func TestBuildPkgRevSyncCondition(t *testing.T) {
 			message:  "18 of 18 PackageRevisions synced",
 		},
 		{
+			name: "SyncCompleteWithSkippedUserCreated",
+			build: func() metav1.Condition {
+				return pkgRevSyncResultCondition(repo, packageRevisionSyncResult{Total: 5, Skipped: 3})
+			},
+			expected: metav1.ConditionTrue,
+			reason:   configapi.ReasonSyncComplete,
+			message:  "5 of 5 PackageRevisions synced (3 user-created PackageRevisions skipped)",
+		},
+		{
 			name:     "SyncCompleteEmptyRepository",
 			build:    func() metav1.Condition { return pkgRevSyncResultCondition(repo, packageRevisionSyncResult{}) },
 			expected: metav1.ConditionTrue,
@@ -63,6 +72,19 @@ func TestBuildPkgRevSyncCondition(t *testing.T) {
 			expected: metav1.ConditionFalse,
 			reason:   configapi.ReasonPartialSyncFailure,
 			message:  "2 of 5 PackageRevisions failed to sync: a: conflict; b: quota",
+		},
+		{
+			name: "PartialSyncFailureWithSkippedUserCreated",
+			build: func() metav1.Condition {
+				return pkgRevSyncResultCondition(repo, packageRevisionSyncResult{
+					Total:    5,
+					Skipped:  3,
+					Failures: []packageRevisionSyncFailure{{Name: "a", Err: errors.New("quota")}},
+				})
+			},
+			expected: metav1.ConditionFalse,
+			reason:   configapi.ReasonPartialSyncFailure,
+			message:  "1 of 5 PackageRevisions failed to sync (3 user-created PackageRevisions skipped): a: quota",
 		},
 		{
 			name:     "SyncFailed",
@@ -119,6 +141,13 @@ func TestFormatPkgRevSyncFailures(t *testing.T) {
 				failure("e", "err-e"), failure("c", "err-c"), failure("a", "err-a"), failure("d", "err-d"), failure("b", "err-b"),
 			}},
 			expected: "5 of 10 PackageRevisions failed to sync: a: err-a; b: err-b; c: err-c; and 2 more",
+		},
+		{
+			name: "skipped user-created PackageRevisions are reported before the failures",
+			result: packageRevisionSyncResult{Total: 2, Skipped: 1, Failures: []packageRevisionSyncFailure{
+				failure("b", "err-b"), failure("a", "err-a"),
+			}},
+			expected: "2 of 2 PackageRevisions failed to sync (1 user-created PackageRevisions skipped): a: err-a; b: err-b",
 		},
 		{
 			name:     "long errors are truncated",
