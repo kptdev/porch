@@ -30,7 +30,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -175,8 +177,7 @@ func TestBuildPackageRevision(t *testing.T) {
 			Git:  &kptfilev1.GitLock{Repo: "https://github.com/self.git", Ref: "main", Directory: "path/to/my-pkg", Commit: "def"},
 		}
 
-		crd, err := buildPackageRevision(ctx, repo, pkgRev, true)
-		assert.NoError(t, err)
+		crd := buildPackageRevision(ctx, repo, pkgRev, true)
 
 		// Metadata
 		assert.Equal(t, "PackageRevision", crd.Kind)
@@ -217,8 +218,7 @@ func TestBuildPackageRevision(t *testing.T) {
 	t.Run("draft has no publish metadata", func(t *testing.T) {
 		pkgRev := newFakePkgRev("draft-pkg", "ws1", porchv1alpha2.PackageRevisionLifecycleDraft)
 
-		crd, err := buildPackageRevision(ctx, repo, pkgRev, false)
-		assert.NoError(t, err)
+		crd := buildPackageRevision(ctx, repo, pkgRev, false)
 
 		// Lifecycle is determined from git state by repo controller
 		assert.Equal(t, porchv1alpha2.PackageRevisionLifecycleDraft, crd.Spec.Lifecycle)
@@ -231,8 +231,7 @@ func TestBuildPackageRevision(t *testing.T) {
 	t.Run("empty kptfile yields nil optional fields", func(t *testing.T) {
 		pkgRev := newFakePkgRev("bare-pkg", "ws1", porchv1alpha2.PackageRevisionLifecycleDraft)
 
-		crd, err := buildPackageRevision(ctx, repo, pkgRev, false)
-		assert.NoError(t, err)
+		crd := buildPackageRevision(ctx, repo, pkgRev, false)
 
 		assert.Nil(t, crd.Spec.ReadinessGates)
 		assert.Nil(t, crd.Spec.PackageMetadata)
@@ -249,16 +248,14 @@ func TestBuildPackageRevision(t *testing.T) {
 			"ns.yaml": "ij",    // 2 bytes
 		}
 
-		crd, err := buildPackageRevision(ctx, repo, pkgRev, false)
-		assert.NoError(t, err)
+		crd := buildPackageRevision(ctx, repo, pkgRev, false)
 		assert.Equal(t, int64(10), crd.Status.ResourcesSizeBytes)
 	})
 
 	t.Run("ResourcesSizeBytes zero when no resources", func(t *testing.T) {
 		pkgRev := newFakePkgRev("empty-pkg", "ws1", porchv1alpha2.PackageRevisionLifecycleDraft)
 
-		crd, err := buildPackageRevision(ctx, repo, pkgRev, false)
-		assert.NoError(t, err)
+		crd := buildPackageRevision(ctx, repo, pkgRev, false)
 		assert.Equal(t, int64(0), crd.Status.ResourcesSizeBytes)
 	})
 }
@@ -465,8 +462,40 @@ func TestSyncPackageRevisions(t *testing.T) {
 		},
 	}
 
+	// A second stale resource, for tests that mix delete outcomes.
+	otherStalePR := porchv1alpha2.PackageRevision{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "other-stale-pr",
+			Namespace: "default",
+			Labels:    map[string]string{RepositoryLabel: "my-repo"},
+		},
+	}
+	pkgRevResource := schema.GroupResource{Group: porchv1alpha2.SchemeGroupVersion.Group, Resource: "packagerevisions"}
+
+	// A published package with source labels, so creating it needs both seed patches.
+	seedPkgRev := newFakePkgRev("seed-pkg", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
+	seedPkgRev.key.Revision = 1
+	seedPkgRev.meta = metav1.ObjectMeta{Labels: map[string]string{"team": "networking"}}
+
+	// mockCreateWithSeed expects the apply of a new PackageRevision followed by its seed patches.
+	mockCreateWithSeed := func(t *testing.T, m *mockclient.MockClient, seedSpecErr error, seedStatus bool) {
+		m.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+		sw := mockclient.NewMockSubResourceWriter(t)
+		m.EXPECT().Status().Return(sw)
+		sw.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+		m.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything).Return(seedSpecErr).Once()
+		if seedStatus {
+			sw.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything).Return(nil).Once()
+		}
+	}
+
 	// Pre-build the "up to date" resource for the skip test
-	upToDatePR, _ := buildPackageRevision(ctx, repo, draftPkgRev, false)
+	upToDatePR := buildPackageRevision(ctx, repo, draftPkgRev, false)
+
+	// A user-created PackageRevision (spec.source set) that also exists in git.
+	userPkgRev := newFakePkgRev("user-pkg", "ws1", porchv1alpha2.PackageRevisionLifecycleDraft)
+	userPR := buildPackageRevision(ctx, repo, userPkgRev, false)
+	userPR.Spec.Source = &porchv1alpha2.PackageSource{Init: &porchv1alpha2.PackageInitSpec{}}
 
 	userSource := &porchv1alpha2.PackageSource{Init: &porchv1alpha2.PackageInitSpec{}}
 	userCreatedInGitOutdated := porchv1alpha2.PackageRevision{
@@ -492,6 +521,7 @@ func TestSyncPackageRevisions(t *testing.T) {
 		setupMocks     func(t *testing.T, m *mockclient.MockClient)
 		expectError    string
 		expectTotal    int
+		expectSkipped  int
 		expectFailures []string
 	}{
 		{
@@ -549,17 +579,16 @@ func TestSyncPackageRevisions(t *testing.T) {
 			},
 		},
 		{
-			name:        "does not update user-created PackageRevision found in git",
-			expectTotal: 1,
-			pkgRevs:     []repository.PackageRevision{draftPkgRev},
+			name:          "does not update user-created PackageRevision found in git",
+			expectSkipped: 1,
+			pkgRevs:       []repository.PackageRevision{draftPkgRev},
 			setupMocks: func(t *testing.T, m *mockclient.MockClient) {
 				mockListReturning(m, []porchv1alpha2.PackageRevision{userCreatedInGitOutdated})
 			},
 		},
 		{
-			name:        "does not delete user-created PackageRevision missing from git",
-			expectTotal: 0,
-			pkgRevs:     nil,
+			name:    "does not delete user-created PackageRevision missing from git",
+			pkgRevs: nil,
 			setupMocks: func(t *testing.T, m *mockclient.MockClient) {
 				mockListReturning(m, []porchv1alpha2.PackageRevision{userCreatedNotInGit})
 			},
@@ -576,6 +605,19 @@ func TestSyncPackageRevisions(t *testing.T) {
 			},
 		},
 		{
+			name:          "user-created PackageRevision is skipped and not counted in Total",
+			expectTotal:   2,
+			expectSkipped: 1,
+			pkgRevs:       []repository.PackageRevision{draftPkgRev, userPkgRev},
+			setupMocks: func(t *testing.T, m *mockclient.MockClient) {
+				mockListReturning(m, []porchv1alpha2.PackageRevision{*upToDatePR, *userPR, stalePR})
+				// Only the stale one is deleted; the user-created one is left alone.
+				m.EXPECT().Delete(mock.Anything, mock.MatchedBy(func(obj client.Object) bool {
+					return obj.GetName() == "stale-pr"
+				})).Return(nil).Once()
+			},
+		},
+		{
 			name:           "delete error reported as failure but sync continues",
 			expectTotal:    1,
 			expectFailures: []string{"stale-pr"},
@@ -583,6 +625,51 @@ func TestSyncPackageRevisions(t *testing.T) {
 			setupMocks: func(t *testing.T, m *mockclient.MockClient) {
 				mockListReturning(m, []porchv1alpha2.PackageRevision{stalePR})
 				m.EXPECT().Delete(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision")).Return(fmt.Errorf("delete failed"))
+			},
+		},
+		{
+			// Already deleted by something else after the List, which is the desired state.
+			name:        "stale PackageRevision already deleted (NotFound) is not a failure",
+			expectTotal: 1,
+			pkgRevs:     nil,
+			setupMocks: func(t *testing.T, m *mockclient.MockClient) {
+				mockListReturning(m, []porchv1alpha2.PackageRevision{stalePR})
+				m.EXPECT().Delete(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision")).
+					Return(apierrors.NewNotFound(pkgRevResource, "stale-pr")).Once()
+			},
+		},
+		{
+			name:           "only non-NotFound delete errors are reported as failures",
+			expectTotal:    2,
+			expectFailures: []string{"other-stale-pr"},
+			pkgRevs:        nil,
+			setupMocks: func(t *testing.T, m *mockclient.MockClient) {
+				mockListReturning(m, []porchv1alpha2.PackageRevision{stalePR, otherStalePR})
+				m.EXPECT().Delete(mock.Anything, mock.MatchedBy(func(obj client.Object) bool {
+					return obj.GetName() == "stale-pr"
+				})).Return(apierrors.NewNotFound(pkgRevResource, "stale-pr")).Once()
+				m.EXPECT().Delete(mock.Anything, mock.MatchedBy(func(obj client.Object) bool {
+					return obj.GetName() == "other-stale-pr"
+				})).Return(apierrors.NewForbidden(pkgRevResource, "other-stale-pr", fmt.Errorf("denied by webhook"))).Once()
+			},
+		},
+		{
+			name:           "seed failure reported as failure but sync continues",
+			expectTotal:    1,
+			expectFailures: []string{"my-repo.seed-pkg.v1"},
+			pkgRevs:        []repository.PackageRevision{seedPkgRev},
+			setupMocks: func(t *testing.T, m *mockclient.MockClient) {
+				mockListReturning(m, nil)
+				mockCreateWithSeed(t, m, fmt.Errorf("webhook denied"), false)
+			},
+		},
+		{
+			name:        "seed conflict (fields owned by the PR controller) is not a failure",
+			expectTotal: 1,
+			pkgRevs:     []repository.PackageRevision{seedPkgRev},
+			setupMocks: func(t *testing.T, m *mockclient.MockClient) {
+				mockListReturning(m, nil)
+				mockCreateWithSeed(t, m, apierrors.NewConflict(pkgRevResource, "my-repo.seed-pkg.v1", fmt.Errorf("conflict")), true)
 			},
 		},
 		{
@@ -620,6 +707,7 @@ func TestSyncPackageRevisions(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tt.expectTotal, result.Total)
+			assert.Equal(t, tt.expectSkipped, result.Skipped)
 			var failedNames []string
 			for _, f := range result.Failures {
 				failedNames = append(failedNames, f.Name)
@@ -714,8 +802,7 @@ func TestBuildPackageRevisionOmitsNonOwnedFields(t *testing.T) {
 		},
 	}
 
-	crd, err := buildPackageRevision(ctx, repo, pkgRev, false)
-	assert.NoError(t, err)
+	crd := buildPackageRevision(ctx, repo, pkgRev, false)
 
 	// Verify identity fields are present.
 	assert.Equal(t, "my-pkg", crd.Spec.PackageName)
@@ -746,8 +833,7 @@ func TestResyncDoesNotStripNonOwnedStatusFields(t *testing.T) {
 	pkgRev.commitAuthor = "user@example.com"
 
 	// Build the resource as the repo controller would for the update path.
-	crd, err := buildPackageRevision(ctx, repo, pkgRev, true)
-	assert.NoError(t, err)
+	crd := buildPackageRevision(ctx, repo, pkgRev, true)
 
 	// Lifecycle is determined from git state by repo controller
 	assert.Equal(t, porchv1alpha2.PackageRevisionLifecyclePublished, crd.Spec.Lifecycle, "spec.lifecycle set by repo controller from git state")
@@ -770,7 +856,7 @@ func TestSyncUpdatePathSkipsSeedFields(t *testing.T) {
 	}
 
 	// Existing resource - update should NOT trigger applySeedFields
-	existingPR, _ := buildPackageRevision(ctx, repo, pkgRev, true)
+	existingPR := buildPackageRevision(ctx, repo, pkgRev, true)
 	existingPR.Status.SelfLock = nil // different from desired → triggers update
 
 	mockClient := mockclient.NewMockClient(t)
@@ -787,43 +873,6 @@ func TestSyncUpdatePathSkipsSeedFields(t *testing.T) {
 	result, err := r.syncPackageRevisions(ctx, repo, []repository.PackageRevision{pkgRev})
 	assert.NoError(t, err)
 	assert.Empty(t, result.Failures)
-}
-
-// --- Tests: mergeSyncFailures ---
-
-func TestMergeSyncFailures(t *testing.T) {
-	buildErr := fmt.Errorf("build failed")
-	deleteErr := fmt.Errorf("delete failed")
-
-	tests := []struct {
-		name           string
-		applyFailures  []packageRevisionSyncFailure
-		deleteFailures []packageRevisionSyncFailure
-		expected       []packageRevisionSyncFailure
-	}{
-		{
-			name:     "no failures",
-			expected: nil,
-		},
-		{
-			name:           "distinct names are all reported",
-			applyFailures:  []packageRevisionSyncFailure{{Name: "a", Err: buildErr}},
-			deleteFailures: []packageRevisionSyncFailure{{Name: "b", Err: deleteErr}},
-			expected:       []packageRevisionSyncFailure{{Name: "a", Err: buildErr}, {Name: "b", Err: deleteErr}},
-		},
-		{
-			name:           "a name failing twice is reported once with its first error",
-			applyFailures:  []packageRevisionSyncFailure{{Name: "a", Err: buildErr}},
-			deleteFailures: []packageRevisionSyncFailure{{Name: "a", Err: deleteErr}},
-			expected:       []packageRevisionSyncFailure{{Name: "a", Err: buildErr}},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.expected, mergeSyncFailures(tt.applyFailures, tt.deleteFailures))
-		})
-	}
 }
 
 // --- Tests: sourceMetadata ---
@@ -921,8 +970,7 @@ func TestApplySeedFieldsWithSourceMetadata(t *testing.T) {
 		}
 
 		// Build the CRD first (as applyDesiredPackageRevisions would)
-		crd, err := buildPackageRevision(ctx, repo, pkgRev, true)
-		require.NoError(t, err)
+		crd := buildPackageRevision(ctx, repo, pkgRev, true)
 
 		mockClient := mockclient.NewMockClient(t)
 
@@ -939,7 +987,7 @@ func TestApplySeedFieldsWithSourceMetadata(t *testing.T) {
 		sw.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything).Return(nil).Once()
 
 		r := &RepositoryReconciler{Client: mockClient}
-		r.applySeedFields(ctx, pkgRev, crd)
+		require.NoError(t, r.applySeedFields(ctx, pkgRev, crd))
 
 		// Verify source labels (excluding system) are in the seed apply ObjectMeta
 		require.NotNil(t, seedSpecObj)
@@ -956,8 +1004,7 @@ func TestApplySeedFieldsWithSourceMetadata(t *testing.T) {
 		// meta left empty — no source labels/annotations
 		// kptfile also empty — no extracted metadata
 
-		crd, err := buildPackageRevision(ctx, repo, pkgRev, false)
-		require.NoError(t, err)
+		crd := buildPackageRevision(ctx, repo, pkgRev, false)
 
 		mockClient := mockclient.NewMockClient(t)
 
@@ -967,10 +1014,67 @@ func TestApplySeedFieldsWithSourceMetadata(t *testing.T) {
 		// Result: No patches expected because fields are already up-to-date.
 
 		r := &RepositoryReconciler{Client: mockClient}
-		r.applySeedFields(ctx, pkgRev, crd)
+		require.NoError(t, r.applySeedFields(ctx, pkgRev, crd))
 
 		// No patches should occur with the optimization. Test passes if no mock violations.
 	})
+}
+
+// TestApplySeedFieldsErrors verifies that seed patch failures, except Conflicts, are returned.
+func TestApplySeedFieldsErrors(t *testing.T) {
+	ctx := context.Background()
+	repo := newTestRepo()
+	gr := schema.GroupResource{Group: porchv1alpha2.SchemeGroupVersion.Group, Resource: "packagerevisions"}
+	conflict := apierrors.NewConflict(gr, "my-repo.seed-pkg.v1", fmt.Errorf("field owned by another manager"))
+
+	// A published package with source labels needs both a spec and a status seed patch.
+	newSeedPkgRev := func() *fakePackageRevision {
+		pkgRev := newFakePkgRev("seed-pkg", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
+		pkgRev.key.Revision = 1
+		pkgRev.meta = metav1.ObjectMeta{Labels: map[string]string{"team": "networking"}}
+		return pkgRev
+	}
+
+	tests := []struct {
+		name        string
+		specErr     error
+		statusErr   error
+		expectPatch bool // whether the status seed patch is expected
+		expectError string
+	}{
+		{name: "both seed patches succeed", expectPatch: true},
+		{name: "spec seed failure is returned and the status is not seeded", specErr: fmt.Errorf("webhook denied"), expectError: "failed to seed spec: webhook denied"},
+		{name: "spec seed conflict is ignored", specErr: conflict, expectPatch: true},
+		{name: "status seed failure is returned", statusErr: fmt.Errorf("quota exceeded"), expectPatch: true, expectError: "failed to seed status: quota exceeded"},
+		{name: "status seed conflict is ignored", statusErr: conflict, expectPatch: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pkgRev := newSeedPkgRev()
+			crd := buildPackageRevision(ctx, repo, pkgRev, true)
+
+			mockClient := mockclient.NewMockClient(t)
+			// Seed patches use a single option (the seed field manager), no ForceOwnership.
+			mockClient.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything).
+				Return(tt.specErr).Once()
+			if tt.expectPatch {
+				sw := mockclient.NewMockSubResourceWriter(t)
+				mockClient.EXPECT().Status().Return(sw).Once()
+				sw.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything).
+					Return(tt.statusErr).Once()
+			}
+
+			r := &RepositoryReconciler{Client: mockClient}
+			err := r.applySeedFields(ctx, pkgRev, crd)
+
+			if tt.expectError != "" {
+				assert.EqualError(t, err, tt.expectError)
+				return
+			}
+			assert.NoError(t, err)
+		})
+	}
 }
 
 // --- Tests: Optimization Functions (specFieldsUpToDate, statusFieldsUpToDate, filterSystemLabels) ---

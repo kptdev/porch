@@ -141,7 +141,7 @@ func (r *RepositoryReconciler) syncV1Alpha2Migration(ctx context.Context, repo *
 	}
 	if len(syncResult.Failures) > 0 {
 		log.Info("Some v1alpha2 PackageRevisions failed to sync", "repo", repo.Name,
-			"failed", len(syncResult.Failures), "total", syncResult.Total)
+			"failed", len(syncResult.Failures), "total", syncResult.Total, "skipped", syncResult.Skipped)
 	}
 	return pkgRevSyncResultCondition(repo, syncResult)
 }
