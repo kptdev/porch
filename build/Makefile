@@ -16,7 +16,7 @@ IMAGE_TAG  ?= latest
 IMAGE_REPO ?= ghcr.io/kptdev
 IMAGE_NAME ?= porch-server
 PORCHDIR = $(abspath $(CURDIR)/..)
-ALPINE_VERSION ?= 3.23.3
+ALPINE_VERSION ?= 3.23.8
 
 .PHONY: build-image docker-build
 build-image docker-build:

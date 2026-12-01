@@ -45,6 +45,6 @@ FROM ${DOCKERHUB_MIRROR}/alpine:${ALPINE_VERSION}
 RUN addgroup -g 10001 nonroot && \
     adduser -D -G nonroot -u 10001 nonroot
 
-COPY --from=builder --chown=root:root --chmod=555 /porch-controllers /home/nonroot/porch-controllers
+COPY --from=builder --chown=nonroot:nonroot --chmod=500 /porch-controllers /home/nonroot/porch-controllers
 USER nonroot:nonroot
 ENTRYPOINT ["/home/nonroot/porch-controllers"]

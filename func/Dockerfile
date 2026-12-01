@@ -55,17 +55,17 @@ FROM ${DOCKERHUB_MIRROR}/alpine:${ALPINE_VERSION}
 RUN addgroup -g 10001 nonroot && \
     adduser -D -G nonroot -u 10001 nonroot
 
-COPY --from=apply-setters          --chown=root:root --chmod=555 /usr/local/bin/function /home/nonroot/functions/apply-setters
-COPY --from=ensure-name-substring  --chown=root:root --chmod=555 /usr/local/bin/function /home/nonroot/functions/ensure-name-substring
-COPY --from=search-replace         --chown=root:root --chmod=555 /usr/local/bin/function /home/nonroot/functions/search-replace
-COPY --from=set-annotations        --chown=root:root --chmod=555 /usr/local/bin/function /home/nonroot/functions/set-annotations
-COPY --from=set-image              --chown=root:root --chmod=555 /usr/local/bin/function /home/nonroot/functions/set-image
-COPY --from=set-labels             --chown=root:root --chmod=555 /usr/local/bin/function /home/nonroot/functions/set-labels
-COPY --from=set-namespace          --chown=root:root --chmod=555 /usr/local/bin/function /home/nonroot/functions/set-namespace
-COPY --from=starlark               --chown=root:root --chmod=555 /usr/local/bin/function /home/nonroot/functions/starlark
-COPY --from=upsert-resource        --chown=root:root --chmod=555 /usr/local/bin/function /home/nonroot/functions/upsert-resource
+COPY --from=apply-setters          --chown=nonroot:nonroot --chmod=500 /usr/local/bin/function /home/nonroot/functions/apply-setters
+COPY --from=ensure-name-substring  --chown=nonroot:nonroot --chmod=500 /usr/local/bin/function /home/nonroot/functions/ensure-name-substring
+COPY --from=search-replace         --chown=nonroot:nonroot --chmod=500 /usr/local/bin/function /home/nonroot/functions/search-replace
+COPY --from=set-annotations        --chown=nonroot:nonroot --chmod=500 /usr/local/bin/function /home/nonroot/functions/set-annotations
+COPY --from=set-image              --chown=nonroot:nonroot --chmod=500 /usr/local/bin/function /home/nonroot/functions/set-image
+COPY --from=set-labels             --chown=nonroot:nonroot --chmod=500 /usr/local/bin/function /home/nonroot/functions/set-labels
+COPY --from=set-namespace          --chown=nonroot:nonroot --chmod=500 /usr/local/bin/function /home/nonroot/functions/set-namespace
+COPY --from=starlark               --chown=nonroot:nonroot --chmod=500 /usr/local/bin/function /home/nonroot/functions/starlark
+COPY --from=upsert-resource        --chown=nonroot:nonroot --chmod=500 /usr/local/bin/function /home/nonroot/functions/upsert-resource
 
-COPY --from=builder                --chown=root:root --chmod=555 /server /grpc-health-probe /home/nonroot/
+COPY --from=builder                --chown=nonroot:nonroot --chmod=500 /server /grpc-health-probe /home/nonroot/
 
 USER nonroot:nonroot
 EXPOSE 9445/tcp

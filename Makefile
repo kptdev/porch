@@ -18,7 +18,7 @@ CACHEDIR=$(CURDIR)/.cache
 export PORCHDIR=$(abspath $(CURDIR))
 
 # Base image versions
-export ALPINE_VERSION ?= 3.23.3
+export ALPINE_VERSION ?= 3.23.8
 export GOLANG_BOOKWORM_VERSION ?= 1.26.8-bookworm
 export GOLANG_ALPINE_VERSION ?= 1.26.8-alpine
 
