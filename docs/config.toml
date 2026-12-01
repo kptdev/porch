@@ -99,7 +99,7 @@ version_certmanager = "1.15.0"
 version_docker = "v28.0.4"
 version_go = "1.26.8"
 version_git = "v2.54.0"
-version_kind = "v0.32.0"
+version_kind = "v0.33.0"
 version_kube = "v1.37.0"
 version_kpt = "v1.0.2-pre.4"
 
