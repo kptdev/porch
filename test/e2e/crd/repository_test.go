@@ -441,6 +441,124 @@ var _ = Describe("Repository", Ordered, Label("infra"), func() {
 		}).WithTimeout(defaultTimeout).Should(BeTrue())
 	})
 
+	It("should enforce repository conflict rules in the webhook", func() {
+		// test-blueprints is registered at the repo root in BeforeSuite. Every create
+		// here is a server-side dry run: it goes through the admission webhook and the
+		// CRD's field selectors, but is never stored, so nothing syncs or needs cleanup.
+		newRepo := func(name, url, branch, dir string) *configapi.Repository {
+			return &configapi.Repository{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: env.Namespace},
+				Spec: configapi.RepositorySpec{
+					Type: configapi.RepositoryTypeGit,
+					Git:  &configapi.GitRepository{Repo: url, Branch: branch, Directory: dir},
+				},
+			}
+		}
+		blueprintsURL := giteaRepoURL(testBlueprintsRepo)
+
+		By("listing repositories with the spec.git.repo and spec.git.branch field selectors")
+		// k8sClient talks to the API server directly, so this is a server-side field
+		// selector. It fails with "field label not supported" if the Repository CRD does
+		// not declare these selectableFields; the webhook's fallback would hide that.
+		var selected configapi.RepositoryList
+		Expect(k8sClient.List(env.Ctx, &selected, client.InNamespace(env.Namespace),
+			client.MatchingFields{"spec.git.repo": blueprintsURL, "spec.git.branch": "main"},
+		)).To(Succeed())
+		Expect(selected.Items).NotTo(BeEmpty())
+		for _, r := range selected.Items {
+			Expect(r.Spec.Git.Repo).To(Equal(blueprintsURL))
+			Expect(r.Spec.Git.Branch).To(Equal("main"))
+		}
+		Expect(selected.Items).To(ContainElement(HaveField("Name", Equal(testBlueprintsRepo))))
+
+		By("rejecting a duplicate with the same URL, branch and directory in the same namespace")
+		err := k8sClient.Create(env.Ctx, newRepo("conflict-same", blueprintsURL, "main", ""), client.DryRunAll)
+		Expect(apierrors.IsForbidden(err)).To(BeTrue(), "expected a webhook denial, got: %v", err)
+		Expect(err.Error()).To(ContainSubstring(fmt.Sprintf(
+			"Repository conflict with existing repository: %s/%s", env.Namespace, testBlueprintsRepo)))
+
+		By("rejecting a subdirectory of a repository registered at the root")
+		err = k8sClient.Create(env.Ctx, newRepo("conflict-subdir", blueprintsURL, "main", "basens"), client.DryRunAll)
+		Expect(apierrors.IsForbidden(err)).To(BeTrue(), "expected a webhook denial, got: %v", err)
+		Expect(err.Error()).To(ContainSubstring("Repository conflict with existing repository"))
+
+		By("allowing the same URL on a different branch")
+		Expect(k8sClient.Create(env.Ctx,
+			newRepo("conflict-branch", blueprintsURL, "other-branch", ""), client.DryRunAll)).To(Succeed())
+
+		By("allowing a different URL that looks the same with / replaced by -")
+		lookalikeURL := strings.Replace(blueprintsURL, "/"+testBlueprintsRepo+".git", "/test/blueprints.git", 1)
+		Expect(lookalikeURL).NotTo(Equal(blueprintsURL))
+		Expect(k8sClient.Create(env.Ctx,
+			newRepo("conflict-lookalike", lookalikeURL, "main", ""), client.DryRunAll)).To(Succeed())
+
+		// The exact-duplicate rule only applies within a namespace; nested directories
+		// conflict across namespaces. A dry-run create needs its namespace to exist.
+		ns2 := env.Namespace + "-conflict"
+		Expect(k8sClient.Create(env.Ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns2}})).To(Succeed())
+		DeferCleanup(func() {
+			k8sClient.Delete(env.Ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns2}})
+		})
+		inNS2 := func(r *configapi.Repository) *configapi.Repository {
+			r.Namespace = ns2
+			return r
+		}
+
+		By("allowing the same URL, branch and directory in another namespace - multi tenancy")
+		Expect(k8sClient.Create(env.Ctx,
+			inNS2(newRepo("conflict-other-ns", blueprintsURL, "main", "")), client.DryRunAll)).To(Succeed())
+
+		By("rejecting a subdirectory of the root registration from another namespace")
+		err = k8sClient.Create(env.Ctx,
+			inNS2(newRepo("conflict-subdir-other-ns", blueprintsURL, "main", "basens")), client.DryRunAll)
+		Expect(apierrors.IsForbidden(err)).To(BeTrue(), "expected a webhook denial, got: %v", err)
+		// ns2 holds no repositories, so the conflict must be with one in another namespace.
+		Expect(err.Error()).To(ContainSubstring("Repository conflict with existing repository"))
+	})
+
+	It("should enforce conflict rules for a repository registered at a subdirectory", func() {
+		// The webhook only compares against stored repositories, so one real
+		// registration at a subdirectory is needed; the cases are then dry runs.
+		const siblingsRepo = "conflict-siblings"
+		createGiteaRepo(siblingsRepo)
+		DeferCleanup(deleteGiteaRepo, siblingsRepo)
+		DeferCleanup(cleanupRepo, env.Ctx, env.Namespace, siblingsRepo)
+		registerV1Alpha2Repo(env.Ctx, env.Namespace, siblingsRepo, func(r *configapi.Repository) {
+			r.Spec.Git.Directory = "subdir1"
+		})
+
+		siblingsURL := giteaRepoURL(siblingsRepo)
+		dryRun := func(name, dir string) error {
+			return k8sClient.Create(env.Ctx, &configapi.Repository{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: env.Namespace},
+				Spec: configapi.RepositorySpec{
+					Type: configapi.RepositoryTypeGit,
+					Git:  &configapi.GitRepository{Repo: siblingsURL, Branch: "main", Directory: dir},
+				},
+			}, client.DryRunAll)
+		}
+		expectDenied := func(err error) {
+			Expect(apierrors.IsForbidden(err)).To(BeTrue(), "expected a webhook denial, got: %v", err)
+			Expect(err.Error()).To(ContainSubstring(fmt.Sprintf(
+				"Repository conflict with existing repository: %s/%s", env.Namespace, siblingsRepo)))
+		}
+
+		By("allowing a sibling directory")
+		Expect(dryRun("siblings-subdir2", "subdir2")).To(Succeed())
+
+		By("allowing a sibling whose name only shares a prefix")
+		Expect(dryRun("siblings-subdir10", "subdir10")).To(Succeed())
+
+		By("rejecting the same directory")
+		expectDenied(dryRun("siblings-same", "subdir1"))
+
+		By("rejecting a directory nested inside the registered one")
+		expectDenied(dryRun("siblings-nested", "subdir1/nested"))
+
+		By("rejecting the repository root")
+		expectDenied(dryRun("siblings-root", ""))
+	})
+
 	It("should isolate packages across namespaces", func() {
 		By("creating a second namespace")
 		ns2 := env.Namespace + "-iso"
