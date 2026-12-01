@@ -344,7 +344,7 @@ func (r *PackageRevisionReconciler) reconcileSource(ctx context.Context, pr *por
 	// TODO: CreateNewDraft always receives lifecycle=Draft — consider removing the lifecycle parameter from the interface.
 	draft, err := r.ContentCache.CreateNewDraft(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName, string(porchv1alpha2.PackageRevisionLifecycleDraft))
 	if err != nil {
-		return nil, r.setFailedConditionsAndLog(ctx, pr, sourceOperationType, pkgerrors.Wrapf(err, "create draft"))
+		return r.requeueOrFailSource(ctx, pr, sourceOperationType, pkgerrors.Wrapf(err, "create draft"))
 	}
 
 	// having separate lines for assign & return ensures err is available to the deferred telemetry call above
@@ -407,7 +407,7 @@ func (r *PackageRevisionReconciler) reconcileSubpackageOperation(ctx context.Con
 
 	draft, err := r.ContentCache.CreateDraftFromExisting(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
 	if err != nil {
-		return nil, r.setFailedConditionsAndLog(ctx, pr, subpackageOperationType, pkgerrors.Wrapf(err, "create draft on existing package revision"))
+		return r.requeueOrFailSource(ctx, pr, subpackageOperationType, pkgerrors.Wrapf(err, "create draft on existing package revision"))
 	}
 
 	// having separate lines for assign & return ensures err is available to the deferred telemetry call above
@@ -417,10 +417,11 @@ func (r *PackageRevisionReconciler) reconcileSubpackageOperation(ctx context.Con
 
 // requeueOrFailSource requeues a source step whose repository is not in the
 // cache yet, with the same deadline as the content read path. Any other error fails it.
+// A requeue still returns err, so the step's telemetry records the failed attempt.
 func (r *PackageRevisionReconciler) requeueOrFailSource(ctx context.Context, pr *porchv1alpha2.PackageRevision, operationType string, err error) (*ctrl.Result, error) {
 	if errors.Is(err, repository.ErrRepositoryNotFound) {
 		if result := r.requeueOrFailRender(ctx, pr, err, operationType); result != nil {
-			return result, nil
+			return result, err
 		}
 	}
 	return nil, r.setFailedConditionsAndLog(ctx, pr, operationType, err)
@@ -462,7 +463,7 @@ func (r *PackageRevisionReconciler) finalizeDraftAndUpdateStatus(
 	}
 
 	if err := r.ContentCache.CloseDraft(ctx, repoKey, draft, 0); err != nil {
-		return nil, r.setFailedConditionsAndLog(ctx, pr, operationType, pkgerrors.Wrapf(err, "close draft"))
+		return r.requeueOrFailSource(ctx, pr, operationType, pkgerrors.Wrapf(err, "close draft"))
 	}
 
 	// Read back the created package to get lock info for status.
