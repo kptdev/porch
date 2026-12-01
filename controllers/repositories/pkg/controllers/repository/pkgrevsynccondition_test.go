@@ -46,6 +46,15 @@ func TestBuildPkgRevSyncCondition(t *testing.T) {
 			message:  "18 of 18 PackageRevisions synced",
 		},
 		{
+			name: "SyncCompleteWithSkippedUserCreated",
+			build: func() metav1.Condition {
+				return pkgRevSyncResultCondition(repo, packageRevisionSyncResult{Total: 5, Skipped: 3})
+			},
+			expected: metav1.ConditionTrue,
+			reason:   configapi.ReasonSyncComplete,
+			message:  "5 of 5 PackageRevisions synced (3 user-created PackageRevisions skipped)",
+		},
+		{
 			name:     "SyncCompleteEmptyRepository",
 			build:    func() metav1.Condition { return pkgRevSyncResultCondition(repo, packageRevisionSyncResult{}) },
 			expected: metav1.ConditionTrue,
@@ -65,19 +74,24 @@ func TestBuildPkgRevSyncCondition(t *testing.T) {
 			message:  "2 of 5 PackageRevisions failed to sync: a: conflict; b: quota",
 		},
 		{
+			name: "PartialSyncFailureWithSkippedUserCreated",
+			build: func() metav1.Condition {
+				return pkgRevSyncResultCondition(repo, packageRevisionSyncResult{
+					Total:    5,
+					Skipped:  3,
+					Failures: []packageRevisionSyncFailure{{Name: "a", Err: errors.New("quota")}},
+				})
+			},
+			expected: metav1.ConditionFalse,
+			reason:   configapi.ReasonPartialSyncFailure,
+			message:  "1 of 5 PackageRevisions failed to sync (3 user-created PackageRevisions skipped): a: quota",
+		},
+		{
 			name:     "SyncFailed",
 			build:    func() metav1.Condition { return pkgRevSyncFailedCondition(repo, errors.New("list failed")) },
 			expected: metav1.ConditionFalse,
 			reason:   configapi.ReasonSyncFailed,
 			message:  "PackageRevision sync did not complete: list failed",
-		},
-		{
-			name:     "V1Alpha2SyncDisabled",
-			build:    func() metav1.Condition { return pkgRevSyncDisabledCondition(repo) },
-			expected: metav1.ConditionFalse,
-			reason:   configapi.ReasonV1Alpha2SyncDisabled,
-			message: "repository is annotated with porch.kpt.dev/v1alpha2-migration=true but the controller is running with " +
-				"--repositories.create-v1alpha2-rpkg=false; PackageRevisions are not being synced",
 		},
 	}
 
@@ -85,7 +99,7 @@ func TestBuildPkgRevSyncCondition(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			cond := tt.build()
 
-			assert.Equal(t, configapi.RepositoryPackageRevisionSyncComplete, cond.Type)
+			assert.Equal(t, configapi.RepositoryPackageRevisionsSynced, cond.Type)
 			assert.Equal(t, tt.expected, cond.Status)
 			assert.Equal(t, tt.reason, cond.Reason)
 			assert.Equal(t, tt.message, cond.Message)
@@ -121,6 +135,13 @@ func TestFormatPkgRevSyncFailures(t *testing.T) {
 			expected: "5 of 10 PackageRevisions failed to sync: a: err-a; b: err-b; c: err-c; and 2 more",
 		},
 		{
+			name: "skipped user-created PackageRevisions are reported before the failures",
+			result: packageRevisionSyncResult{Total: 2, Skipped: 1, Failures: []packageRevisionSyncFailure{
+				failure("b", "err-b"), failure("a", "err-a"),
+			}},
+			expected: "2 of 2 PackageRevisions failed to sync (1 user-created PackageRevisions skipped): a: err-a; b: err-b",
+		},
+		{
 			name:     "long errors are truncated",
 			result:   packageRevisionSyncResult{Total: 1, Failures: []packageRevisionSyncFailure{failure("a", longErr)}},
 			expected: "1 of 1 PackageRevisions failed to sync: a: " + longErr[:maxPkgRevSyncErrorLen],
@@ -139,7 +160,7 @@ func TestPkgRevSyncConditionUpdateResolve(t *testing.T) {
 	past := time.Now().Add(-time.Hour).Truncate(time.Second)
 	ready := metav1.Condition{Type: configapi.RepositoryReady, Status: metav1.ConditionTrue, Reason: configapi.ReasonReady}
 	existing := metav1.Condition{
-		Type:               configapi.RepositoryPackageRevisionSyncComplete,
+		Type:               configapi.RepositoryPackageRevisionsSynced,
 		Status:             metav1.ConditionFalse,
 		Reason:             configapi.ReasonPartialSyncFailure,
 		Message:            "1 of 2 failed",

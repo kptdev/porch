@@ -44,7 +44,7 @@ const (
 type SyncDecision struct {
 	Type                  OperationType
 	SyncNecessary         bool
-	UseExponentialBackoff bool          // Use controller backoff instead of fixed interval
+	UseExponentialBackoff bool          // Use controller backoff instead of fixed interval; set only while a full sync is in progress, when no status is written
 	DelayBeforeNextSync   time.Duration // Requeue interval (ignored if UseExponentialBackoff=true)
 }
 
@@ -53,7 +53,7 @@ type SyncResult struct {
 	Status       RepositoryStatus
 	Error        error
 	NextSyncTime *time.Time
-	// PkgRevSync says what to do with the PackageRevisionSyncComplete condition.
+	// PkgRevSync says what to do with the PackageRevisionsSynced condition.
 	// The zero value leaves it unchanged (e.g. when the sync failed before the
 	// PackageRevision sync step).
 	PkgRevSync pkgRevSyncConditionUpdate
@@ -133,7 +133,7 @@ func (s *Sync) PerformAsyncSync(ctx context.Context, repo *api.Repository) {
 
 // syncRepository performs repository synchronization and returns sync metadata.
 //
-// pkgRevSync describes the PackageRevisionSyncComplete condition outcome. It is
+// pkgRevSync describes the PackageRevisionsSynced condition outcome. It is
 // left as the zero value (keep unchanged) when the sync fails before reaching the
 // PackageRevision sync step, because Ready=False already reports those failures.
 func (r *RepositoryReconciler) syncRepository(ctx context.Context, repo *api.Repository) (packageCount int, commitHash string, pkgRevSync pkgRevSyncConditionUpdate, err error) {
@@ -180,17 +180,13 @@ func (r *RepositoryReconciler) syncRepository(ctx context.Context, repo *api.Rep
 		return 0, "", pkgRevSyncConditionUpdate{}, err
 	}
 
-	// For v1alpha2 migration, discover DB-only packages (Draft & Proposed) separately
-	switch {
-	case repo.Annotations[api.AnnotationKeyV1Alpha2Migration] != api.AnnotationValueMigrationEnabled:
+	// For v1alpha2 migration, discover DB-only packages (Draft & Proposed) separately.
+	// v1alpha2Unavailable above has already rejected an annotated repo the controller cannot sync.
+	if isMigrating(repo) {
+		pkgRevSync = setPkgRevSyncCondition(r.syncV1Alpha2Migration(ctx, repo, allPkgRevs))
+	} else {
 		// Not a v1alpha2 repo: no PackageRevisions are synced, so the condition does not apply.
 		pkgRevSync = removePkgRevSyncCondition()
-	case !r.Cfg.CreateV1Alpha2Rpkg:
-		log.Info("Repository is annotated for v1alpha2 but v1alpha2 PackageRevision creation is disabled; PackageRevisions are not being synced",
-			"repo", repo.Name)
-		pkgRevSync = setPkgRevSyncCondition(pkgRevSyncDisabledCondition(repo))
-	default:
-		pkgRevSync = setPkgRevSyncCondition(r.syncV1Alpha2Migration(ctx, repo, allPkgRevs))
 	}
 
 	// Get commit hash (best effort - don't fail sync if this fails)

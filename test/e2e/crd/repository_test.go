@@ -791,7 +791,7 @@ var _ = Describe("Repository", Ordered, Label("infra"), func() {
 		}).WithTimeout(defaultTimeout).Should(ContainElements(pkg+"/v1", pkg+"/v2"))
 	})
 
-	It("should surface partial PackageRevision sync failures via PackageRevisionSyncComplete", func() {
+	It("should surface partial PackageRevision sync failures via PackageRevisionsSynced", func() {
 		// Dedicated namespace: the quota below is namespace-wide and would break
 		// other specs that create PackageRevisions in the shared namespace.
 		ns := env.Namespace + "-pkgrev-sync"
@@ -821,7 +821,7 @@ var _ = Describe("Repository", Ordered, Label("infra"), func() {
 			repo := &configapi.Repository{}
 			g.Expect(k8sClient.Get(env.Ctx, client.ObjectKey{Namespace: ns, Name: testBlueprintsRepo}, repo)).To(Succeed())
 			g.Expect(meta.IsStatusConditionTrue(repo.Status.Conditions, configapi.RepositoryReady)).To(BeTrue())
-			cond := meta.FindStatusCondition(repo.Status.Conditions, configapi.RepositoryPackageRevisionSyncComplete)
+			cond := meta.FindStatusCondition(repo.Status.Conditions, configapi.RepositoryPackageRevisionsSynced)
 			g.Expect(cond).NotTo(BeNil())
 			g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
 			g.Expect(cond.Reason).To(Equal(configapi.ReasonPartialSyncFailure))
@@ -836,7 +836,7 @@ var _ = Describe("Repository", Ordered, Label("infra"), func() {
 		By("verifying a status write without a full sync keeps the condition unchanged")
 		repo := &configapi.Repository{}
 		Expect(k8sClient.Get(env.Ctx, client.ObjectKey{Namespace: ns, Name: testBlueprintsRepo}, repo)).To(Succeed())
-		before := meta.FindStatusCondition(repo.Status.Conditions, configapi.RepositoryPackageRevisionSyncComplete).DeepCopy()
+		before := meta.FindStatusCondition(repo.Status.Conditions, configapi.RepositoryPackageRevisionsSynced).DeepCopy()
 		Expect(before).NotTo(BeNil())
 		// A runOnceAt in the future only acknowledges the spec change: the controller
 		// writes status (observedGeneration) without running a full sync.
@@ -853,7 +853,7 @@ var _ = Describe("Repository", Ordered, Label("infra"), func() {
 			g.Expect(k8sClient.Get(env.Ctx, client.ObjectKey{Namespace: ns, Name: testBlueprintsRepo}, repo)).To(Succeed())
 			g.Expect(repo.Status.ObservedGeneration).To(Equal(repo.Generation))
 		}).WithTimeout(defaultTimeout).WithPolling(defaultInterval).Should(Succeed())
-		after := meta.FindStatusCondition(repo.Status.Conditions, configapi.RepositoryPackageRevisionSyncComplete)
+		after := meta.FindStatusCondition(repo.Status.Conditions, configapi.RepositoryPackageRevisionsSynced)
 		Expect(after).NotTo(BeNil())
 		Expect(after.Status).To(Equal(before.Status))
 		Expect(after.Reason).To(Equal(before.Reason))
@@ -880,7 +880,7 @@ var _ = Describe("Repository", Ordered, Label("infra"), func() {
 
 			repo := &configapi.Repository{}
 			g.Expect(k8sClient.Get(env.Ctx, client.ObjectKey{Namespace: ns, Name: testBlueprintsRepo}, repo)).To(Succeed())
-			cond := meta.FindStatusCondition(repo.Status.Conditions, configapi.RepositoryPackageRevisionSyncComplete)
+			cond := meta.FindStatusCondition(repo.Status.Conditions, configapi.RepositoryPackageRevisionsSynced)
 			g.Expect(cond).NotTo(BeNil())
 			g.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
 			g.Expect(cond.Reason).To(Equal(configapi.ReasonSyncComplete))

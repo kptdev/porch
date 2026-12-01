@@ -25,7 +25,9 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
 	api "github.com/kptdev/porch/api/porchconfig/v1alpha1"
 	configtypes "github.com/kptdev/porch/config/types"
 	"github.com/kptdev/porch/pkg/repository"
@@ -1870,7 +1872,7 @@ func TestInitializeSyncLimiter(t *testing.T) {
 	}
 }
 
-// TestSyncRepositoryPkgRevSyncCondition verifies which PackageRevisionSyncComplete
+// TestSyncRepositoryPkgRevSyncCondition verifies which PackageRevisionsSynced
 // outcome a full sync produces for each repository/controller configuration.
 func TestSyncRepositoryPkgRevSyncCondition(t *testing.T) {
 	ctx := context.Background()
@@ -1882,6 +1884,9 @@ func TestSyncRepositoryPkgRevSyncCondition(t *testing.T) {
 		createV1Alpha2     bool
 		dbDiscoveryErr     error
 		crListErr          error
+		discovered         []repository.PackageRevision
+		crItems            []porchv1alpha2.PackageRevision
+		deleteErr          error
 		connectivityErr    error
 		wantKeep           bool
 		wantRemove         bool
@@ -1926,6 +1931,28 @@ func TestSyncRepositoryPkgRevSyncCondition(t *testing.T) {
 			wantMessageContain: "etcd unavailable",
 		},
 		{
+			name:           "failed PackageRevision delete is PartialSyncFailure",
+			annotated:      true,
+			createV1Alpha2: true,
+			crItems: []porchv1alpha2.PackageRevision{{
+				ObjectMeta: metav1.ObjectMeta{Name: "stale-pr", Namespace: "test-ns", Labels: map[string]string{RepositoryLabel: "test-repo"}},
+			}},
+			deleteErr:          errors.New("delete denied"),
+			wantStatus:         metav1.ConditionFalse,
+			wantReason:         api.ReasonPartialSyncFailure,
+			wantMessageContain: "1 of 1 PackageRevisions failed to sync: stale-pr: delete denied",
+		},
+		{
+			// Not migrated, so the condition must not report SyncComplete.
+			name:               "package with an invalid workspace name is PartialSyncFailure",
+			annotated:          true,
+			createV1Alpha2:     true,
+			discovered:         []repository.PackageRevision{newFakePkgRev("bad-pkg", "invalid_1", porchv1alpha2.PackageRevisionLifecyclePublished)},
+			wantStatus:         metav1.ConditionFalse,
+			wantReason:         api.ReasonPartialSyncFailure,
+			wantMessageContain: `1 of 1 PackageRevisions failed to sync: my-repo.bad-pkg.invalid_1: invalid workspace name "invalid_1"`,
+		},
+		{
 			name:               "clean CR sync is SyncComplete",
 			annotated:          true,
 			createV1Alpha2:     true,
@@ -1957,7 +1984,7 @@ func TestSyncRepositoryPkgRevSyncCondition(t *testing.T) {
 				mockCache.EXPECT().ValidateRepositoryHistory(ctx, repo).Return(nil)
 				mockCache.EXPECT().OpenRepository(ctx, repo).Return(mockRepository, nil)
 				mockRepository.EXPECT().Refresh(ctx).Return(nil)
-				mockRepository.EXPECT().ListPackageRevisions(ctx, allFilter).Return(nil, nil)
+				mockRepository.EXPECT().ListPackageRevisions(ctx, allFilter).Return(tt.discovered, nil)
 				mockRepository.EXPECT().BranchCommitHash(ctx).Return("abc123", nil)
 
 				if tt.annotated {
@@ -1965,7 +1992,12 @@ func TestSyncRepositoryPkgRevSyncCondition(t *testing.T) {
 					mockCache.EXPECT().ListPackageRevisions(ctx, mock.Anything).Return(nil, tt.dbDiscoveryErr)
 					if tt.dbDiscoveryErr == nil {
 						mockClient.EXPECT().List(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevisionList"), mock.Anything, mock.Anything).
-							Return(tt.crListErr)
+							Run(func(_ context.Context, list client.ObjectList, _ ...client.ListOption) {
+								list.(*porchv1alpha2.PackageRevisionList).Items = tt.crItems
+							}).Return(tt.crListErr)
+						for range tt.crItems {
+							mockClient.EXPECT().Delete(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision")).Return(tt.deleteErr).Once()
+						}
 					}
 				}
 			}
@@ -1987,7 +2019,7 @@ func TestSyncRepositoryPkgRevSyncCondition(t *testing.T) {
 			default:
 				require.NoError(t, err, "PackageRevision sync problems must not fail the repository sync")
 				require.NotNil(t, pkgRevSync.condition)
-				assert.Equal(t, api.RepositoryPackageRevisionSyncComplete, pkgRevSync.condition.Type)
+				assert.Equal(t, api.RepositoryPackageRevisionsSynced, pkgRevSync.condition.Type)
 				assert.Equal(t, tt.wantStatus, pkgRevSync.condition.Status)
 				assert.Equal(t, tt.wantReason, pkgRevSync.condition.Reason)
 				assert.Contains(t, pkgRevSync.condition.Message, tt.wantMessageContain)

@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/kptdev/porch/api/porch/key"
@@ -187,12 +188,12 @@ func filterValidDraftsLogic(drafts []repository.PackageRevision) []repository.Pa
 
 // syncV1Alpha2Migration discovers and migrates v1alpha1 packages to v1alpha2 CRDs.
 // On DB discovery errors, migration is aborted to prevent deleteStalePackageRevisions from deleting existing CRDs.
-// Packages with invalid workspace names (DNS-1123 constraint) are filtered out and skipped.
+// Packages with invalid workspace names (DNS-1123 constraint) are not migrated and are reported as failures.
 //
 // When invalid workspace names are encountered, the user must recreate the package revision
 // with a valid workspace name (max 63 characters, lowercase, alphanumeric and hyphens only).
 //
-// It returns the PackageRevisionSyncComplete condition describing the outcome.
+// It returns the PackageRevisionsSynced condition describing the outcome.
 func (r *RepositoryReconciler) syncV1Alpha2Migration(ctx context.Context, repo *configapi.Repository, discoveredPkgRevs []repository.PackageRevision) metav1.Condition {
 	log := log.FromContext(ctx)
 
@@ -225,9 +226,14 @@ func (r *RepositoryReconciler) syncV1Alpha2Migration(ctx context.Context, repo *
 		log.Error(err, "Failed to sync v1alpha2 PackageRevisions during migration", "repo", repo.Name)
 		return pkgRevSyncFailedCondition(repo, err)
 	}
+	invalidStart := len(syncResult.Failures)
+	syncResult.addInvalidWorkspaceFailures(slices.Concat(discoveredPkgRevs, dbOnlyPkgRevs))
+	for _, failure := range syncResult.Failures[invalidStart:] {
+		log.Error(failure.Err, "Failed to migrate PackageRevision", "name", failure.Name)
+	}
 	if len(syncResult.Failures) > 0 {
 		log.Info("Some v1alpha2 PackageRevisions failed to sync", "repo", repo.Name,
-			"failed", len(syncResult.Failures), "total", syncResult.Total)
+			"failed", len(syncResult.Failures), "total", syncResult.Total, "skipped", syncResult.Skipped)
 	}
 	return pkgRevSyncResultCondition(repo, syncResult)
 }

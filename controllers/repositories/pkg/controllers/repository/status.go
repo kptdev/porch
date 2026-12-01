@@ -77,13 +77,13 @@ func buildRepositoryCondition(repo *configapi.Repository, status RepositoryStatu
 }
 
 // updateRepoStatusWithBackoff updates status with retry logic using Server-Side Apply.
-// The PackageRevisionSyncComplete condition is carried over unchanged.
+// The PackageRevisionsSynced condition is carried over unchanged.
 func (r *RepositoryReconciler) updateRepoStatusWithBackoff(ctx context.Context, repo *configapi.Repository, status RepositoryStatus, syncError error, nextSyncTime *time.Time) error {
 	return r.updateRepoStatusWithPkgRevSync(ctx, repo, status, syncError, nextSyncTime, pkgRevSyncConditionUpdate{})
 }
 
 // updateRepoStatusWithPkgRevSync is updateRepoStatusWithBackoff that also applies
-// pkgRevSync to the PackageRevisionSyncComplete condition. The conditions list is
+// pkgRevSync to the PackageRevisionsSynced condition. The conditions list is
 // replaced on every apply, so the condition is carried over unless pkgRevSync changes it.
 func (r *RepositoryReconciler) updateRepoStatusWithPkgRevSync(ctx context.Context, repo *configapi.Repository, status RepositoryStatus, syncError error, nextSyncTime *time.Time, pkgRevSync pkgRevSyncConditionUpdate) error {
 	errorMsg := ""

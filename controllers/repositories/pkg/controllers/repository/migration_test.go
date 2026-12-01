@@ -882,7 +882,7 @@ func TestSyncRepository_V1Alpha2UnavailableDoesNotTouchTheCache(t *testing.T) {
 	require.ErrorIs(t, err, errV1Alpha2Unavailable)
 	assert.Zero(t, count)
 	assert.Empty(t, hash)
-	assert.Equal(t, pkgRevSyncConditionUpdate{}, pkgRevSync, "the PackageRevisionSyncComplete condition is left unchanged")
+	assert.Equal(t, pkgRevSyncConditionUpdate{}, pkgRevSync, "the PackageRevisionsSynced condition is left unchanged")
 }
 
 // The failure is reported as an error status with a long retry, not a tight loop.

@@ -555,7 +555,8 @@ func TestReconcileSyncInProgress(t *testing.T) {
 		}
 	}).Return(nil)
 
-	setupMockStatusWriter(t, mockClient, nil)
+	// No Status() expectation: the mock fails the test if Reconcile writes status
+	// while the sync is in progress, since that write could overwrite the sync's result.
 
 	r := newTestReconciler(mockClient, mockCache)
 	result, err := r.Reconcile(ctx, req)

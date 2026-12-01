@@ -372,13 +372,13 @@ func TestBuildRepositoryCondition(t *testing.T) {
 }
 
 // TestUpdateRepoStatusPkgRevSyncCondition verifies how status writes treat the
-// PackageRevisionSyncComplete condition. The conditions list is replaced on every
+// PackageRevisionsSynced condition. The conditions list is replaced on every
 // apply, so whatever is not in the patch is dropped from the Repository.
 func TestUpdateRepoStatusPkgRevSyncCondition(t *testing.T) {
 	_, ctx := setupTest()
 	past := time.Now().Add(-time.Hour).Truncate(time.Second)
 	existing := metav1.Condition{
-		Type:               configapi.RepositoryPackageRevisionSyncComplete,
+		Type:               configapi.RepositoryPackageRevisionsSynced,
 		Status:             metav1.ConditionFalse,
 		Reason:             configapi.ReasonPartialSyncFailure,
 		Message:            "13 of 18 PackageRevisions failed to sync",
@@ -463,7 +463,7 @@ func TestUpdateRepoStatusPkgRevSyncCondition(t *testing.T) {
 			require.NotNil(t, patched)
 			require.NotNil(t, meta.FindStatusCondition(patched.Status.Conditions, configapi.RepositoryReady))
 
-			cond := meta.FindStatusCondition(patched.Status.Conditions, configapi.RepositoryPackageRevisionSyncComplete)
+			cond := meta.FindStatusCondition(patched.Status.Conditions, configapi.RepositoryPackageRevisionsSynced)
 			if tt.expectAbsent {
 				assert.Nil(t, cond)
 				return
