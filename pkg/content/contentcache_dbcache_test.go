@@ -31,10 +31,10 @@ import (
 
 const testDBDataSource = "postgresql://porch:porch@localhost:55439/porch"
 
-// TestGetPackageContent_RepoMissingFromDBCache checks that a repository the
-// DB cache has not opened surfaces as ErrRepositoryNotFound, which callers
-// treat as transient.
-func TestGetPackageContent_RepoMissingFromDBCache(t *testing.T) {
+// TestRepoMissingFromDBCache checks that a repository the DB cache has not
+// opened surfaces as ErrRepositoryNotFound from the content read and the draft
+// calls, which callers treat as transient.
+func TestRepoMissingFromDBCache(t *testing.T) {
 	config := embeddedpostgres.DefaultConfig().
 		Username("porch").Password("porch").Database("porch").Port(55439).
 		RuntimePath(t.TempDir())
@@ -63,6 +63,12 @@ func TestGetPackageContent_RepoMissingFromDBCache(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = dbcache.CloseDB(context.Background()) })
 
-	_, err = NewAccessor(cache, nil).GetPackageContent(t.Context(), testRepoKey, testPkg, testWS)
+	cc := NewAccessor(cache, nil)
+	_, err = cc.GetPackageContent(t.Context(), testRepoKey, testPkg, testWS)
 	assert.ErrorIs(t, err, repository.ErrRepositoryNotFound)
+	_, err = cc.CreateNewDraft(t.Context(), testRepoKey, testPkg, testWS, "Draft")
+	assert.ErrorIs(t, err, repository.ErrRepositoryNotFound)
+	_, err = cc.CreateDraftFromExisting(t.Context(), testRepoKey, testPkg, testWS)
+	assert.ErrorIs(t, err, repository.ErrRepositoryNotFound)
+	assert.ErrorIs(t, cc.CloseDraft(t.Context(), testRepoKey, nil, 0), repository.ErrRepositoryNotFound)
 }
