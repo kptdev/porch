@@ -68,7 +68,7 @@ func (r *PackageRevisionReconciler) reconcileSource(ctx context.Context, pr *por
 	// TODO: CreateNewDraft always receives lifecycle=Draft — consider removing the lifecycle parameter from the interface.
 	draft, err := r.ContentAccess.CreateNewDraft(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName, string(porchv1alpha2.PackageRevisionLifecycleDraft))
 	if err != nil {
-		return nil, r.setFailedConditionsAndLog(ctx, pr, sourceOperationType, pkgerrors.Wrapf(err, "create draft"))
+		return r.requeueOrFailOperation(ctx, pr, sourceOperationType, pkgerrors.Wrapf(err, "create draft"))
 	}
 
 	// having separate lines for assign & return ensures err is available to the deferred telemetry call above
