@@ -1,4 +1,4 @@
-// Copyright 2025 The kpt Authors
+// Copyright 2025-2026 The kpt Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -239,6 +239,38 @@ func TestValidatePackagePathOverlap(t *testing.T) {
 		packageName: "new",
 	}
 	assert.NoError(t, ValidatePackagePathOverlap(newPr, []PackageRevision{differentRepoRev}))
+}
+
+func TestValidatePackagePathOverlap_LeadingSlash(t *testing.T) {
+	existing := &fakePackageRevision{
+		repoName:    "repo1",
+		packageName: "subdirectory/example-package",
+	}
+	newPr := &porchapi.PackageRevision{
+		Spec: porchapi.PackageRevisionSpec{
+			PackageName:    "/subdirectory/example-package",
+			RepositoryName: "repo1",
+		},
+	}
+	err := ValidatePackagePathOverlap(newPr, []PackageRevision{existing})
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "already exists")
+
+	newPr.Spec.PackageName = "/subdirectory/example-package/nested"
+	err = ValidatePackagePathOverlap(newPr, []PackageRevision{existing})
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "conflicts")
+
+	newPr.Spec.PackageName = "/subdirectory/other-package"
+	assert.NoError(t, ValidatePackagePathOverlap(newPr, []PackageRevision{existing}))
+}
+
+func TestNormalizePackageName(t *testing.T) {
+	assert.Equal(t, "pkg", NormalizePackageName("pkg"))
+	assert.Equal(t, "pkg", NormalizePackageName("/pkg"))
+	assert.Equal(t, "dir/pkg", NormalizePackageName("/dir/pkg/"))
+	assert.Equal(t, "dir/pkg", NormalizePackageName("dir//pkg"))
+	assert.Equal(t, "pkg", NormalizePackageName("/../pkg"))
 }
 
 func TestWriteResourcesToFS(t *testing.T) {

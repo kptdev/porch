@@ -16,6 +16,8 @@ package util
 
 import (
 	"context"
+	"path"
+	"strings"
 
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -26,8 +28,9 @@ func PackageAlreadyExistsV1Alpha2(ctx context.Context, c client.Client, reposito
 	if err := c.List(ctx, &list, &client.ListOptions{Namespace: namespace}); err != nil {
 		return false, err
 	}
+	packageName = strings.Trim(path.Clean("/"+packageName), "/")
 	for _, pr := range list.Items {
-		if pr.Spec.RepositoryName == repository && pr.Spec.PackageName == packageName {
+		if pr.Spec.RepositoryName == repository && strings.Trim(path.Clean("/"+pr.Spec.PackageName), "/") == packageName {
 			return true, nil
 		}
 	}
