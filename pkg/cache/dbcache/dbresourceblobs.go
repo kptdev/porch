@@ -25,6 +25,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -86,16 +87,16 @@ var resourceBlobTimings = resourceBlobSweepTimings{
 
 // resourceBlobSweepTimingsFromEnv reads the sweep timing overrides. A missing, malformed or too small value is
 // logged and replaced by its default, so a bad setting can never shorten the grace below the safe minimum.
-func resourceBlobSweepTimingsFromEnv(lookup func(string) (string, bool)) resourceBlobSweepTimings {
+func resourceBlobSweepTimingsFromEnv() resourceBlobSweepTimings {
 	return resourceBlobSweepTimings{
-		interval: durationFromEnv(lookup, envResourceBlobSweepInterval, defaultResourceBlobSweepInterval, minResourceBlobSweepInterval),
-		grace:    durationFromEnv(lookup, envResourceBlobSweepGrace, defaultResourceBlobSweepGrace, minResourceBlobSweepGrace),
+		interval: durationFromEnv(envResourceBlobSweepInterval, defaultResourceBlobSweepInterval, minResourceBlobSweepInterval),
+		grace:    durationFromEnv(envResourceBlobSweepGrace, defaultResourceBlobSweepGrace, minResourceBlobSweepGrace),
 	}
 }
 
-func durationFromEnv(lookup func(string) (string, bool), name string, def, minimum time.Duration) time.Duration {
-	raw, found := lookup(name)
-	if !found || raw == "" {
+func durationFromEnv(name string, def, minimum time.Duration) time.Duration {
+	raw := os.Getenv(name)
+	if raw == "" {
 		return def
 	}
 	d, err := time.ParseDuration(raw)

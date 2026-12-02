@@ -254,9 +254,6 @@ func (t *DbTestSuite) TestResourceBlobSweeperRunsUntilCancelled() {
 }
 
 func TestResourceBlobSweepTimingsFromEnv(t *testing.T) {
-	env := func(vars map[string]string) func(string) (string, bool) {
-		return func(name string) (string, bool) { v, ok := vars[name]; return v, ok }
-	}
 	defaults := resourceBlobSweepTimings{interval: defaultResourceBlobSweepInterval, grace: defaultResourceBlobSweepGrace}
 
 	for name, tc := range map[string]struct {
@@ -283,7 +280,13 @@ func TestResourceBlobSweepTimingsFromEnv(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, tc.want, resourceBlobSweepTimingsFromEnv(env(tc.vars)))
+			// An empty value is treated as unset, and t.Setenv restores the original after the subtest.
+			t.Setenv(envResourceBlobSweepInterval, "")
+			t.Setenv(envResourceBlobSweepGrace, "")
+			for k, v := range tc.vars {
+				t.Setenv(k, v)
+			}
+			assert.Equal(t, tc.want, resourceBlobSweepTimingsFromEnv())
 		})
 	}
 }

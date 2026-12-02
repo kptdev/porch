@@ -17,7 +17,6 @@ package dbcache
 import (
 	"context"
 	"fmt"
-	"os"
 
 	"github.com/kptdev/porch/pkg/cache/repomap"
 	cachetypes "github.com/kptdev/porch/pkg/cache/types"
@@ -47,7 +46,7 @@ func (f *DBCacheFactory) NewCache(ctx context.Context, options cachetypes.CacheO
 
 	// Package revision deletes remove file mappings only; this frees the file contents nothing references any more.
 	// The caller's context may belong to a single request or reconcile, so the sweeper must outlive it.
-	resourceBlobTimings = resourceBlobSweepTimingsFromEnv(os.LookupEnv)
+	resourceBlobTimings = resourceBlobSweepTimingsFromEnv()
 	go runResourceBlobSweeper(context.WithoutCancel(ctx), resourceBlobTimings.interval)
 	return &dbCache{
 		repositories:    repomap.SafeRepoMap{},
