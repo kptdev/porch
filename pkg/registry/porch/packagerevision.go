@@ -439,12 +439,6 @@ func (r *packageCommon) checkIfUpstreamIsReferenced(ctx context.Context, apiPkgR
 	ns, _ := genericapirequest.NamespaceFrom(ctx)
 	// One extra, to detect truncation.
 	refs, err := r.cad.FindAllUpstreamReferencesInRepositories(ctx, ns, apiPkgRev.Name, maxBlockersListed+1)
-	if errors.Is(err, cachetypes.ErrUpstreamReferencesIncomplete) {
-		klog.InfoS("[API] Upstream references of PackageRevision could not all be checked",
-			pctx.LogMetadataFromWithExtras(ctx, blockerLogFields(refs)...)...)
-		return apierrors.NewForbidden(porchapi.Resource("packagerevisions"), apiPkgRev.Name,
-			errors.New(incompleteMessage(ns, refs)))
-	}
 	if err != nil {
 		klog.ErrorS(err, "[API] Failed to check if upstream is referenced for PackageRevision", pctx.LogMetadataFrom(ctx)...)
 		return apierrors.NewInternalError(fmt.Errorf("cannot verify upstream references (retry later): %w", err))
@@ -484,15 +478,6 @@ func blockerLogFields(refs []cachetypes.DownstreamReference) []any {
 		fields = append(fields, "blockersOmitted", omitted)
 	}
 	return fields
-}
-
-// incompleteMessage refuses a deletion whose dependents could not all be checked.
-func incompleteMessage(namespace string, refs []cachetypes.DownstreamReference) string {
-	msg := "PackageRevision may be referenced by downstream packages: too many Kptfiles mention it to check them all"
-	if len(refs) > 0 {
-		msg += ". " + blockedMessage(namespace, refs)
-	}
-	return msg
 }
 
 // blockedMessage lists the dependents and the remedy.

@@ -1042,14 +1042,14 @@ func (t *DbTestSuite) TestFindKptfileUpstreamReferences() {
 	for _, ref := range refs {
 		got[ref.Name] = ref.Subpackage
 	}
-	t.Len(refs, 7, "each dependent is listed once: %+v", refs)
+	t.Len(refs, 6, "each dependent is listed once: %+v", refs)
 	t.Contains(got, quoted, "a quoted name matches")
 	t.Contains(got, commented, "a name with an inline comment matches")
 	t.Contains(got, flow, "a flow-style reference matches")
 	t.Equal("", got[cloned], "clone by task is a whole-package dependent")
 	t.Equal("", got[copied], "copy is found by its root Kptfile")
-	t.Contains([]string{"network", "deep/sub"}, got[parent], "parent is found through a subpackage")
-	t.Equal("bad", got[broken], "an unparseable Kptfile that mentions the upstream fails closed")
+	t.Equal("deep/sub", got[parent], "parent is found through its subpackages, listed with the first path")
+	t.NotContains(got, broken, "an unparseable Kptfile cannot be indexed, so its upstream is not found")
 
 	capped, err := findUpstreamRefsFromDB(t.Context(), ns, upstream, 2)
 	t.Require().NoError(err)
@@ -1057,7 +1057,7 @@ func (t *DbTestSuite) TestFindKptfileUpstreamReferences() {
 
 	taskOnly, err := findUpstreamRefsFromDB(t.Context(), ns, upstream, 1)
 	t.Require().NoError(err)
-	t.Equal([]cachetypes.DownstreamReference{{Name: cloned}}, taskOnly, "a full task lookup skips the scan")
+	t.Equal([]cachetypes.DownstreamReference{{Name: cloned}}, taskOnly, "a full task lookup skips the index lookup")
 
 	disabled, err := findUpstreamRefsFromDB(t.Context(), ns, upstream, 0)
 	t.Require().NoError(err)
@@ -1068,9 +1068,9 @@ func (t *DbTestSuite) TestFindKptfileUpstreamReferences() {
 	t.Empty(none)
 }
 
-// TestFindKptfileUpstreamRefsNotHiddenByFalsePositives checks a real dependent is found after many
-// Kptfiles that mention the upstream without using it.
-func (t *DbTestSuite) TestFindKptfileUpstreamRefsNotHiddenByFalsePositives() {
+// TestFindIndexedUpstreamRefsIgnoresTextMentions checks a real dependent is found among many
+// Kptfiles that mention the upstream without using it, however many there are.
+func (t *DbTestSuite) TestFindIndexedUpstreamRefsIgnoresTextMentions() {
 	mockCache := mockcachetypes.NewMockCache(t.T())
 	cachetypes.CacheInstance = mockCache
 	mockCache.EXPECT().GetRepository(mock.Anything).Return(&dbRepository{})
@@ -1099,14 +1099,6 @@ func (t *DbTestSuite) TestFindKptfileUpstreamRefsNotHiddenByFalsePositives() {
 	refs, err := findUpstreamRefsFromDB(t.Context(), ns, upstream, 21)
 	t.Require().NoError(err)
 	t.Equal([]cachetypes.DownstreamReference{{Name: real}}, refs)
-
-	// With a budget below the number of mentions, the lookup fails closed.
-	saved := kptfileCandidateBudget
-	kptfileCandidateBudget = 50
-	defer func() { kptfileCandidateBudget = saved }()
-	refs, err = findUpstreamRefsFromDB(t.Context(), ns, upstream, 21)
-	t.ErrorIs(err, cachetypes.ErrUpstreamReferencesIncomplete)
-	t.Empty(refs)
 }
 
 func (t *DbTestSuite) TestFindUpstreamRefsQueryErrors() {
@@ -1117,7 +1109,7 @@ func (t *DbTestSuite) TestFindUpstreamRefsQueryErrors() {
 	_, err := findUpstreamRefsFromDB(ctx, "ns", "up.pkg.v1", 21)
 	t.ErrorContains(err, "upstream reference query failed")
 	t.ErrorContains(findTaskUpstreamRefs(ctx, "ns", "up.pkg.v1", newRefs()), "upstream reference query failed")
-	t.ErrorContains(findKptfileUpstreamRefs(ctx, "ns", "up.pkg.v1", newRefs()), "subpackage upstream reference query failed")
+	t.ErrorContains(findIndexedUpstreamRefs(ctx, "ns", "up.pkg.v1", newRefs()), "find dependents of ns/up.pkg.v1")
 }
 
 func (t *DbTestSuite) TestDBCacheFindAllUpstreamReferences() {

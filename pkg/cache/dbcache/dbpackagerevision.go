@@ -589,6 +589,8 @@ func (pr *dbPackageRevision) UpdateKptfileContent(ctx context.Context, kptfileCo
 		return err
 	}
 
+	// Not indexed: callers never change the upstream, and pr.resources may hold only the Kptfile,
+	// which would drop subpackage rows. The next full write re-indexes.
 	if err := pkgRevResourceWriteToDB(ctx, pr.Key(), kptfile.KptFileName, kptfileContent); err != nil {
 		return fmt.Errorf("writing Kptfile for %+v: %w", pr.KubeObjectName(), err)
 	}

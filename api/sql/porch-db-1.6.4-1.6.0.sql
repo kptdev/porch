@@ -21,3 +21,6 @@ DROP INDEX IF EXISTS idx_packages_k8s_name_pkg;
 
 ALTER TABLE package_revisions
     DROP COLUMN IF EXISTS last_pushed_db_updated;
+DROP TABLE IF EXISTS package_dependents_state;
+DROP INDEX IF EXISTS idx_package_dependents_dependent;
+DROP TABLE IF EXISTS package_dependents;
