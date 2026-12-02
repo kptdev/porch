@@ -68,10 +68,10 @@ func TestPackageAlreadyExistsV1Alpha2(t *testing.T) {
 	assert.NoError(t, err)
 	assert.False(t, exists)
 
-	// a leading slash means the repository root, so it names the same package
-	exists, err = PackageAlreadyExistsV1Alpha2(context.Background(), c, "repo", "/my-pkg", "ns")
-	assert.NoError(t, err)
-	assert.True(t, exists)
+	// a leading slash is rejected, the name is relative to the repository path
+	_, err = PackageAlreadyExistsV1Alpha2(context.Background(), c, "repo", "/my-pkg", "ns")
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot start with a slash")
 }
 
 // withFieldIndexes mirrors fakeindex.WithV1Alpha2FieldIndexes; that package imports util, so it

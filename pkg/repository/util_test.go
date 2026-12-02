@@ -241,7 +241,7 @@ func TestValidatePackagePathOverlap(t *testing.T) {
 	assert.NoError(t, ValidatePackagePathOverlap(newPr, []PackageRevision{differentRepoRev}))
 }
 
-func TestValidatePackagePathOverlap_LeadingSlash(t *testing.T) {
+func TestValidatePackagePathOverlap_NestedExisting(t *testing.T) {
 	existing := &fakePackageRevision{
 		repoName:    "repo1",
 		packagePath: "subdirectory",
@@ -249,7 +249,7 @@ func TestValidatePackagePathOverlap_LeadingSlash(t *testing.T) {
 	}
 	newPr := &porchapi.PackageRevision{
 		Spec: porchapi.PackageRevisionSpec{
-			PackageName:    "/subdirectory/example-package",
+			PackageName:    "subdirectory/example-package",
 			RepositoryName: "repo1",
 		},
 	}
@@ -257,25 +257,27 @@ func TestValidatePackagePathOverlap_LeadingSlash(t *testing.T) {
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "already exists")
 
-	newPr.Spec.PackageName = "/subdirectory/example-package/nested"
-	err = ValidatePackagePathOverlap(newPr, []PackageRevision{existing})
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "conflicts")
-
-	newPr.Spec.PackageName = "/subdirectory/other-package"
-	assert.NoError(t, ValidatePackagePathOverlap(newPr, []PackageRevision{existing}))
-
 	// a root level package with the same leaf name is a different package
-	newPr.Spec.PackageName = "/example-package"
+	newPr.Spec.PackageName = "example-package"
 	assert.NoError(t, ValidatePackagePathOverlap(newPr, []PackageRevision{existing}))
 }
 
-func TestNormalizePackageName(t *testing.T) {
-	assert.Equal(t, "pkg", NormalizePackageName("pkg"))
-	assert.Equal(t, "pkg", NormalizePackageName("/pkg"))
-	assert.Equal(t, "dir/pkg", NormalizePackageName("/dir/pkg/"))
-	assert.Equal(t, "dir/pkg", NormalizePackageName("dir//pkg"))
-	assert.Equal(t, "pkg", NormalizePackageName("/../pkg"))
+func TestValidatePackagePathOverlap_LeadingSlash(t *testing.T) {
+	for _, name := range []string{"/pkg", "/subdirectory/pkg", "/"} {
+		newPr := &porchapi.PackageRevision{
+			Spec: porchapi.PackageRevisionSpec{PackageName: name, RepositoryName: "repo1"},
+		}
+		err := ValidatePackagePathOverlap(newPr, nil)
+		assert.Error(t, err, name)
+		assert.Contains(t, err.Error(), "cannot start with a slash")
+	}
+}
+
+func TestValidatePackageName(t *testing.T) {
+	assert.NoError(t, ValidatePackageName("pkg"))
+	assert.NoError(t, ValidatePackageName("dir/pkg"))
+	assert.Error(t, ValidatePackageName("/pkg"))
+	assert.Error(t, ValidatePackageName("/dir/pkg"))
 }
 
 func TestWriteResourcesToFS(t *testing.T) {

@@ -135,15 +135,22 @@ func KptUpstreamLock2KptUpstream(kptLock kptfilev1.Locator) kptfilev1.Upstream {
 	return kptUpstream
 }
 
-// NormalizePackageName returns the package path relative to the repository
-// root, so "/dir/pkg" and "dir/pkg" name the same package.
-func NormalizePackageName(name string) string {
-	return strings.Trim(path.Clean("/"+name), "/")
+// ValidatePackageName rejects package names that start with a slash. The name
+// is always relative to the path configured on the Repository, so a leading
+// slash is ambiguous (repository root or git repository root).
+func ValidatePackageName(name string) error {
+	if path.IsAbs(name) {
+		return fmt.Errorf("package name %q must be relative to the repository path and cannot start with a slash", name)
+	}
+	return nil
 }
 
 // ValidatePackagePathOverlap checks for path conflicts with existing packages
 func ValidatePackagePathOverlap(newPr *porchapi.PackageRevision, existingRevs []PackageRevision) error {
-	newPath := NormalizePackageName(newPr.Spec.PackageName)
+	if err := ValidatePackageName(newPr.Spec.PackageName); err != nil {
+		return err
+	}
+	newPath := newPr.Spec.PackageName
 	existingPaths := make(map[string]bool)
 	for _, r := range existingRevs {
 		pkgPath := r.Key().PkgKey.ToPkgPathname()
