@@ -16,7 +16,6 @@ package dbcache
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"time"
 
@@ -262,10 +261,15 @@ func (t *DbTestSuite) TestBackfillDependents() {
 	t.Require().NoError(backfillDependents(t.Context()))
 	t.Equal(want, f.dependentsOf(depsUpstream))
 
-	// With the current version recorded, it does not run again.
+	// With the current version recorded, it starts the repair instead of rebuilding.
 	wipe()
+	saved := runDependentsRepair
+	repairs := 0
+	runDependentsRepair = func(context.Context) { repairs++ }
 	t.Require().NoError(backfillDependents(t.Context()))
-	t.Empty(f.dependentsOf(depsUpstream), "an index built by the current version is left alone")
+	runDependentsRepair = saved
+	t.Equal(1, repairs)
+	t.Empty(f.dependentsOf(depsUpstream), "no synchronous rebuild")
 
 	// A different recorded version triggers a rebuild.
 	setState("0")
@@ -423,8 +427,8 @@ func (t *DbTestSuite) TestRevisionDeleteFailureKeepsBlocking() {
 	t.Len(f.dependentsOf(depsUpstream), 1, "and still blocks its upstream")
 }
 
-// TestIndexDeleteFailureDoesNotFailRevisionDelete checks leftover rows of a deleted revision do not block.
-func (t *DbTestSuite) TestIndexDeleteFailureDoesNotFailRevisionDelete() {
+// TestIndexDeleteFailureAbortsRevisionDelete checks the revision and its rows are deleted together.
+func (t *DbTestSuite) TestIndexDeleteFailureAbortsRevisionDelete() {
 	f := t.newDependentsFixture("dep-idx-del-fail-ns", "dep-idx-del-fail-repo")
 	defer f.cleanup()
 
@@ -434,11 +438,108 @@ func (t *DbTestSuite) TestIndexDeleteFailureDoesNotFailRevisionDelete() {
 	err := pkgRevDeleteFromDB(t.Context(), pr.Key())
 	restore()
 
+	t.Require().Error(err)
+	_, err = pkgRevReadFromDB(t.Context(), pr.Key(), true, selector.AllFiles)
+	t.NoError(err, "the revision is still there")
+	t.NotEmpty(t.resourcesOf(pr.Key()), "with its resources")
+	t.Len(f.dependentsOf(depsUpstream), 1, "and still blocks its upstream")
+
+	t.Require().NoError(pkgRevDeleteFromDB(t.Context(), pr.Key()))
+	t.Zero(f.indexRows())
+}
+
+// TestRevisionDeleteWaitsForDependentLock checks a delete cannot interleave with a writer of the same name.
+func (t *DbTestSuite) TestRevisionDeleteWaitsForDependentLock() {
+	f := t.newDependentsFixture("dep-del-lock-ns", "dep-del-lock-repo")
+	defer f.cleanup()
+
+	pr := f.store("cloned", "v1", 1, map[string]string{"Kptfile": kptfileWithUpstreamRef("cloned", depsUpstream)})
+
+	holder, err := GetDB().db.BeginTx(t.Context(), nil)
 	t.Require().NoError(err)
-	_, err = pkgRevReadFromDB(t.Context(), pr.Key(), false, selector.AllFiles)
-	t.ErrorIs(err, sql.ErrNoRows, "the revision is deleted")
-	t.Equal(1, f.indexRows(), "its index row is left behind")
-	t.Empty(f.dependentsOf(depsUpstream), "but it does not block")
+	defer holder.Rollback() //nolint:errcheck
+	t.Require().NoError(dependents.Lock(t.Context(), holder, pr.Key().K8SNS(), pr.Key().K8SName()))
+
+	done := make(chan error, 1)
+	go func() { done <- pkgRevDeleteFromDB(t.Context(), pr.Key()) }()
+
+	select {
+	case err := <-done:
+		t.Failf("delete did not wait for the lock", "finished with %v", err)
+		return
+	case <-time.After(500 * time.Millisecond):
+	}
+	t.Len(f.dependentsOf(depsUpstream), 1, "nothing is deleted while the lock is held")
+
+	t.Require().NoError(holder.Commit())
+	select {
+	case err := <-done:
+		t.Require().NoError(err)
+	case <-time.After(30 * time.Second):
+		t.FailNow("delete did not finish after the lock was released")
+	}
+	t.Zero(f.indexRows())
+}
+
+// TestUnreadableKptfileKeepsItsRows checks a push that breaks a Kptfile keeps that path's rows.
+func (t *DbTestSuite) TestUnreadableKptfileKeepsItsRows() {
+	f := t.newDependentsFixture("dep-unreadable-ns", "dep-unreadable-repo")
+	defer f.cleanup()
+
+	root := "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: parent\n"
+	pr := f.store("parent", "v1", 1, map[string]string{
+		"Kptfile":         root,
+		"network/Kptfile": kptfileWithUpstreamRef("network", depsUpstream),
+		"other/Kptfile":   kptfileWithUpstreamRef("other", "blueprints.other.v1"),
+	})
+	want := map[string]string{pr.Key().K8SName(): "network"}
+
+	// network becomes unreadable; other is removed.
+	pr.resources = map[string]string{"Kptfile": root, "network/Kptfile": "kind: [unterminated\n"}
+	t.Require().NoError(pkgRevUpdateDB(t.Context(), pr, true))
+	t.Equal(want, f.dependentsOf(depsUpstream), "the unreadable Kptfile's edge is kept")
+	t.Empty(f.dependentsOf("blueprints.other.v1"), "a removed Kptfile's edge is dropped")
+
+	// The rebuild keeps it too.
+	t.Require().NoError(writeDependentsState(t.Context(), "0"))
+	t.Require().NoError(backfillDependents(t.Context()))
+	t.Equal(want, f.dependentsOf(depsUpstream))
+
+	// Fixing the Kptfile replaces the edge; removing it releases the upstream.
+	pr.resources = map[string]string{"Kptfile": root, "network/Kptfile": kptfileWithUpstreamRef("network", "blueprints.basepkg.v2")}
+	t.Require().NoError(pkgRevUpdateDB(t.Context(), pr, true))
+	t.Empty(f.dependentsOf(depsUpstream))
+	pr.resources = map[string]string{"Kptfile": root}
+	t.Require().NoError(pkgRevUpdateDB(t.Context(), pr, true))
+	t.Zero(f.indexRows())
+}
+
+// TestRepairIndexesRevisionsWrittenWithoutRows checks a start with a current index repairs rows an
+// older replica did not write.
+func (t *DbTestSuite) TestRepairIndexesRevisionsWrittenWithoutRows() {
+	f := t.newDependentsFixture("dep-repair-ns", "dep-repair-repo")
+	defer f.cleanup()
+
+	pr := f.store("cloned", "v1", 1, map[string]string{"Kptfile": kptfileWithUpstreamRef("cloned", depsUpstream)})
+	t.Require().NoError(writeDependentsState(t.Context(), dependentsExtractorVersion))
+
+	// An old replica writes content without index rows.
+	_, err := GetDB().db.Exec(t.Context(), `DELETE FROM package_dependents WHERE k8s_name_space=$1`, f.ns)
+	t.Require().NoError(err)
+	t.Empty(f.dependentsOf(depsUpstream))
+
+	saved := runDependentsRepair
+	defer func() { runDependentsRepair = saved }()
+	started := false
+	runDependentsRepair = func(ctx context.Context) {
+		started = true
+		repairDependents(ctx)
+	}
+
+	_, err = (&DBCacheFactory{}).NewCache(t.Context(), cachetypes.CacheOptions{}, nil)
+	t.Require().NoError(err)
+	t.True(started, "a start with a current index runs the repair")
+	t.Equal(map[string]string{pr.Key().K8SName(): ""}, f.dependentsOf(depsUpstream))
 }
 
 // TestUpdateKptfileContentKeepsIndex checks the single-file Kptfile write keeps subpackage rows.
@@ -543,6 +644,10 @@ func (t *DbTestSuite) TestBackfillDependentsErrors() {
 	defer f.cleanup()
 	f.store("cloned", "v1", 1, map[string]string{"Kptfile": kptfileWithUpstreamRef("cloned", depsUpstream)})
 
+	saved := runDependentsRepair
+	runDependentsRepair = func(context.Context) {}
+	defer func() { runDependentsRepair = saved }()
+
 	newCache := func() error {
 		_, err := (&DBCacheFactory{}).NewCache(t.Context(), cachetypes.CacheOptions{}, nil)
 		return err
@@ -597,4 +702,41 @@ func (t *DbTestSuite) TestBackfillDependentsErrors() {
 		t.Equal(dependentsExtractorVersion, state)
 		t.Len(f.dependentsOf(depsUpstream), 1)
 	})
+}
+
+// TestRepairLeavesUnchangedRowsAlone checks a repair with nothing to fix rewrites no rows.
+func (t *DbTestSuite) TestRepairLeavesUnchangedRowsAlone() {
+	f := t.newDependentsFixture("dep-norewrite-ns", "dep-norewrite-repo")
+	defer f.cleanup()
+
+	f.store("cloned", "v1", 1, map[string]string{"Kptfile": kptfileWithUpstreamRef("cloned", depsUpstream)})
+	stale := f.store("stale", "v1", 1, map[string]string{"Kptfile": kptfileWithUpstreamRef("stale", depsUpstream)})
+	_, err := GetDB().db.Exec(t.Context(),
+		`DELETE FROM package_dependents WHERE k8s_name_space=$1 AND dependent=$2`, f.ns, stale.Key().K8SName())
+	t.Require().NoError(err)
+
+	// xmin changes whenever a row is rewritten.
+	xmins := func() map[string]string {
+		rows, err := GetDB().db.Query(t.Context(),
+			`SELECT dependent, xmin::text FROM package_dependents WHERE k8s_name_space=$1`, f.ns)
+		t.Require().NoError(err)
+		defer rows.Close()
+		got := map[string]string{}
+		for rows.Next() {
+			var dep, xmin string
+			t.Require().NoError(rows.Scan(&dep, &xmin))
+			got[dep] = xmin
+		}
+		t.Require().NoError(rows.Err())
+		return got
+	}
+	before := xmins()
+
+	repairDependents(t.Context())
+
+	after := xmins()
+	t.Len(after, 2, "the missing row is repaired")
+	for dep, xmin := range before {
+		t.Equal(xmin, after[dep], "the unchanged row of %s is not rewritten", dep)
+	}
 }

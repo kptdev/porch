@@ -19,6 +19,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
+	"time"
 
 	kptfile "github.com/kptdev/kpt/api/kptfile/v1"
 	"github.com/kptdev/porch/api/porch/key"
@@ -45,32 +47,20 @@ func (d dbtxAdapter) QueryContext(ctx context.Context, query string, args ...any
 }
 
 // indexDependents replaces a revision's index rows from its resources. tx must be the content
-// write's transaction, so the index never disagrees with the content.
+// write's transaction, holding dependents.Lock for the revision.
 func indexDependents(ctx context.Context, tx dependents.DBTX, prk key.PackageRevisionKey, resources map[string]string) error {
-	if err := dependents.Lock(ctx, tx, prk.K8SNS(), prk.K8SName()); err != nil {
-		return fmt.Errorf("indexing dependents of %+v: %w", prk, err)
-	}
-
-	var upstreams []dependents.Upstream
+	var result dependents.Result
 	if prk.Revision != mainRevision {
-		var decodeErr error
-		upstreams, decodeErr = dependents.FromResources(resources)
-		if decodeErr != nil {
-			klog.Warningf("indexDependents: some Kptfiles of %+v could not be read, their upstreams are not indexed: %v", prk, decodeErr)
+		var scanErr error
+		result, scanErr = dependents.Scan(resources)
+		if scanErr != nil {
+			klog.Warningf("indexDependents: unreadable Kptfiles in %+v keep their previous index rows: %v", prk, scanErr)
 		}
 	}
 
-	if err := dependents.Replace(ctx, tx, dependents.SourceV1Alpha1, prk.K8SNS(), prk.K8SName(), upstreams); err != nil {
+	if err := dependents.Replace(ctx, tx, dependents.SourceV1Alpha1, prk.K8SNS(), prk.K8SName(),
+		result.Upstreams, result.Unreadable); err != nil {
 		return fmt.Errorf("indexing dependents of %+v: %w", prk, err)
-	}
-	return nil
-}
-
-// dependentsDeleteFromDB removes the index rows of a package revision.
-func dependentsDeleteFromDB(ctx context.Context, prk key.PackageRevisionKey) error {
-	if err := dependents.Delete(ctx, dbtxAdapter{db: GetDB().db},
-		dependents.SourceV1Alpha1, prk.K8SNS(), prk.K8SName()); err != nil {
-		return fmt.Errorf("deleting dependents of %+v: %w", prk, err)
 	}
 	return nil
 }
@@ -102,8 +92,12 @@ var dependentsBackfillBatchSize = 200
 
 const kptfileResourceFilter = `(resource_key = '` + kptfile.KptFileName + `' OR resource_key LIKE '%/` + kptfile.KptFileName + `')`
 
-// backfillDependents rebuilds the index when it was built by another extractor version, or never.
-// It is restartable (the version is recorded last) and safe alongside writers (dependents.Lock).
+// runDependentsRepair starts the repair pass run when the index version is current. Tests replace it.
+var runDependentsRepair = func(ctx context.Context) { go repairDependents(ctx) }
+
+// backfillDependents rebuilds the index before serving when it was built by another extractor
+// version, or never. Otherwise it starts a background repair, for revisions written without index
+// rows by an older replica during a rolling upgrade.
 func backfillDependents(ctx context.Context) error {
 	_, span := tracer.Start(ctx, "dbcache::backfillDependents")
 	defer span.End()
@@ -113,31 +107,53 @@ func backfillDependents(ctx context.Context) error {
 		return fmt.Errorf("backfillDependents: reading state: %w", err)
 	}
 	if built == dependentsExtractorVersion {
+		runDependentsRepair(ctx)
 		return nil
 	}
 	klog.Infof("backfillDependents: building the dependents index (was %q, now %q)", built, dependentsExtractorVersion)
 
-	var revisions, edges, unnamed int
+	if err := rebuildDependents(ctx, "backfillDependents"); err != nil {
+		return err
+	}
+	if err := writeDependentsState(ctx, dependentsExtractorVersion); err != nil {
+		return fmt.Errorf("backfillDependents: recording state: %w", err)
+	}
+	return nil
+}
+
+// repairDependents rebuilds the index while serving. A failure is logged; the next start retries.
+func repairDependents(ctx context.Context) {
+	if err := rebuildDependents(ctx, "repairDependents"); err != nil {
+		klog.Warningf("repairDependents: %v", err)
+	}
+}
+
+// rebuildDependents re-derives the index rows of every revision from its stored Kptfiles, then
+// prunes orphaned rows. It is safe alongside writers (dependents.Lock) and restartable.
+func rebuildDependents(ctx context.Context, caller string) error {
+	start := time.Now()
+	var revisions, unnamed, unreadable, rewritten int
 	var afterNS, afterName string
 	for {
 		batch, err := listRevisions(ctx, afterNS, afterName, dependentsBackfillBatchSize)
 		if err != nil {
-			return fmt.Errorf("backfillDependents: listing revisions after %s/%s: %w", afterNS, afterName, err)
+			return fmt.Errorf("%s: listing revisions after %s/%s: %w", caller, afterNS, afterName, err)
 		}
 		if len(batch) == 0 {
 			break
 		}
 
-		stats, err := indexRevisionBatch(ctx, batch)
+		stats, err := indexRevisionBatch(ctx, caller, batch)
 		if err != nil {
-			return fmt.Errorf("backfillDependents: indexing a batch after %s/%s: %w", afterNS, afterName, err)
+			return fmt.Errorf("%s: indexing a batch after %s/%s: %w", caller, afterNS, afterName, err)
 		}
 		revisions += len(batch)
-		edges += stats.edges
 		unnamed += stats.unnamed
+		unreadable += stats.unreadable
+		rewritten += stats.rewritten
 
 		last := batch[len(batch)-1]
-		afterNS, afterName = last.ns, last.name
+		afterNS, afterName = last.Namespace, last.Name
 		if len(batch) < dependentsBackfillBatchSize {
 			break
 		}
@@ -145,23 +161,22 @@ func backfillDependents(ctx context.Context) error {
 
 	pruned, err := dependents.PruneOrphans(ctx, dbtxAdapter{db: GetDB().db}, dependents.LegacyLiveness())
 	if err != nil {
-		return fmt.Errorf("backfillDependents: %w", err)
+		return fmt.Errorf("%s: %w", caller, err)
 	}
 
-	if err := writeDependentsState(ctx, dependentsExtractorVersion); err != nil {
-		return fmt.Errorf("backfillDependents: recording state: %w", err)
+	// Info only when the pass changed something or found a problem; a clean repair is routine.
+	logger := klog.V(3)
+	if caller == "backfillDependents" || rewritten > 0 || pruned > 0 || unreadable > 0 {
+		logger = klog.V(0)
 	}
-
-	klog.Infof("backfillDependents: indexed %d upstream references in %d package revisions, removed %d orphaned rows; "+
-		"%d Kptfiles name an upstream without upstream.ref.name and are not indexed", edges, revisions, pruned, unnamed)
+	logger.Infof("%s: %d revisions in %v: %d rewritten, %d orphaned rows removed, %d unreadable Kptfiles, %d upstreams without ref.name",
+		caller, revisions, time.Since(start).Round(time.Millisecond), rewritten, pruned, unreadable, unnamed)
 	return nil
 }
 
-type revisionRef struct{ ns, name string }
-
 // listRevisions pages non-main revisions in key order. Those without a Kptfile are included so a
 // rebuild clears their rows.
-func listRevisions(ctx context.Context, afterNS, afterName string, limit int) ([]revisionRef, error) {
+func listRevisions(ctx context.Context, afterNS, afterName string, limit int) ([]dependents.Key, error) {
 	rows, err := GetDB().db.Query(ctx, `
 		SELECT k8s_name_space, k8s_name FROM package_revisions
 		WHERE revision != -1 AND (k8s_name_space, k8s_name) > ($1, $2)
@@ -172,29 +187,23 @@ func listRevisions(ctx context.Context, afterNS, afterName string, limit int) ([
 	}
 	defer rows.Close()
 
-	var batch []revisionRef
+	var batch []dependents.Key
 	for rows.Next() {
-		var r revisionRef
-		if err := rows.Scan(&r.ns, &r.name); err != nil {
+		var k dependents.Key
+		if err := rows.Scan(&k.Namespace, &k.Name); err != nil {
 			return nil, err
 		}
-		batch = append(batch, r)
+		batch = append(batch, k)
 	}
 	return batch, rows.Err()
 }
 
-type batchStats struct{ edges, unnamed int }
+type batchStats struct{ unnamed, unreadable, rewritten int }
 
-// indexRevisionBatch locks the batch, then reads its Kptfiles and replaces its rows, in one
-// transaction. Locks are taken in key order.
-func indexRevisionBatch(ctx context.Context, batch []revisionRef) (batchStats, error) {
+// indexRevisionBatch locks the batch, reads its Kptfiles and stored rows, and rewrites only the
+// revisions whose rows changed, in one transaction.
+func indexRevisionBatch(ctx context.Context, caller string, batch []dependents.Key) (batchStats, error) {
 	var stats batchStats
-
-	namespaces := make([]string, len(batch))
-	names := make([]string, len(batch))
-	for i, r := range batch {
-		namespaces[i], names[i] = r.ns, r.name
-	}
 
 	tx, err := GetDB().db.BeginTx(ctx, nil)
 	if err != nil {
@@ -205,10 +214,46 @@ func indexRevisionBatch(ctx context.Context, batch []revisionRef) (batchStats, e
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, dependentsBackfillLock); err != nil {
 		return stats, err
 	}
-	for _, r := range batch {
-		if err := dependents.Lock(ctx, tx, r.ns, r.name); err != nil {
-			return stats, err
+	if err := dependents.LockAll(ctx, tx, batch); err != nil {
+		return stats, err
+	}
+
+	kptfiles, err := readBatchKptfiles(ctx, tx, batch)
+	if err != nil {
+		return stats, err
+	}
+	stored, err := dependents.Rows(ctx, tx, dependents.SourceV1Alpha1, batch)
+	if err != nil {
+		return stats, err
+	}
+
+	changed := map[dependents.Key][]dependents.Upstream{}
+	for _, k := range batch {
+		result, scanErr := dependents.Scan(kptfiles[k])
+		if scanErr != nil {
+			klog.V(3).Infof("%s: unreadable Kptfiles in %s/%s keep their previous index rows: %v", caller, k.Namespace, k.Name, scanErr)
 		}
+		desired := dependents.Desired(stored[k], result)
+		if !slices.Equal(desired, stored[k]) {
+			changed[k] = desired
+		}
+		stats.unnamed += result.UnnamedUpstreams
+		stats.unreadable += len(result.Unreadable)
+	}
+	if err := dependents.ReplaceAll(ctx, tx, dependents.SourceV1Alpha1, changed); err != nil {
+		return stats, err
+	}
+	stats.rewritten = len(changed)
+
+	return stats, tx.Commit()
+}
+
+// readBatchKptfiles returns the Kptfiles of each revision in batch.
+func readBatchKptfiles(ctx context.Context, tx *sql.Tx, batch []dependents.Key) (map[dependents.Key]map[string]string, error) {
+	namespaces := make([]string, len(batch))
+	names := make([]string, len(batch))
+	for i, k := range batch {
+		namespaces[i], names[i] = k.Namespace, k.Name
 	}
 
 	rows, err := tx.QueryContext(ctx, `
@@ -218,40 +263,23 @@ func indexRevisionBatch(ctx context.Context, batch []revisionRef) (batchStats, e
 		  ON r.k8s_name_space = b.ns AND r.k8s_name = b.name
 		WHERE `+kptfileResourceFilter, namespaces, names)
 	if err != nil {
-		return stats, err
+		return nil, err
 	}
-	kptfiles := make(map[revisionRef]map[string]string, len(batch))
+	defer rows.Close()
+
+	kptfiles := make(map[dependents.Key]map[string]string, len(batch))
 	for rows.Next() {
-		var r revisionRef
+		var k dependents.Key
 		var resourceKey, content string
-		if err := rows.Scan(&r.ns, &r.name, &resourceKey, &content); err != nil {
-			rows.Close()
-			return stats, err
+		if err := rows.Scan(&k.Namespace, &k.Name, &resourceKey, &content); err != nil {
+			return nil, err
 		}
-		if kptfiles[r] == nil {
-			kptfiles[r] = map[string]string{}
+		if kptfiles[k] == nil {
+			kptfiles[k] = map[string]string{}
 		}
-		kptfiles[r][resourceKey] = content
+		kptfiles[k][resourceKey] = content
 	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return stats, err
-	}
-
-	for _, r := range batch {
-		result, scanErr := dependents.Scan(kptfiles[r])
-		if scanErr != nil {
-			klog.Warningf("backfillDependents: some Kptfiles of %s/%s could not be read, their upstreams are not indexed: %v", r.ns, r.name, scanErr)
-		}
-		if err := dependents.Replace(ctx, tx, dependents.SourceV1Alpha1, r.ns, r.name, result.Upstreams); err != nil {
-			return stats, err
-		}
-		stats.edges += len(result.Upstreams)
-		stats.unnamed += result.UnnamedUpstreams
-	}
-
-	return stats, tx.Commit()
+	return kptfiles, rows.Err()
 }
 
 func readDependentsState(ctx context.Context) (string, error) {

@@ -23,7 +23,9 @@ import (
 	kptfile "github.com/kptdev/kpt/api/kptfile/v1"
 	"github.com/kptdev/porch/api/porch/key"
 	porchapi "github.com/kptdev/porch/api/porch/v1alpha1"
+	"github.com/kptdev/porch/internal/telemetry"
 	cachetypes "github.com/kptdev/porch/pkg/cache/types"
+	"github.com/kptdev/porch/pkg/dependents"
 	"github.com/kptdev/porch/pkg/repository"
 	"github.com/kptdev/porch/pkg/util/selector"
 	"k8s.io/klog/v2"
@@ -482,29 +484,35 @@ func pkgRevDeleteFromDB(ctx context.Context, prk key.PackageRevisionKey) error {
 
 	klog.V(5).Infof("pkgRevDeleteFromDB: deleting package revision %+v", prk)
 
-	if err := pkgRevResourcesDeleteFromDB(ctx, prk); err == nil {
-		klog.V(5).Infof("pkgRevDeleteFromDB: resources deleted from DB for %+v", prk)
-	} else {
-		klog.Warningf("pkgRevDeleteFromDB: resources delete from DB failed: %+v", err)
-		return err
+	// One transaction under the dependent lock: a revision that fails to delete keeps its index
+	// rows, and a revision recreated with the same name cannot lose its new rows to this delete.
+	tx, err := GetDB().db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("pkgRevDeleteFromDB: begin tx: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	ns, name := prk.K8SNS(), prk.K8SName()
+	if err := dependents.Lock(ctx, tx, ns, name); err != nil {
+		return fmt.Errorf("pkgRevDeleteFromDB: %w", err)
+	}
+	for _, stmt := range []string{
+		`DELETE FROM resources WHERE k8s_name_space=$1 AND k8s_name=$2`,
+		`DELETE FROM package_revisions WHERE k8s_name_space=$1 AND k8s_name=$2`,
+	} {
+		if _, err := tx.ExecContext(ctx, stmt, ns, name); err != nil {
+			return fmt.Errorf("pkgRevDeleteFromDB: deleting %+v: %w", prk, err)
+		}
+	}
+	if err := dependents.Delete(ctx, tx, dependents.SourceV1Alpha1, ns, name); err != nil {
+		return fmt.Errorf("pkgRevDeleteFromDB: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("pkgRevDeleteFromDB: commit: %w", err)
 	}
 
-	sqlStatement := `
-		DELETE FROM package_revisions WHERE k8s_name_space=$1 AND k8s_name=$2
-	`
-
-	klog.V(6).Infof("pkgRevDeleteFromDB: running query %q on package revision %+v", sqlStatement, prk)
-	if _, err := GetDB().db.Exec(ctx, sqlStatement, prk.K8SNS(), prk.K8SName()); err != nil {
-		klog.Warningf("pkgRevDeleteFromDB: deletion of package revision %+v failed: %q", prk, err)
-		return err
-	}
+	telemetry.RecordPackageRevisionResourcesSize(ctx, prk, 0)
 	klog.V(5).Infof("pkgRevDeleteFromDB: deleted package revision %+v", prk)
-
-	// Index rows go last: a revision that failed to delete must keep blocking. A row left behind
-	// is ignored by the liveness rule.
-	if err := dependentsDeleteFromDB(ctx, prk); err != nil {
-		klog.Warningf("pkgRevDeleteFromDB: package revision %+v deleted, but its dependents index rows were not: %v", prk, err)
-	}
 	return nil
 }
 

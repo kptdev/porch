@@ -22,7 +22,7 @@ import (
 	"fmt"
 
 	"github.com/kptdev/porch/api/porch/key"
-	"github.com/kptdev/porch/internal/telemetry"
+	"github.com/kptdev/porch/pkg/dependents"
 	"github.com/kptdev/porch/pkg/util/selector"
 	"k8s.io/klog/v2"
 )
@@ -281,9 +281,13 @@ func pkgRevResourcesWriteToDB(ctx context.Context, pr *dbPackageRevision) error 
 	defer cancel()
 	defer tx.Rollback() //nolint:errcheck
 
+	// Lock before touching resources: deletes and backfills take it first too, so they cannot deadlock.
+	if err := dependents.Lock(ctx, tx, prk.K8SNS(), prk.K8SName()); err != nil {
+		return fmt.Errorf("pkgRevResourcesWriteToDB: %w", err)
+	}
+
 	// Same transaction as the content, so the index never disagrees with it.
 	if err := indexDependents(ctx, tx, prk, pr.resources); err != nil {
-		klog.Warningf("pkgRevResourcesWriteToDB: %q", err)
 		return err
 	}
 
@@ -426,24 +430,4 @@ func pkgRevResourceHashesInTx(ctx context.Context, tx *sql.Tx, prk key.PackageRe
 		hashes[resourceKey] = hash
 	}
 	return hashes, rows.Err()
-}
-
-func pkgRevResourcesDeleteFromDB(ctx context.Context, prk key.PackageRevisionKey) error {
-	_, span := tracer.Start(ctx, "dbpackagerevisionresourcessql::pkgRevResourcesDeleteFromDB")
-	defer span.End()
-
-	klog.V(5).Infof("pkgRevResourcesDeleteFromDB: deleting package revision %+v", prk)
-
-	sqlStatement := `DELETE FROM resources WHERE k8s_name_space=$1 AND k8s_name=$2`
-
-	klog.V(6).Infof("pkgRevResourcesDeleteFromDB: running query %q on package revision %+v", sqlStatement, prk)
-	_, err := GetDB().db.Exec(ctx, sqlStatement, prk.K8SNS(), prk.K8SName())
-
-	if err == nil {
-		klog.V(5).Infof("pkgRevResourcesDeleteFromDB: deleted package revision resources for %+v", prk)
-		telemetry.RecordPackageRevisionResourcesSize(ctx, prk, 0)
-	} else {
-		klog.Warningf("pkgRevResourcesDeleteFromDB: deletion of package revision resources for %+v failed: %q", prk, err)
-	}
-	return err
 }
