@@ -244,7 +244,8 @@ func TestValidatePackagePathOverlap(t *testing.T) {
 func TestValidatePackagePathOverlap_LeadingSlash(t *testing.T) {
 	existing := &fakePackageRevision{
 		repoName:    "repo1",
-		packageName: "subdirectory/example-package",
+		packagePath: "subdirectory",
+		packageName: "example-package",
 	}
 	newPr := &porchapi.PackageRevision{
 		Spec: porchapi.PackageRevisionSpec{
@@ -262,6 +263,10 @@ func TestValidatePackagePathOverlap_LeadingSlash(t *testing.T) {
 	assert.Contains(t, err.Error(), "conflicts")
 
 	newPr.Spec.PackageName = "/subdirectory/other-package"
+	assert.NoError(t, ValidatePackagePathOverlap(newPr, []PackageRevision{existing}))
+
+	// a root level package with the same leaf name is a different package
+	newPr.Spec.PackageName = "/example-package"
 	assert.NoError(t, ValidatePackagePathOverlap(newPr, []PackageRevision{existing}))
 }
 

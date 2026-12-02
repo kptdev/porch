@@ -146,7 +146,7 @@ func ValidatePackagePathOverlap(newPr *porchapi.PackageRevision, existingRevs []
 	newPath := NormalizePackageName(newPr.Spec.PackageName)
 	existingPaths := make(map[string]bool)
 	for _, r := range existingRevs {
-		pkgPath := r.Key().PkgKey.Package
+		pkgPath := r.Key().PkgKey.ToPkgPathname()
 		if pkgPath == newPath && r.Key().PkgKey.RepoKey.Name == newPr.Spec.RepositoryName {
 			return fmt.Errorf("package %q already exists in repository %q", newPr.Spec.PackageName, newPr.Spec.RepositoryName)
 		}
