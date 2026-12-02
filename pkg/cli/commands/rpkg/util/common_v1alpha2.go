@@ -16,21 +16,23 @@ package util
 
 import (
 	"context"
+	"fmt"
 	"path"
-	"strings"
 
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 func PackageAlreadyExistsV1Alpha2(ctx context.Context, c client.Client, repository, packageName, namespace string) (bool, error) {
+	if path.IsAbs(packageName) {
+		return false, fmt.Errorf("package name %q must be relative to the repository path and cannot start with a slash", packageName)
+	}
 	var list porchv1alpha2.PackageRevisionList
 	if err := c.List(ctx, &list, &client.ListOptions{Namespace: namespace}); err != nil {
 		return false, err
 	}
-	packageName = strings.Trim(path.Clean("/"+packageName), "/")
 	for _, pr := range list.Items {
-		if pr.Spec.RepositoryName == repository && strings.Trim(path.Clean("/"+pr.Spec.PackageName), "/") == packageName {
+		if pr.Spec.RepositoryName == repository && pr.Spec.PackageName == packageName {
 			return true, nil
 		}
 	}
