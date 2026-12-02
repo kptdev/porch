@@ -281,6 +281,12 @@ func pkgRevResourcesWriteToDB(ctx context.Context, pr *dbPackageRevision) error 
 	defer cancel()
 	defer tx.Rollback() //nolint:errcheck
 
+	// Same transaction as the content, so the index never disagrees with it.
+	if err := indexDependents(ctx, tx, prk, pr.resources); err != nil {
+		klog.Warningf("pkgRevResourcesWriteToDB: %q", err)
+		return err
+	}
+
 	if len(pr.resources) == 0 {
 		klog.Warningf("pkgRevResourcesWriteToDB: pr %+v has no resources", prk)
 		if err := deleteAllResourceMappingsInTx(ctx, tx, prk); err != nil {

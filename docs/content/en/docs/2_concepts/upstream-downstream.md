@@ -87,6 +87,9 @@ Copies and subpackages count only when their Kptfile names the upstream PackageR
 the name when it clones or upgrades from a registered repository. Packages cloned from a Git URL do not
 count. The `main` branch PackageRevision of a package never counts.
 
+Copies and subpackages are found with the DB Cache. The deprecated CR Cache only checks PackageRevisions
+that were cloned from, or upgraded to, the upstream.
+
 **Protection mechanism**: Proposing deletion of, or deleting, an upstream PackageRevision with existing
 downstream PackageRevisions will:
 - Fail with a Forbidden error. A refused proposal leaves the upstream Published.

@@ -48,6 +48,11 @@ func (f *DBCacheFactory) NewCache(ctx context.Context, options cachetypes.CacheO
 	// The caller's context may belong to a single request or reconcile, so the sweeper must outlive it.
 	resourceBlobTimings = resourceBlobSweepTimingsFromEnv()
 	go runResourceBlobSweeper(context.WithoutCancel(ctx), resourceBlobTimings.interval)
+
+	if err := backfillDependents(ctx); err != nil {
+		return nil, fmt.Errorf("dependents index backfill failed: %w", err)
+	}
+
 	return &dbCache{
 		repositories:    repomap.SafeRepoMap{},
 		options:         options,

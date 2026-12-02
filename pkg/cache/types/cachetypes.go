@@ -17,7 +17,6 @@ package cachetypes
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"time"
 
