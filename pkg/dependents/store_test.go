@@ -96,21 +96,28 @@ var oneUpstream = []Upstream{{Name: "up.pkg.v1", Path: "sub"}}
 func TestReplace(t *testing.T) {
 	t.Run("deletes then inserts", func(t *testing.T) {
 		db := &fakeDB{}
-		require.NoError(t, Replace(t.Context(), db, SourceV1Alpha1, "ns", "dep", oneUpstream))
+		require.NoError(t, Replace(t.Context(), db, SourceV1Alpha1, "ns", "dep", oneUpstream, nil))
 		require.Len(t, db.execs, 2)
 		assert.Contains(t, db.execs[0], "DELETE FROM package_dependents")
 		assert.Contains(t, db.execs[1], "INSERT INTO package_dependents")
 	})
 
+	t.Run("keep paths are excluded from the delete", func(t *testing.T) {
+		db := &fakeDB{}
+		require.NoError(t, Replace(t.Context(), db, SourceV1Alpha1, "ns", "dep", nil, []string{"bad"}))
+		require.Len(t, db.execs, 1)
+		assert.Contains(t, db.execs[0], "NOT (path = ANY(")
+	})
+
 	t.Run("no upstreams only deletes", func(t *testing.T) {
 		db := &fakeDB{}
-		require.NoError(t, Replace(t.Context(), db, SourceV1Alpha1, "ns", "dep", nil))
+		require.NoError(t, Replace(t.Context(), db, SourceV1Alpha1, "ns", "dep", nil, nil))
 		assert.Len(t, db.execs, 1)
 	})
 
 	t.Run("a failed delete stops before the insert", func(t *testing.T) {
 		db := &fakeDB{failExecAt: 1}
-		err := Replace(t.Context(), db, SourceV1Alpha1, "ns", "dep", oneUpstream)
+		err := Replace(t.Context(), db, SourceV1Alpha1, "ns", "dep", oneUpstream, nil)
 		require.ErrorIs(t, err, errDB)
 		assert.ErrorContains(t, err, "delete dependents of ns/dep")
 		assert.Len(t, db.execs, 1)
@@ -118,7 +125,7 @@ func TestReplace(t *testing.T) {
 
 	t.Run("a failed insert is reported", func(t *testing.T) {
 		db := &fakeDB{failExecAt: 2}
-		err := Replace(t.Context(), db, SourceV1Alpha1, "ns", "dep", oneUpstream)
+		err := Replace(t.Context(), db, SourceV1Alpha1, "ns", "dep", oneUpstream, nil)
 		require.ErrorIs(t, err, errDB)
 		assert.ErrorContains(t, err, "insert dependents of ns/dep")
 	})
@@ -193,4 +200,83 @@ func TestLock(t *testing.T) {
 	err := Lock(t.Context(), &fakeDB{failExecAt: 1}, "ns", "dep")
 	require.ErrorIs(t, err, errDB)
 	assert.ErrorContains(t, err, "lock dependents of ns/dep")
+}
+
+func TestNonNil(t *testing.T) {
+	assert.Equal(t, []string{}, nonNil(nil))
+	assert.Equal(t, []string{"a"}, nonNil([]string{"a"}))
+}
+
+func TestDesired(t *testing.T) {
+	stored := []Upstream{{Name: "up.a", Path: "a"}, {Name: "up.bad", Path: "bad"}, {Name: "up.gone", Path: "gone"}}
+	scanned := Result{Upstreams: []Upstream{{Name: "up.a2", Path: "a"}, {Name: "up.new", Path: "new"}}, Unreadable: []string{"bad"}}
+
+	assert.Equal(t, []Upstream{{Name: "up.a2", Path: "a"}, {Name: "up.bad", Path: "bad"}, {Name: "up.new", Path: "new"}},
+		Desired(stored, scanned), "scanned rows, plus stored rows at unreadable paths only")
+	assert.Empty(t, Desired(nil, Result{}))
+	assert.Equal(t, []Upstream{{Name: "up.bad", Path: "bad"}}, Desired(stored, Result{Unreadable: []string{"bad"}}))
+}
+
+func TestSortUpstreams(t *testing.T) {
+	ups := []Upstream{{Name: "b", Path: "x"}, {Name: "a", Path: "x"}, {Name: "z", Path: ""}}
+	sortUpstreams(ups)
+	assert.Equal(t, []Upstream{{Name: "z", Path: ""}, {Name: "a", Path: "x"}, {Name: "b", Path: "x"}}, ups)
+}
+
+func TestLockAll(t *testing.T) {
+	db := &fakeDB{}
+	require.NoError(t, LockAll(t.Context(), db, nil))
+	assert.Empty(t, db.execs, "no keys, no statement")
+
+	require.NoError(t, LockAll(t.Context(), db, []Key{{"ns", "b"}, {"ns", "a"}}))
+	require.Len(t, db.execs, 1, "one statement for the batch")
+	assert.Contains(t, db.execs[0], "pg_advisory_xact_lock")
+
+	err := LockAll(t.Context(), &fakeDB{failExecAt: 1}, []Key{{"ns", "a"}})
+	require.ErrorIs(t, err, errDB)
+	assert.ErrorContains(t, err, "lock 1 dependents")
+}
+
+func TestReplaceAll(t *testing.T) {
+	rows := map[Key][]Upstream{{"ns", "a"}: oneUpstream, {"ns", "b"}: nil}
+
+	t.Run("nothing to write", func(t *testing.T) {
+		db := &fakeDB{}
+		require.NoError(t, ReplaceAll(t.Context(), db, SourceV1Alpha1, nil))
+		assert.Empty(t, db.execs)
+	})
+
+	t.Run("one delete and one insert", func(t *testing.T) {
+		db := &fakeDB{}
+		require.NoError(t, ReplaceAll(t.Context(), db, SourceV1Alpha1, rows))
+		require.Len(t, db.execs, 2)
+		assert.Contains(t, db.execs[0], "DELETE FROM package_dependents")
+		assert.Contains(t, db.execs[1], "INSERT INTO package_dependents")
+	})
+
+	t.Run("only removals skip the insert", func(t *testing.T) {
+		db := &fakeDB{}
+		require.NoError(t, ReplaceAll(t.Context(), db, SourceV1Alpha1, map[Key][]Upstream{{"ns", "b"}: nil}))
+		assert.Len(t, db.execs, 1)
+	})
+
+	t.Run("a failed delete stops before the insert", func(t *testing.T) {
+		db := &fakeDB{failExecAt: 1}
+		err := ReplaceAll(t.Context(), db, SourceV1Alpha1, rows)
+		require.ErrorIs(t, err, errDB)
+		assert.ErrorContains(t, err, "delete rows of 2 dependents")
+		assert.Len(t, db.execs, 1)
+	})
+
+	t.Run("a failed insert is reported", func(t *testing.T) {
+		err := ReplaceAll(t.Context(), &fakeDB{failExecAt: 2}, SourceV1Alpha1, rows)
+		require.ErrorIs(t, err, errDB)
+		assert.ErrorContains(t, err, "insert rows of 2 dependents")
+	})
+}
+
+func TestRowsQueryError(t *testing.T) {
+	_, err := Rows(t.Context(), &fakeDB{failQuery: true}, SourceV1Alpha1, []Key{{"ns", "a"}})
+	require.ErrorIs(t, err, errDB)
+	assert.ErrorContains(t, err, "read rows of 1 dependents")
 }

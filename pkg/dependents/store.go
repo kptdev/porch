@@ -20,6 +20,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -93,10 +94,14 @@ func Lock(ctx context.Context, db DBTX, namespace, dependent string) error {
 	return nil
 }
 
-// Replace sets one dependent's rows for source to upstreams. None removes the dependent.
-func Replace(ctx context.Context, db DBTX, source, namespace, dependent string, upstreams []Upstream) error {
-	if err := Delete(ctx, db, source, namespace, dependent); err != nil {
-		return err
+// Replace sets one dependent's rows for source to upstreams, except the rows at the keep paths,
+// which stay as they are. Callers keep the paths of unreadable Kptfiles, so a known edge is not lost.
+func Replace(ctx context.Context, db DBTX, source, namespace, dependent string, upstreams []Upstream, keep []string) error {
+	if _, err := db.ExecContext(ctx, `
+		DELETE FROM package_dependents
+		WHERE k8s_name_space=$1 AND dependent=$2 AND source=$3 AND NOT (path = ANY($4::text[]))`,
+		namespace, dependent, source, nonNil(keep)); err != nil {
+		return fmt.Errorf("delete dependents of %s/%s: %w", namespace, dependent, err)
 	}
 	if len(upstreams) == 0 {
 		return nil
@@ -185,4 +190,130 @@ func PruneOrphans(ctx context.Context, db DBTX, live Liveness) (int64, error) {
 		total += n
 	}
 	return total, nil
+}
+
+// nonNil returns s, or an empty slice for nil, so it binds as an empty SQL array.
+func nonNil(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+
+// Key identifies a dependent PackageRevision.
+type Key struct {
+	Namespace, Name string
+}
+
+// LockAll takes Lock for every key in one statement, in a fixed order, so batches cannot deadlock.
+func LockAll(ctx context.Context, db DBTX, keys []Key) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	ids := make([]string, len(keys))
+	for i, k := range keys {
+		ids[i] = k.Namespace + "/" + k.Name
+	}
+	sort.Strings(ids)
+	if _, err := db.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1, hashtext(k)) FROM unnest($2::text[]) AS t(k)`,
+		dependentLockClass, ids); err != nil {
+		return fmt.Errorf("lock %d dependents: %w", len(keys), err)
+	}
+	return nil
+}
+
+// Rows returns the stored upstreams of each key for source, sorted.
+func Rows(ctx context.Context, db DBTX, source string, keys []Key) (map[Key][]Upstream, error) {
+	namespaces, names := splitKeys(keys)
+	rows, err := db.QueryContext(ctx, `
+		SELECT d.k8s_name_space, d.dependent, d.upstream_key, d.path
+		FROM package_dependents d
+		JOIN unnest($1::text[], $2::text[]) AS k(ns, name) ON d.k8s_name_space = k.ns AND d.dependent = k.name
+		WHERE d.source = $3`, namespaces, names, source)
+	if err != nil {
+		return nil, fmt.Errorf("read rows of %d dependents: %w", len(keys), err)
+	}
+	defer rows.Close()
+
+	stored := map[Key][]Upstream{}
+	for rows.Next() {
+		var k Key
+		var u Upstream
+		if err := rows.Scan(&k.Namespace, &k.Name, &u.Name, &u.Path); err != nil {
+			return nil, fmt.Errorf("scan rows of %d dependents: %w", len(keys), err)
+		}
+		stored[k] = append(stored[k], u)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read rows of %d dependents: %w", len(keys), err)
+	}
+	for k := range stored {
+		sortUpstreams(stored[k])
+	}
+	return stored, nil
+}
+
+// ReplaceAll sets the rows of every key in rows for source, in one delete and one insert.
+func ReplaceAll(ctx context.Context, db DBTX, source string, rows map[Key][]Upstream) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	keys := make([]Key, 0, len(rows))
+	var insNS, insDeps, insUps, insPaths []string
+	for k, ups := range rows {
+		keys = append(keys, k)
+		for _, u := range ups {
+			insNS, insDeps, insUps, insPaths = append(insNS, k.Namespace), append(insDeps, k.Name), append(insUps, u.Name), append(insPaths, u.Path)
+		}
+	}
+	namespaces, names := splitKeys(keys)
+	if _, err := db.ExecContext(ctx, `
+		DELETE FROM package_dependents d
+		USING unnest($1::text[], $2::text[]) AS k(ns, name)
+		WHERE d.k8s_name_space = k.ns AND d.dependent = k.name AND d.source = $3`,
+		namespaces, names, source); err != nil {
+		return fmt.Errorf("delete rows of %d dependents: %w", len(keys), err)
+	}
+	if len(insNS) == 0 {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO package_dependents (k8s_name_space, upstream_key, dependent, path, source)
+		SELECT t.ns, t.u, t.dep, t.p, $5::text FROM unnest($1::text[], $2::text[], $3::text[], $4::text[]) AS t(ns, dep, u, p)
+		ON CONFLICT DO NOTHING`,
+		insNS, insDeps, insUps, insPaths, source); err != nil {
+		return fmt.Errorf("insert rows of %d dependents: %w", len(keys), err)
+	}
+	return nil
+}
+
+// Desired returns the rows a dependent should have: what Scan found, plus its stored rows at
+// unreadable paths. Both inputs are sorted; so is the result.
+func Desired(stored []Upstream, scanned Result) []Upstream {
+	desired := slices.Clone(scanned.Upstreams)
+	for _, u := range stored {
+		if slices.Contains(scanned.Unreadable, u.Path) {
+			desired = append(desired, u)
+		}
+	}
+	sortUpstreams(desired)
+	return desired
+}
+
+// sortUpstreams orders upstreams by path, then name.
+func sortUpstreams(ups []Upstream) {
+	sort.Slice(ups, func(i, j int) bool {
+		if ups[i].Path != ups[j].Path {
+			return ups[i].Path < ups[j].Path
+		}
+		return ups[i].Name < ups[j].Name
+	})
+}
+
+func splitKeys(keys []Key) (namespaces, names []string) {
+	namespaces, names = make([]string, len(keys)), make([]string, len(keys))
+	for i, k := range keys {
+		namespaces[i], names[i] = k.Namespace, k.Name
+	}
+	return namespaces, names
 }

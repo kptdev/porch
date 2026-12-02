@@ -448,7 +448,7 @@ func (r *packageCommon) checkIfUpstreamIsReferenced(ctx context.Context, apiPkgR
 		return nil
 	}
 
-	klog.InfoS("[API] PackageRevision is referenced as upstream",
+	klog.V(3).InfoS("[API] PackageRevision is referenced as upstream",
 		pctx.LogMetadataFromWithExtras(ctx, blockerLogFields(refs)...)...)
 	return apierrors.NewForbidden(porchapi.Resource("packagerevisions"), apiPkgRev.Name,
 		errors.New(blockedMessage(ns, refs)))

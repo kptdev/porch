@@ -48,16 +48,12 @@ type Result struct {
 	Upstreams []Upstream
 	// UnnamedUpstreams counts Kptfiles with an upstream but no upstream.ref.name (e.g. git-URL clones).
 	UnnamedUpstreams int
+	// Unreadable holds the directories of Kptfiles that are not valid YAML, ordered.
+	Unreadable []string
 }
 
-// FromResources returns the upstream.ref.name of each Kptfile in a package. Invalid YAML is
-// skipped and reported in the error, alongside the references that were found.
-func FromResources(resources map[string]string) ([]Upstream, error) {
-	result, err := Scan(resources)
-	return result.Upstreams, err
-}
-
-// Scan is FromResources that also counts the Kptfiles whose upstream has no name.
+// Scan returns the upstream.ref.name of each Kptfile in a package. Invalid YAML is listed in
+// Unreadable and reported in the error, alongside the upstreams that were found.
 func Scan(resources map[string]string) (Result, error) {
 	var result Result
 	var errs []error
@@ -71,6 +67,7 @@ func Scan(resources map[string]string) (Result, error) {
 		var kf upstreamFields
 		if err := yaml.Unmarshal([]byte(content), &kf); err != nil {
 			errs = append(errs, fmt.Errorf("decode %q: %w", resourceKey, err))
+			result.Unreadable = append(result.Unreadable, dir)
 			continue
 		}
 		if kf.Upstream == nil {
@@ -83,7 +80,8 @@ func Scan(resources map[string]string) (Result, error) {
 		result.Upstreams = append(result.Upstreams, Upstream{Name: kf.Upstream.Ref.Name, Path: dir})
 	}
 
-	sort.Slice(result.Upstreams, func(i, j int) bool { return result.Upstreams[i].Path < result.Upstreams[j].Path })
+	sortUpstreams(result.Upstreams)
+	sort.Strings(result.Unreadable)
 	return result, errors.Join(errs...)
 }
 

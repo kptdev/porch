@@ -52,7 +52,7 @@ upstream:
     ref: basepkg/v1
 `
 
-func TestFromResources(t *testing.T) {
+func TestScan(t *testing.T) {
 	tests := map[string]struct {
 		resources map[string]string
 		want      []Upstream
@@ -122,9 +122,10 @@ func TestFromResources(t *testing.T) {
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			got, err := FromResources(tt.resources)
+			got, err := Scan(tt.resources)
 			require.NoError(t, err)
-			assert.Equal(t, tt.want, got)
+			assert.Equal(t, tt.want, got.Upstreams)
+			assert.Empty(t, got.Unreadable)
 		})
 	}
 }
@@ -143,12 +144,13 @@ func TestScanCountsUnnamedUpstreams(t *testing.T) {
 	assert.Equal(t, 2, result.UnnamedUpstreams, "Kptfiles with a git upstream but no ref.name")
 }
 
-func TestFromResourcesReportsMalformedKptfileAndKeepsTheRest(t *testing.T) {
-	got, err := FromResources(map[string]string{
+func TestScanReportsUnreadableKptfilesAndKeepsTheRest(t *testing.T) {
+	got, err := Scan(map[string]string{
 		"bad/Kptfile":  "upstream:\n  ref:\n    name: blueprints.bad.v1\nkind: [unterminated\n",
 		"good/Kptfile": kptfileWithRef("good", "blueprints.good.v1"),
 	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `"bad/Kptfile"`)
-	assert.Equal(t, []Upstream{{Name: "blueprints.good.v1", Path: "good"}}, got)
+	assert.Equal(t, []Upstream{{Name: "blueprints.good.v1", Path: "good"}}, got.Upstreams)
+	assert.Equal(t, []string{"bad"}, got.Unreadable)
 }
