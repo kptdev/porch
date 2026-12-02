@@ -174,7 +174,7 @@ func (cad *cadEngine) CreatePackageRevision(ctx context.Context, repositoryObj *
 
 	var revs []repository.PackageRevision
 	for _, rev := range sameRepoRevs {
-		if rev.Key().PkgKey.Package == newPr.Spec.PackageName {
+		if rev.Key().PkgKey.Package == repository.NormalizePackageName(newPr.Spec.PackageName) {
 			revs = append(revs, rev)
 		}
 	}

@@ -67,6 +67,11 @@ func TestPackageAlreadyExistsV1Alpha2(t *testing.T) {
 	exists, err = PackageAlreadyExistsV1Alpha2(context.Background(), c, "repo", "my-pkg", "other-ns")
 	assert.NoError(t, err)
 	assert.False(t, exists)
+
+	// a leading slash means the repository root, so it names the same package
+	exists, err = PackageAlreadyExistsV1Alpha2(context.Background(), c, "repo", "/my-pkg", "ns")
+	assert.NoError(t, err)
+	assert.True(t, exists)
 }
 
 // withFieldIndexes mirrors fakeindex.WithV1Alpha2FieldIndexes; that package imports util, so it
