@@ -17,16 +17,12 @@ package packagerevision
 import (
 	"context"
 	"fmt"
-	iofs "io/fs"
 	"strings"
 	"time"
 
 	fnresult "github.com/kptdev/kpt/api/fnresult/v1"
 	kptfilev1 "github.com/kptdev/kpt/api/kptfile/v1"
-	"github.com/kptdev/kpt/api/runneroptions"
-	"github.com/kptdev/kpt/pkg/fn"
 	"github.com/kptdev/kpt/pkg/kptfile/kptfileutil"
-	"github.com/kptdev/kpt/pkg/lib/kptops"
 	"github.com/kptdev/porch/api/porch/key"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
 	"github.com/kptdev/porch/pkg/repository"
@@ -36,7 +32,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
-	"sigs.k8s.io/kustomize/kyaml/filesys"
 )
 
 // renderResult holds the output of a render operation.
@@ -54,66 +49,80 @@ type renderer interface {
 	Render(ctx context.Context, resources map[string]string) (*renderResult, error)
 }
 
-// kptRenderer implements renderer using kpt's render library.
-type kptRenderer struct {
-	runtime       fn.FunctionRuntime
-	runnerOptions runneroptions.RunnerOptions
-}
+// reconcileRender renders when the render-request annotation changed or a source or
+// subpackage operation ran but Rendered != True. Returns (nil, nil) if no render is needed.
+func (r *PackageRevisionReconciler) reconcileRender(ctx context.Context, pr *porchv1alpha2.PackageRevision, repoKey key.RepositoryKey) (*ctrl.Result, error) {
+	if r.Renderer == nil {
+		return nil, nil
+	}
 
-// newKptRenderer creates a renderer backed by a kpt FunctionRuntime.
-func newKptRenderer(runtime fn.FunctionRuntime, opts runneroptions.RunnerOptions) renderer {
-	return &kptRenderer{runtime: runtime, runnerOptions: opts}
-}
+	requested, annotationTrigger, sourceTrigger := renderTrigger(pr)
+	if !annotationTrigger && !sourceTrigger {
+		if r.lifecycleMatchesCache(ctx, pr, repoKey) && shouldRefreshRenderedWithoutRender(pr) {
+			r.refreshRenderedGeneration(ctx, pr)
+		}
+		return nil, nil
+	}
 
-func (r *kptRenderer) Render(ctx context.Context, resources map[string]string) (*renderResult, error) {
-	fs := filesys.MakeFsInMemory()
-	pkgPath, err := repository.WriteResourcesToFS(fs, "", resources)
+	log := log.FromContext(ctx)
+	// "render started" pairs with "awaiting render": a draft that logs the latter but
+	// never the former had its requeue dropped — the stuck-draft signature.
+	log.V(3).Info("render started", "name", pr.Name,
+		"annotationTrigger", annotationTrigger, "sourceTrigger", sourceTrigger, "requested", requested)
+	// Best-effort "rendering" marker; non-fatal since render writes the terminal condition.
+	_ = r.updateRenderStatus(ctx, pr, requested, "",
+		renderedCondition(pr.Generation, metav1.ConditionUnknown, porchv1alpha2.ReasonPending, "rendering"),
+	)
+
+	result, err := r.executeRender(ctx, pr, repoKey)
 	if err != nil {
-		return nil, fmt.Errorf("failed to write resources for render: %w", err)
-	}
-
-	if pkgPath == "" {
-		return &renderResult{resources: resources}, nil
-	}
-
-	renderer := kptops.NewRenderer(r.runnerOptions)
-	resultList, renderErr := renderer.Render(ctx, fs, fn.RenderOptions{
-		PkgPath: pkgPath,
-		Runtime: r.runtime,
-	})
-
-	// Read back from FS — honours save-on-render-failure on failure,
-	// picks up rendered resources + kpt status conditions on success.
-	fsResources, readErr := readResourcesFromFS(fs)
-	if readErr != nil {
-		return nil, fmt.Errorf("failed to read resources after render: %w", readErr)
-	}
-
-	return &renderResult{
-		resources: fsResources,
-		results:   resultList,
-		err:       renderErr,
-	}, nil
-}
-
-func readResourcesFromFS(fs filesys.FileSystem) (map[string]string, error) {
-	contents := map[string]string{}
-	if err := fs.Walk("/", func(p string, info iofs.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		if info.Mode().IsRegular() {
-			data, err := fs.ReadFile(p)
-			if err != nil {
-				return err
-			}
-			contents[strings.TrimPrefix(p, "/")] = string(data)
-		}
-		return nil
-	}); err != nil {
 		return nil, err
 	}
-	return contents, nil
+	if result != nil {
+		return result, nil
+	}
+
+	observed := observedVersionAfterRender(requested, pr.Annotations)
+
+	_, err = r.verifyResourcesAvailable(ctx, repoKey, pr)
+	if err != nil {
+		// Verification reads through the content cache, so a transient
+		// propagation/backend failure after a successful write must be retried via
+		// the bounded helper, not treated as a terminal render failure.
+		if result := r.requeueOrFailRender(ctx, pr, err, "verify resources after render"); result != nil {
+			return result, nil
+		}
+		log.Error(err, "resources not available after render - render verification failed", "name", pr.Name)
+		r.setRenderFailed(ctx, pr, err)
+		return nil, err
+	}
+
+	if err := r.updateRenderStatus(ctx, pr, "", observed,
+		renderedCondition(pr.Generation, metav1.ConditionTrue, porchv1alpha2.ReasonRendered, ""),
+	); err != nil {
+		// Render succeeded but the terminal Rendered=True failed to persist; requeue
+		// to retry, else it stays stuck at Rendered=Unknown with no watch event.
+		log.Error(err, "failed to persist Rendered=True condition after render completion; requeuing to retry",
+			"name", pr.Name, "retryAfter", reconciledRetryInterval)
+		return &ctrl.Result{RequeueAfter: reconciledRetryInterval}, nil
+	}
+	log.V(3).Info("render completed successfully", "name", pr.Name)
+	return nil, nil
+}
+
+func (r *PackageRevisionReconciler) lifecycleMatchesCache(ctx context.Context, pr *porchv1alpha2.PackageRevision, repoKey key.RepositoryKey) bool {
+	if r.ContentCache == nil {
+		return true
+	}
+
+	var err error
+	defer measurePkgRevGet(ctx, pr)(&err)
+
+	content, err := r.ContentCache.GetPackageContent(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
+	if err != nil {
+		return false
+	}
+	return string(content.Lifecycle(ctx)) == string(pr.Spec.Lifecycle)
 }
 
 // renderTrigger determines if rendering is needed.

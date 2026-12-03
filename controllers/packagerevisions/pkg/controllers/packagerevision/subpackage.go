@@ -19,27 +19,80 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"path"
 	"strings"
 
 	kptfilev1 "github.com/kptdev/kpt/api/kptfile/v1"
 	kptfileko "github.com/kptdev/kpt/api/kubeobject/kptfile"
 	porchapi "github.com/kptdev/porch/api/porch"
+	"github.com/kptdev/porch/api/porch/key"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
 	pkgerrors "github.com/pkg/errors"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/kustomize/kyaml/yaml"
 )
 
-// applySubpackageOperation executes the independent subpackage operation and returns the resulting resources.
-// Returns nil, nil if no source operation to be applied (subpackage operation already executed).
-func (r *PackageRevisionReconciler) applySubpackageOperation(ctx context.Context, pr *porchv1alpha2.PackageRevision) (subpackageResources map[string]string, err error) {
-	_, operation, err := r.selectSubpackageOperation(pr)
-	if err != nil {
-		return nil, err
+// reconcileSubpackageOperation handles a one-time subpackage operation from spec.
+func (r *PackageRevisionReconciler) reconcileSubpackageOperation(ctx context.Context, pr *porchv1alpha2.PackageRevision, repoKey key.RepositoryKey) (*ctrl.Result, error) {
+
+	var err error
+	subpackageOperationType, operation, err := r.selectSubpackageOperation(pr)
+	if subpackageOperationType != "no-op" && operation != nil {
+		// unlike reconcileSource, this acts as updating the parent package revision `pr`, and so
+		// reports `pr.Spec.Lifecycle` even on failure.
+		defer measureUpdateSourceOperation(ctx, pr, subpackageOperationType)(&err)
 	}
 
-	resources, err := operation(ctx, pr)
-	return resources, err
+	subpackageResources, err := r.applySubpackageOperation(ctx, pr)
+	if err != nil {
+		return r.requeueOrFailSource(ctx, pr, subpackageOperationType, err)
+	}
+	if subpackageResources == nil {
+		return nil, nil
+	}
+
+	kptFile, err := kptfileko.NewFromPackage(subpackageResources)
+	if err != nil {
+		return nil, r.setFailedConditionsAndLog(ctx, pr, subpackageOperationType, pkgerrors.Wrap(err, "failed to parse subpackage Kptfile"))
+	}
+
+	subpackageName, err := porchapi.ComposeSubpkgObjName(pr.Spec.SubpackageOperation.SubpackageDir)
+	if err != nil {
+		return nil, r.setFailedConditionsAndLog(ctx, pr, subpackageOperationType, pkgerrors.Wrap(err, "failed to compose subpackage name for subpackage"))
+	}
+
+	if err = kptFile.SetName(subpackageName); err != nil {
+		return nil,
+			r.setFailedConditionsAndLog(ctx, pr, subpackageOperationType,
+				pkgerrors.Wrapf(err, "failed to write package name %q to subpackage Kptfile", path.Base(pr.Spec.SubpackageOperation.SubpackageDir)))
+	}
+
+	if err = kptFile.WriteToPackage(subpackageResources); err != nil {
+		return nil, pkgerrors.Wrapf(err, "failed to write to subpackage Kptfile %q", path.Join(pr.Spec.SubpackageOperation.SubpackageDir, kptfilev1.KptFileName))
+	}
+
+	log := log.FromContext(ctx)
+	log.Info("applying operation", "type", subpackageOperationType, "name", pr.Name)
+
+	parentResources, err := r.getPackageResources(ctx, pr)
+	if err != nil {
+		return r.requeueOrFailSource(ctx, pr, subpackageOperationType, pkgerrors.Wrapf(err, "failed to read parent resources"))
+	}
+
+	parentResources, err = r.upsertSubpackageResourcesInDraftResources(ctx, pr, parentResources, subpackageResources)
+	if err != nil {
+		return nil, r.setFailedConditionsAndLog(ctx, pr, subpackageOperationType, pkgerrors.Wrapf(err, "failed to upsert subpackage resources into parent resources"))
+	}
+
+	draft, err := r.ContentCache.CreateDraftFromExisting(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
+	if err != nil {
+		return nil, r.setFailedConditionsAndLog(ctx, pr, subpackageOperationType, pkgerrors.Wrapf(err, "create draft on existing package revision"))
+	}
+
+	// having separate lines for assign & return ensures err is available to the deferred telemetry call above
+	result, err := r.finalizeDraftAndUpdateStatus(ctx, pr, repoKey, draft, parentResources, "", r.getSubpackageOperationHash(pr))
+	return result, err
 }
 
 func (r *PackageRevisionReconciler) selectSubpackageOperation(pr *porchv1alpha2.PackageRevision) (subpackageOperationType string, operation prResourceOperation, err error) {
@@ -214,4 +267,16 @@ func (r *PackageRevisionReconciler) parentSubpackageFound(subpackageDir, resourc
 	}
 
 	return ""
+}
+
+// applySubpackageOperation executes the independent subpackage operation and returns the resulting resources.
+// Returns nil, nil if no source operation to be applied (subpackage operation already executed).
+func (r *PackageRevisionReconciler) applySubpackageOperation(ctx context.Context, pr *porchv1alpha2.PackageRevision) (subpackageResources map[string]string, err error) {
+	_, operation, err := r.selectSubpackageOperation(pr)
+	if err != nil {
+		return nil, err
+	}
+
+	resources, err := operation(ctx, pr)
+	return resources, err
 }
