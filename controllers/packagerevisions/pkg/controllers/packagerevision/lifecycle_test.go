@@ -24,6 +24,7 @@ import (
 	"github.com/kptdev/porch/api/porch/key"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -34,6 +35,7 @@ import (
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
 	"github.com/kptdev/porch/pkg/lifecycle"
+	"github.com/kptdev/porch/pkg/repository"
 	mockclient "github.com/kptdev/porch/test/mockery/mocks/external/sigs.k8s.io/controller-runtime/pkg/client"
 	mockrepository "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/repository"
 )
@@ -606,3 +608,60 @@ func TestReconcileGetPackageContentNonTransientFails(t *testing.T) {
 }
 
 // --- Source execution tests ---
+
+// TestHandleContentReadError pins the three outcomes of a failed content read: a
+// non-transient error fails at once, a transient one inside the deadline requeues while
+// keeping the streak's start, and one past the deadline fails.
+func TestHandleContentReadError(t *testing.T) {
+	transientErr := repository.ErrRepositoryNotFound
+	streakStart := time.Now().Add(-time.Second).Truncate(time.Second)
+
+	tests := map[string]struct {
+		pr           *porchv1alpha2.PackageRevision
+		err          error
+		wantRequeue  bool
+		wantReason   string
+		wantSameTime bool
+	}{
+		"non-transient error fails": {
+			pr: basePR(), err: errors.New("malformed package key"), wantReason: porchv1alpha2.ReasonFailed,
+		},
+		"transient error within deadline requeues and keeps the streak start": {
+			pr: transientStreakPR(streakStart), err: transientErr,
+			wantRequeue: true, wantReason: transientRetryReasonInternal, wantSameTime: true,
+		},
+		"first transient error requeues with a fresh start": {
+			pr: basePR(), err: transientErr, wantRequeue: true, wantReason: transientRetryReasonInternal,
+		},
+		"transient error past the deadline fails": {
+			pr:  transientStreakPR(time.Now().Add(-2 * defaultTransientErrorRetryDeadline)),
+			err: transientErr, wantReason: porchv1alpha2.ReasonFailed,
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			mockClient := mockclient.NewMockClient(t)
+			captured := captureStatusPatch(t, mockClient)
+			r := newTestReconciler(mockClient, mockrepository.NewMockContentCache(t))
+			previousStart := pendingSince(tc.pr)
+
+			result := r.handleContentReadError(t.Context(), tc.pr, tc.err)
+
+			if tc.wantRequeue {
+				assert.Equal(t, ctrl.Result{RequeueAfter: reconciledRetryInterval}, result)
+			} else {
+				assert.Equal(t, ctrl.Result{}, result)
+			}
+			require.Len(t, captured.Conditions, 1)
+			cond := captured.Conditions[0]
+			assert.Equal(t, metav1.ConditionFalse, cond.Status)
+			assert.Equal(t, tc.wantReason, cond.Reason)
+			assert.Equal(t, tc.err.Error(), cond.Message)
+			if tc.wantSameTime {
+				assert.Equal(t, previousStart, cond.LastTransitionTime.Time)
+			} else {
+				assert.WithinDuration(t, time.Now(), cond.LastTransitionTime.Time, 5*time.Second)
+			}
+		})
+	}
+}

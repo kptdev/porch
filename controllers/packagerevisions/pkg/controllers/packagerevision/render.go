@@ -257,7 +257,7 @@ func (r *PackageRevisionReconciler) executeRender(ctx context.Context, pr *porch
 		return nil, err
 	}
 	log.V(1).Info("rendered resources written")
-	r.syncKptfileFields(ctx, pr, result.resources, repoKey)
+	r.syncKptfileFields(ctx, pr, result.resources)
 	log.Info("render complete")
 	return nil, nil
 }
@@ -275,12 +275,7 @@ func (r *PackageRevisionReconciler) requeueOrFailRender(ctx context.Context, pr 
 			"op", op, "deadline", r.TransientErrorRetryDeadline)
 		return nil
 	}
-	// Preserve the first transient-retry timestamp across retries for deadline calculation.
-	cond := readyCondition(pr.Generation, metav1.ConditionFalse, transientRetryReasonInternal, err.Error())
-	if t := pendingSince(pr); !t.IsZero() {
-		cond.LastTransitionTime = metav1.NewTime(t)
-	}
-	r.updateStatus(ctx, pr, nil, "", "", cond)
+	r.updateStatus(ctx, pr, nil, "", "", transientRetryCondition(pr, err.Error()))
 	_ = r.updateRenderStatus(ctx, pr, pr.Status.RenderingPrrResourceVersion, "",
 		renderedCondition(pr.Generation, metav1.ConditionUnknown, porchv1alpha2.ReasonPending, "awaiting content"))
 	log.V(3).Info("transient error; requeuing", "op", op, "error", err.Error())
@@ -318,10 +313,10 @@ func (r *PackageRevisionReconciler) persistAndSyncKptfile(ctx context.Context, p
 		log.FromContext(ctx).Error(err, "failed to write resources")
 		return
 	}
-	r.syncKptfileFields(ctx, pr, resources, repoKey)
+	r.syncKptfileFields(ctx, pr, resources)
 }
 
-func (r *PackageRevisionReconciler) syncKptfileFields(ctx context.Context, pr *porchv1alpha2.PackageRevision, renderedResources map[string]string, repoKey key.RepositoryKey) {
+func (r *PackageRevisionReconciler) syncKptfileFields(ctx context.Context, pr *porchv1alpha2.PackageRevision, renderedResources map[string]string) {
 	log := log.FromContext(ctx)
 
 	// Parse Kptfile from rendered resources

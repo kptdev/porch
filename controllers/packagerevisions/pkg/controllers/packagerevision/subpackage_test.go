@@ -529,9 +529,9 @@ func TestUpgradeSubpackageResourcesUpdatedErrorMessage(t *testing.T) {
 	assert.ErrorContains(t, err, "nonexistent")
 }
 
-// --- Tests for applySubpackageOperation validation ---
+// --- Tests for selectSubpackageOperation validation ---
 
-func TestApplySubpackageOperationInvalidDir(t *testing.T) {
+func TestSelectSubpackageOperationInvalidDir(t *testing.T) {
 	r := &PackageRevisionReconciler{}
 	pr := &porchv1alpha2.PackageRevision{
 		Spec: porchv1alpha2.PackageRevisionSpec{
@@ -546,13 +546,12 @@ func TestApplySubpackageOperationInvalidDir(t *testing.T) {
 	}
 
 	opType, _, err := r.selectSubpackageOperation(pr)
-	_, err = r.applySubpackageOperation(context.Background(), pr)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid")
 	assert.Empty(t, opType)
 }
 
-func TestApplySubpackageOperationInvalidDirDoubleDots(t *testing.T) {
+func TestSelectSubpackageOperationInvalidDirDoubleDots(t *testing.T) {
 	r := &PackageRevisionReconciler{}
 	pr := &porchv1alpha2.PackageRevision{
 		Spec: porchv1alpha2.PackageRevisionSpec{
@@ -567,13 +566,12 @@ func TestApplySubpackageOperationInvalidDirDoubleDots(t *testing.T) {
 	}
 
 	opType, _, err := r.selectSubpackageOperation(pr)
-	_, err = r.applySubpackageOperation(context.Background(), pr)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid")
 	assert.Empty(t, opType)
 }
 
-func TestApplySubpackageOperationNoFieldsSet(t *testing.T) {
+func TestSelectSubpackageOperationNoFieldsSet(t *testing.T) {
 	r := &PackageRevisionReconciler{}
 	pr := &porchv1alpha2.PackageRevision{
 		Spec: porchv1alpha2.PackageRevisionSpec{
@@ -584,7 +582,7 @@ func TestApplySubpackageOperationNoFieldsSet(t *testing.T) {
 		Status: porchv1alpha2.PackageRevisionStatus{CreationSource: "init"},
 	}
 
-	_, err := r.applySubpackageOperation(context.Background(), pr)
+	_, _, err := r.selectSubpackageOperation(pr)
 	assert.ErrorContains(t, err, "has no fields set")
 }
 
@@ -1392,4 +1390,32 @@ func TestReconcileSubpackageOperationConflictWithExistingContent(t *testing.T) {
 	assert.Error(t, err)
 	assert.Nil(t, result)
 	assert.Contains(t, err.Error(), "cannot clone subpackage into parent")
+}
+
+// TestReconcileSubpackageOperationNoFieldsSetFails verifies that a subpackage operation
+// with a valid directory but neither cloneFrom nor upgrade set is marked failed.
+func TestReconcileSubpackageOperationNoFieldsSetFails(t *testing.T) {
+	mockClient := mockclient.NewMockClient(t)
+	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	mockClient.EXPECT().Status().Return(mockStatusWriter)
+
+	r := &PackageRevisionReconciler{
+		Client:       mockClient,
+		ContentCache: mockrepository.NewMockContentCache(t),
+	}
+	pr := &porchv1alpha2.PackageRevision{
+		ObjectMeta: readyObjectMeta("test-pr", "default", "my-repo"),
+		Spec: porchv1alpha2.PackageRevisionSpec{
+			PackageName:         "my-pkg",
+			RepositoryName:      "my-repo",
+			WorkspaceName:       "ws-1",
+			SubpackageOperation: &porchv1alpha2.SubpackageOperation{SubpackageDir: "my-subpkg"},
+		},
+	}
+
+	result, err := r.reconcileSubpackageOperation(t.Context(), pr, testRepoKey)
+
+	assert.ErrorContains(t, err, "has no fields set")
+	assert.Nil(t, result)
 }

@@ -357,7 +357,7 @@ status:
 		Return(nil)
 	mockClient.EXPECT().Status().Return(mockStatusWriter)
 
-	r.syncKptfileFields(t.Context(), pr, renderedResources, key.RepositoryKey{})
+	r.syncKptfileFields(t.Context(), pr, renderedResources)
 	// Should not panic and patches should be called
 }
 
@@ -374,7 +374,7 @@ func TestSyncKptfileFieldsParseErrorE2E(t *testing.T) {
 
 	// Should handle parse error gracefully without panicking or patching
 	mockClient.AssertNotCalled(t, "Patch")
-	r.syncKptfileFields(t.Context(), pr, renderedResources, key.RepositoryKey{})
+	r.syncKptfileFields(t.Context(), pr, renderedResources)
 }
 
 func TestSyncKptfileFieldsMissingKptfile(t *testing.T) {
@@ -392,7 +392,7 @@ func TestSyncKptfileFieldsMissingKptfile(t *testing.T) {
 	// Should detect missing Kptfile and log error without patching
 	mockClient.AssertNotCalled(t, "Patch")
 	mockClient.AssertNotCalled(t, "Status")
-	r.syncKptfileFields(t.Context(), pr, renderedResources, key.RepositoryKey{})
+	r.syncKptfileFields(t.Context(), pr, renderedResources)
 }
 
 func TestSyncKptfileFieldsEmptyKptfile(t *testing.T) {
@@ -409,7 +409,7 @@ func TestSyncKptfileFieldsEmptyKptfile(t *testing.T) {
 
 	// Empty Kptfile (kf.Kind == "") should log error
 	mockClient.AssertNotCalled(t, "Patch")
-	r.syncKptfileFields(t.Context(), pr, renderedResources, key.RepositoryKey{})
+	r.syncKptfileFields(t.Context(), pr, renderedResources)
 }
 
 func TestSyncKptfileFieldsEmptyResources(t *testing.T) {
@@ -424,7 +424,7 @@ func TestSyncKptfileFieldsEmptyResources(t *testing.T) {
 
 	// Should detect missing Kptfile and log error
 	mockClient.AssertNotCalled(t, "Patch")
-	r.syncKptfileFields(t.Context(), pr, renderedResources, key.RepositoryKey{})
+	r.syncKptfileFields(t.Context(), pr, renderedResources)
 }
 
 // TestValidateRenderStateBeforePublishBlocksWhenRenderInProgress blocks publish if render active.
@@ -1564,5 +1564,5 @@ func TestSyncKptfileFieldsParseError(t *testing.T) {
 	pr := renderTestPR("", "", "", "", "")
 
 	// Malformed Kptfile in rendered resources — should log error, not panic.
-	r.syncKptfileFields(t.Context(), pr, map[string]string{"Kptfile": "not: valid: yaml: ["}, testRepoKey)
+	r.syncKptfileFields(t.Context(), pr, map[string]string{"Kptfile": "not: valid: yaml: ["})
 }

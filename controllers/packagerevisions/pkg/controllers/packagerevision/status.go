@@ -265,6 +265,17 @@ func readyCondition(generation int64, status metav1.ConditionStatus, reason, mes
 	}
 }
 
+// transientRetryCondition returns the Ready=False transient-retry condition for message.
+// It keeps the LastTransitionTime of the streak's first retry, so pendingExpired measures
+// the elapsed time since the streak began rather than since the latest retry.
+func transientRetryCondition(pr *porchv1alpha2.PackageRevision, message string) metav1.Condition {
+	cond := readyCondition(pr.Generation, metav1.ConditionFalse, transientRetryReasonInternal, message)
+	if since := pendingSince(pr); !since.IsZero() {
+		cond.LastTransitionTime = metav1.NewTime(since)
+	}
+	return cond
+}
+
 func renderedCondition(generation int64, status metav1.ConditionStatus, reason, message string) metav1.Condition {
 	return metav1.Condition{
 		Type:               porchv1alpha2.ConditionRendered,

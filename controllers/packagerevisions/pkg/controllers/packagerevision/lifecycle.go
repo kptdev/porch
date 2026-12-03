@@ -32,74 +32,13 @@ func (r *PackageRevisionReconciler) reconcileLifecycle(ctx context.Context, pr *
 	log := log.FromContext(ctx)
 	desiredLifecycle := pr.Spec.Lifecycle
 
-	content, currentLifecycle, err := func() (repository.PackageContent, porchv1alpha2.PackageRevisionLifecycle, error) {
-		var err error
-		defer measurePkgRevGet(ctx, pr)(&err)
-
-		content, err := r.ContentCache.GetPackageContent(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
-		if err != nil {
-			return nil, "", err
-		}
-
-		return content, porchv1alpha2.PackageRevisionLifecycle(content.Lifecycle(ctx)), nil
-	}()
+	content, currentLifecycle, err := r.getMeasuredPackageContent(ctx, pr, repoKey)
 	if err != nil {
-		// Non-transient errors (e.g. a malformed package key) are terminal: fail
-		// immediately rather than requeuing Pending for the whole deadline.
-		if !repository.IsTransientError(err) {
-			log.Error(err, "failed to get package content", "name", pr.Name)
-			r.updateStatus(ctx, pr, nil, "", "", readyCondition(pr.Generation, metav1.ConditionFalse, porchv1alpha2.ReasonFailed, err.Error()))
-			return ctrl.Result{}, nil
-		}
-		// Transient (e.g. cache not yet populated after a restart): requeue to
-		// self-heal, but escalate to terminal Failed once the transient-retry
-		// streak passes the deadline.
-		cond := readyCondition(pr.Generation, metav1.ConditionFalse, transientRetryReasonInternal, err.Error())
-		pendingSince := pendingSince(pr)
-		elapsedPending := time.Since(pendingSince)
-		if pendingExpired(pr, r.TransientErrorRetryDeadline) {
-			log.Error(err, "failed to get package content; giving up after deadline",
-				"deadline", r.TransientErrorRetryDeadline, "elapsed", elapsedPending, "name", pr.Name)
-			cond.Reason = porchv1alpha2.ReasonFailed
-			r.updateStatus(ctx, pr, nil, "", "", cond)
-			return ctrl.Result{}, nil
-		}
-		// Preserve the first-Pending time so the deadline measures elapsed failure time.
-		if !pendingSince.IsZero() {
-			cond.LastTransitionTime = metav1.NewTime(pendingSince)
-		}
-		remainingDeadline := r.TransientErrorRetryDeadline - elapsedPending
-		log.Error(err, "failed to get package content; requeuing",
-			"name", pr.Name, "elapsedPending", elapsedPending, "remainingDeadline", remainingDeadline,
-			"retryAfter", reconciledRetryInterval)
-		r.updateStatus(ctx, pr, nil, "", "", cond)
-		return ctrl.Result{RequeueAfter: reconciledRetryInterval}, nil
+		return r.handleContentReadError(ctx, pr, err), nil
 	}
 
 	if currentLifecycle == desiredLifecycle {
-		r.updateStatus(ctx, pr, content, "", "", readyCondition(pr.Generation, metav1.ConditionTrue, porchv1alpha2.ReasonReady, ""))
-		// The main placeholder (Revision -1) must not drive latest labeling or the
-		// main CR — only numbered published revisions do.
-		if porchv1alpha2.LifecycleIsPublished(desiredLifecycle) && pr.Status.Revision != -1 {
-			// Requeue so a stale/stranded latest-revision label converges.
-			latestName, err := r.updateLatestRevisionLabels(ctx, pr)
-			if err != nil {
-				log.V(2).Info("latest-revision update deferred; requeuing", "name", pr.Name, "reason", err.Error())
-				return ctrl.Result{RequeueAfter: reconciledRetryInterval}, nil
-			}
-			// Only the latest published revision refreshes the main CR. Every
-			// numbered revision reaches this branch when its lifecycle already
-			// matches, so refreshing from a non-latest one (e.g. v1 after v2) would
-			// overwrite main's HEAD-tracking status with stale metadata.
-			if pr.Name == latestName {
-				if err := r.createMainPackageRevision(ctx, pr, repoKey); err != nil {
-					log.Error(err, "failed to create/update main PackageRevision", "name", pr.Name)
-					return ctrl.Result{Requeue: true}, nil
-				}
-			}
-		}
-		r.refreshRenderedGeneration(ctx, pr)
-		return ctrl.Result{}, nil
+		return r.reconcileLifecycleInSync(ctx, pr, repoKey, content), nil
 	}
 
 	// Render race guard: prevent publishing/proposing while render is incomplete
@@ -127,21 +66,7 @@ func (r *PackageRevisionReconciler) reconcileLifecycle(ctx context.Context, pr *
 	updated, err := r.ContentCache.UpdateLifecycle(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName, next)
 
 	if err != nil {
-		// Transient git/cache failures (e.g. connection reset) stay Pending and
-		// requeue until they recover or the deadline is hit; genuine failures are
-		// terminal and stop requeuing.
-		if repository.IsTransientError(err) && !pendingExpired(pr, r.TransientErrorRetryDeadline) {
-			cond := readyCondition(pr.Generation, metav1.ConditionFalse, transientRetryReasonInternal, err.Error())
-			if t := pendingSince(pr); !t.IsZero() {
-				cond.LastTransitionTime = metav1.NewTime(t)
-			}
-			log.Error(err, "lifecycle transition failed; requeuing", "name", pr.Name, "retryAfter", reconciledRetryInterval)
-			r.updateStatus(ctx, pr, nil, "", "", cond)
-			return ctrl.Result{RequeueAfter: reconciledRetryInterval}, nil
-		}
-		log.Error(err, "lifecycle transition failed", "name", pr.Name)
-		r.updateStatus(ctx, pr, nil, "", "", readyCondition(pr.Generation, metav1.ConditionFalse, porchv1alpha2.ReasonFailed, err.Error()))
-		return ctrl.Result{}, nil
+		return r.handleLifecycleUpdateError(ctx, pr, err), nil
 	}
 
 	if next != string(desiredLifecycle) {
@@ -163,4 +88,97 @@ func (r *PackageRevisionReconciler) reconcileLifecycle(ctx context.Context, pr *
 	}
 
 	return ctrl.Result{}, nil
+}
+
+// getMeasuredPackageContent reads the package content from the cache, recording the read
+// as a PackageRevision GET, and returns it with its current lifecycle.
+func (r *PackageRevisionReconciler) getMeasuredPackageContent(ctx context.Context, pr *porchv1alpha2.PackageRevision, repoKey key.RepositoryKey) (repository.PackageContent, porchv1alpha2.PackageRevisionLifecycle, error) {
+	var err error
+	defer measurePkgRevGet(ctx, pr)(&err)
+
+	content, err := r.ContentCache.GetPackageContent(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
+	if err != nil {
+		return nil, "", err
+	}
+
+	return content, porchv1alpha2.PackageRevisionLifecycle(content.Lifecycle(ctx)), nil
+}
+
+// handleContentReadError records the outcome of a failed package content read in the status
+// and returns the result the reconcile should return.
+func (r *PackageRevisionReconciler) handleContentReadError(ctx context.Context, pr *porchv1alpha2.PackageRevision, err error) ctrl.Result {
+	log := log.FromContext(ctx)
+
+	// Non-transient errors (e.g. a malformed package key) are terminal: fail
+	// immediately rather than requeuing Pending for the whole deadline.
+	if !repository.IsTransientError(err) {
+		log.Error(err, "failed to get package content", "name", pr.Name)
+		r.updateStatus(ctx, pr, nil, "", "", readyCondition(pr.Generation, metav1.ConditionFalse, porchv1alpha2.ReasonFailed, err.Error()))
+		return ctrl.Result{}
+	}
+	// Transient (e.g. cache not yet populated after a restart): requeue to
+	// self-heal, but escalate to terminal Failed once the transient-retry
+	// streak passes the deadline.
+	elapsedPending := time.Since(pendingSince(pr))
+	if pendingExpired(pr, r.TransientErrorRetryDeadline) {
+		log.Error(err, "failed to get package content; giving up after deadline",
+			"deadline", r.TransientErrorRetryDeadline, "elapsed", elapsedPending, "name", pr.Name)
+		r.updateStatus(ctx, pr, nil, "", "", readyCondition(pr.Generation, metav1.ConditionFalse, porchv1alpha2.ReasonFailed, err.Error()))
+		return ctrl.Result{}
+	}
+	remainingDeadline := r.TransientErrorRetryDeadline - elapsedPending
+	log.Error(err, "failed to get package content; requeuing",
+		"name", pr.Name, "elapsedPending", elapsedPending, "remainingDeadline", remainingDeadline,
+		"retryAfter", reconciledRetryInterval)
+	r.updateStatus(ctx, pr, nil, "", "", transientRetryCondition(pr, err.Error()))
+	return ctrl.Result{RequeueAfter: reconciledRetryInterval}
+}
+
+// handleLifecycleUpdateError records the outcome of a failed lifecycle transition in the
+// status and returns the result the reconcile should return.
+//
+// Transient git/cache failures (e.g. connection reset) stay Pending and requeue until they
+// recover or the deadline is hit; genuine failures are terminal and stop requeuing.
+func (r *PackageRevisionReconciler) handleLifecycleUpdateError(ctx context.Context, pr *porchv1alpha2.PackageRevision, err error) ctrl.Result {
+	log := log.FromContext(ctx)
+
+	if repository.IsTransientError(err) && !pendingExpired(pr, r.TransientErrorRetryDeadline) {
+		log.Error(err, "lifecycle transition failed; requeuing", "name", pr.Name, "retryAfter", reconciledRetryInterval)
+		r.updateStatus(ctx, pr, nil, "", "", transientRetryCondition(pr, err.Error()))
+		return ctrl.Result{RequeueAfter: reconciledRetryInterval}
+	}
+	log.Error(err, "lifecycle transition failed", "name", pr.Name)
+	r.updateStatus(ctx, pr, nil, "", "", readyCondition(pr.Generation, metav1.ConditionFalse, porchv1alpha2.ReasonFailed, err.Error()))
+	return ctrl.Result{}
+}
+
+// reconcileLifecycleInSync handles a package whose cached lifecycle already matches
+// spec.lifecycle: it reports Ready and converges the latest-revision label and main CR.
+func (r *PackageRevisionReconciler) reconcileLifecycleInSync(ctx context.Context, pr *porchv1alpha2.PackageRevision, repoKey key.RepositoryKey, content repository.PackageContent) ctrl.Result {
+	log := log.FromContext(ctx)
+	desiredLifecycle := pr.Spec.Lifecycle
+
+	r.updateStatus(ctx, pr, content, "", "", readyCondition(pr.Generation, metav1.ConditionTrue, porchv1alpha2.ReasonReady, ""))
+	// The main placeholder (Revision -1) must not drive latest labeling or the
+	// main CR — only numbered published revisions do.
+	if porchv1alpha2.LifecycleIsPublished(desiredLifecycle) && pr.Status.Revision != -1 {
+		// Requeue so a stale/stranded latest-revision label converges.
+		latestName, err := r.updateLatestRevisionLabels(ctx, pr)
+		if err != nil {
+			log.V(2).Info("latest-revision update deferred; requeuing", "name", pr.Name, "reason", err.Error())
+			return ctrl.Result{RequeueAfter: reconciledRetryInterval}
+		}
+		// Only the latest published revision refreshes the main CR. Every
+		// numbered revision reaches this branch when its lifecycle already
+		// matches, so refreshing from a non-latest one (e.g. v1 after v2) would
+		// overwrite main's HEAD-tracking status with stale metadata.
+		if pr.Name == latestName {
+			if err := r.createMainPackageRevision(ctx, pr, repoKey); err != nil {
+				log.Error(err, "failed to create/update main PackageRevision", "name", pr.Name)
+				return ctrl.Result{Requeue: true}
+			}
+		}
+	}
+	r.refreshRenderedGeneration(ctx, pr)
+	return ctrl.Result{}
 }

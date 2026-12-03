@@ -56,7 +56,7 @@ func TestApplySourceInit(t *testing.T) {
 	expectedFunction := prResourceOperation(initPackage)
 	assert.Equal(t, fmt.Sprintf("%#v", expectedFunction), fmt.Sprintf("%#v", initFunction))
 
-	resources, err := r.applySource(context.Background(), pr)
+	resources, err := r.runSourceAction(context.Background(), pr)
 	require.NoError(t, err)
 	assert.Contains(t, resources, "Kptfile")
 	assert.Contains(t, resources["Kptfile"], "test-pkg")
@@ -82,7 +82,7 @@ func TestApplySourceSkipsWhenAlreadyCreated(t *testing.T) {
 	expectedFunction := prResourceOperation(noOp)
 	assert.Equal(t, fmt.Sprintf("%#v", expectedFunction), fmt.Sprintf("%#v", initFunction))
 
-	resources, err := r.applySource(context.Background(), pr)
+	resources, err := r.runSourceAction(context.Background(), pr)
 	assert.NoError(t, err)
 	assert.Nil(t, resources)
 }
@@ -100,7 +100,7 @@ func TestApplySourceSkipsWhenNoSource(t *testing.T) {
 	expectedFunction := prResourceOperation(noOp)
 	assert.Equal(t, fmt.Sprintf("%#v", expectedFunction), fmt.Sprintf("%#v", createFunction))
 
-	resources, err := r.applySource(context.Background(), pr)
+	resources, err := r.runSourceAction(context.Background(), pr)
 	assert.NoError(t, err)
 	assert.Nil(t, resources)
 }
@@ -153,7 +153,7 @@ func TestApplySourceEmptySourceStruct(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(context.Background(), pr)
+	_, err := r.runSourceAction(context.Background(), pr)
 	assert.ErrorContains(t, err, "source has no fields set")
 }
 
@@ -198,7 +198,7 @@ func TestApplySourceCopy(t *testing.T) {
 	expectedFunction := prResourceOperation(r.copyPackage)
 	assert.Equal(t, fmt.Sprintf("%#v", expectedFunction), fmt.Sprintf("%#v", copyFunction))
 
-	resources, err := r.applySource(ctx, pr)
+	resources, err := r.runSourceAction(ctx, pr)
 	require.NoError(t, err)
 	assert.Equal(t, map[string]string{"Kptfile": "test-content"}, resources)
 }
@@ -227,7 +227,7 @@ func TestApplySourceCopyDifferentRepo(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(context.Background(), pr)
+	_, err := r.runSourceAction(context.Background(), pr)
 	assert.ErrorContains(t, err, "same repository")
 }
 
@@ -256,7 +256,7 @@ func TestApplySourceCopyNotPublished(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(context.Background(), pr)
+	_, err := r.runSourceAction(context.Background(), pr)
 	assert.ErrorContains(t, err, "must be published")
 }
 
@@ -279,7 +279,7 @@ func TestApplySourceCopyNotFound(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(context.Background(), pr)
+	_, err := r.runSourceAction(context.Background(), pr)
 	assert.ErrorContains(t, err, "failed to get source package")
 }
 
@@ -308,7 +308,7 @@ func TestApplySourceCopyDifferentPackageName(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(context.Background(), pr)
+	_, err := r.runSourceAction(context.Background(), pr)
 	assert.ErrorContains(t, err, "same package")
 }
 
@@ -362,7 +362,7 @@ func TestApplySourceCloneUpstreamRef(t *testing.T) {
 	expectedFunction := prResourceOperation(r.clonePackage)
 	assert.Equal(t, fmt.Sprintf("%#v", expectedFunction), fmt.Sprintf("%#v", cloneFunction))
 
-	resources, err := r.applySource(ctx, pr)
+	resources, err := r.runSourceAction(ctx, pr)
 	require.NoError(t, err)
 	assert.Contains(t, resources, "Kptfile")
 	// Kptfile should have been updated with upstream info and renamed to my-pkg
@@ -396,7 +396,7 @@ func TestApplySourceCloneUpstreamRefNotPublished(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(context.Background(), pr)
+	_, err := r.runSourceAction(context.Background(), pr)
 	assert.ErrorContains(t, err, "must be published")
 }
 
@@ -421,7 +421,7 @@ func TestApplySourceCloneUpstreamRefNotFound(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(context.Background(), pr)
+	_, err := r.runSourceAction(context.Background(), pr)
 	assert.ErrorContains(t, err, "failed to get upstream package")
 }
 
@@ -462,7 +462,7 @@ func TestApplySourceCloneGit(t *testing.T) {
 	expectedFunction := prResourceOperation(r.clonePackage)
 	assert.Equal(t, fmt.Sprintf("%#v", expectedFunction), fmt.Sprintf("%#v", cloneFunction))
 
-	resources, err := r.applySource(ctx, pr)
+	resources, err := r.runSourceAction(ctx, pr)
 	require.NoError(t, err)
 	assert.Equal(t, "clone", source)
 	assert.Contains(t, resources, "Kptfile")
@@ -484,7 +484,7 @@ func TestApplySourceCloneNoSourceSpecified(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(context.Background(), pr)
+	_, err := r.runSourceAction(context.Background(), pr)
 	assert.ErrorContains(t, err, "must specify either upstreamRef or git")
 }
 
@@ -523,7 +523,7 @@ func TestApplySourceCloneUpstreamRefGetContentError(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(ctx, pr)
+	_, err := r.runSourceAction(ctx, pr)
 	assert.ErrorContains(t, err, "failed to get upstream package content")
 }
 
@@ -566,7 +566,7 @@ func TestApplySourceCloneUpstreamRefGetLockError(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(ctx, pr)
+	_, err := r.runSourceAction(ctx, pr)
 	assert.ErrorContains(t, err, "failed to get upstream lock")
 }
 
@@ -599,7 +599,7 @@ func TestApplySourceCloneGitFetchError(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(ctx, pr)
+	_, err := r.runSourceAction(ctx, pr)
 	assert.ErrorContains(t, err, "failed to fetch from git")
 }
 
@@ -641,7 +641,7 @@ func TestApplySourceCloneUpstreamRefGetResourcesError(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(ctx, pr)
+	_, err := r.runSourceAction(ctx, pr)
 	assert.ErrorContains(t, err, "failed to read upstream resources")
 }
 
@@ -666,7 +666,7 @@ func TestApplySourceCloneIdempotent(t *testing.T) {
 	expectedFunction := prResourceOperation(noOp)
 	assert.Equal(t, fmt.Sprintf("%#v", expectedFunction), fmt.Sprintf("%#v", cloneFunction))
 
-	resources, err := r.applySource(context.Background(), pr)
+	resources, err := r.runSourceAction(context.Background(), pr)
 	assert.NoError(t, err)
 	assert.Nil(t, resources)
 }
@@ -768,7 +768,7 @@ func TestApplySourceUpgrade(t *testing.T) {
 	expectedFunction := prResourceOperation(r.upgradePackage)
 	assert.Equal(t, fmt.Sprintf("%#v", expectedFunction), fmt.Sprintf("%#v", upgradeFunction))
 
-	resources, err := r.applySource(ctx, pr)
+	resources, err := r.runSourceAction(ctx, pr)
 	require.NoError(t, err)
 	// Should contain both local and new upstream resources after merge.
 	assert.Contains(t, resources, "local.yaml")
@@ -800,7 +800,7 @@ func TestApplySourceUpgradeOldUpstreamNotFound(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(context.Background(), pr)
+	_, err := r.runSourceAction(context.Background(), pr)
 	assert.ErrorContains(t, err, "old upstream")
 	assert.ErrorContains(t, err, "failed to get package")
 }
@@ -835,7 +835,7 @@ func TestApplySourceUpgradeNewUpstreamNotPublished(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(context.Background(), pr)
+	_, err := r.runSourceAction(context.Background(), pr)
 	assert.ErrorContains(t, err, "new upstream")
 	assert.ErrorContains(t, err, "must be published")
 }
@@ -872,7 +872,7 @@ func TestApplySourceUpgradeCurrentPackageNotFound(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(context.Background(), pr)
+	_, err := r.runSourceAction(context.Background(), pr)
 	assert.ErrorContains(t, err, "current package")
 	assert.ErrorContains(t, err, "failed to get package")
 }
@@ -916,7 +916,7 @@ func TestApplySourceUpgradeReadResourcesError(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(ctx, pr)
+	_, err := r.runSourceAction(ctx, pr)
 	assert.ErrorContains(t, err, "failed to read old upstream resources")
 }
 
@@ -997,7 +997,7 @@ func TestApplySourceUpgradeGetLockError(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(ctx, pr)
+	_, err := r.runSourceAction(ctx, pr)
 	assert.ErrorContains(t, err, "failed to get new upstream lock")
 }
 
@@ -1024,7 +1024,7 @@ func TestApplySourceUpgradeIdempotent(t *testing.T) {
 	expectedFunction := prResourceOperation(noOp)
 	assert.Equal(t, fmt.Sprintf("%#v", expectedFunction), fmt.Sprintf("%#v", cloneFunction))
 
-	resources, err := r.applySource(context.Background(), pr)
+	resources, err := r.runSourceAction(context.Background(), pr)
 
 	assert.NoError(t, err)
 	assert.Nil(t, resources)
@@ -1080,6 +1080,16 @@ func TestCopyResources(t *testing.T) {
 	assert.Equal(t, src, dst)
 	dst["a"] = "modified"
 	assert.Equal(t, "1", src["a"], "original should not be modified")
+}
+
+// runSourceAction runs the action selected for pr.Spec.Source, as reconcileSource does,
+// and returns the resulting resources. It returns nil, nil when there is no source to apply.
+func (r *PackageRevisionReconciler) runSourceAction(ctx context.Context, pr *porchv1alpha2.PackageRevision) (map[string]string, error) {
+	_, action := r.selectPackageSourceAction(pr)
+	if action == nil {
+		return nil, fmt.Errorf("source has no fields set")
+	}
+	return action(ctx, pr)
 }
 
 func TestReconcileInitSource(t *testing.T) {
@@ -1563,3 +1573,75 @@ func TestReconcileSourceBlockedOnNonMigratedRepo(t *testing.T) {
 }
 
 // --- Subpackage operation tests ---
+
+// TestReconcileSourceSkipsWithNoSideEffects verifies that reconcileSource returns
+// (nil, nil) without touching the client or the content cache when there is no source
+// to apply. Both mocks have no expectations, so any call fails the test.
+func TestReconcileSourceSkipsWithNoSideEffects(t *testing.T) {
+	tests := map[string]*porchv1alpha2.PackageSource{
+		"creation source already recorded": {Init: &porchv1alpha2.PackageInitSpec{}},
+		"no source":                        nil,
+	}
+	for name, source := range tests {
+		t.Run(name, func(t *testing.T) {
+			pr := &porchv1alpha2.PackageRevision{
+				ObjectMeta: readyObjectMeta("test-pr", "default", "my-repo"),
+				Spec: porchv1alpha2.PackageRevisionSpec{
+					PackageName:    "my-pkg",
+					RepositoryName: "my-repo",
+					WorkspaceName:  "ws-1",
+					Lifecycle:      porchv1alpha2.PackageRevisionLifecycleDraft,
+					Source:         source,
+				},
+			}
+			if source != nil {
+				pr.Status.CreationSource = "init"
+			}
+
+			r := newTestReconciler(mockclient.NewMockClient(t), mockrepository.NewMockContentCache(t))
+			result, err := r.reconcileSource(t.Context(), pr, testRepoKey)
+
+			assert.NoError(t, err)
+			assert.Nil(t, result)
+		})
+	}
+}
+
+// TestReconcileSourceEmptySourceFails verifies that a source with no fields set (which
+// the CRD's CEL rule should reject, but could arrive if validation is bypassed or a new
+// source type is missing from selectPackageSourceAction) is marked failed without
+// creating a draft.
+func TestReconcileSourceEmptySourceFails(t *testing.T) {
+	pr := &porchv1alpha2.PackageRevision{
+		ObjectMeta: readyObjectMeta("test-pr", "default", "my-repo"),
+		Spec: porchv1alpha2.PackageRevisionSpec{
+			PackageName:    "my-pkg",
+			RepositoryName: "my-repo",
+			WorkspaceName:  "ws-1",
+			Lifecycle:      porchv1alpha2.PackageRevisionLifecycleDraft,
+			Source:         &porchv1alpha2.PackageSource{},
+		},
+	}
+
+	mockClient := mockclient.NewMockClient(t)
+	expectRepoGet(mockClient, "default", "my-repo", true)
+	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything, mock.Anything).
+		Run(func(_ context.Context, obj client.Object, _ client.Patch, _ ...client.SubResourcePatchOption) {
+			patched := obj.(*porchv1alpha2.PackageRevision)
+			require.NotEmpty(t, patched.Status.Conditions)
+			for _, c := range patched.Status.Conditions {
+				assert.Equal(t, metav1.ConditionFalse, c.Status)
+				assert.Contains(t, c.Message, "source has no fields set")
+			}
+		}).Return(nil)
+	mockClient.EXPECT().Status().Return(mockStatusWriter)
+
+	// No cache expectations: CreateNewDraft must never be called.
+	r := newTestReconciler(mockClient, mockrepository.NewMockContentCache(t))
+	result, err := r.reconcileSource(t.Context(), pr, testRepoKey)
+
+	assert.Error(t, err)
+	assert.Nil(t, result)
+	assert.Empty(t, pr.Status.CreationSource)
+}

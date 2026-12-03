@@ -16,7 +16,9 @@ package packagerevision
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/kptdev/porch/api/porch/key"
 	"github.com/stretchr/testify/assert"
@@ -193,4 +195,227 @@ func (r *PackageRevisionReconciler) sourceStep(ctx context.Context, pr *porchv1a
 
 func (r *PackageRevisionReconciler) subpackageStep(ctx context.Context, pr *porchv1alpha2.PackageRevision) (*ctrl.Result, error) {
 	return r.reconcileSubpackageOperation(ctx, pr, key.RepositoryKey{Namespace: pr.Namespace, Name: pr.Spec.RepositoryName})
+}
+
+// finalizeHarness wires mocks for finalizeDraftAndUpdateStatus. Status patches are
+// recorded per field manager; the readback Get mirrors the persisted completion marker
+// unless markerVisible is false.
+type finalizeHarness struct {
+	pr            *porchv1alpha2.PackageRevision
+	client        *mockclient.MockClient
+	cache         *mockrepository.MockContentCache
+	draft         *fakeDraftSlim
+	readyPatches  []porchv1alpha2.PackageRevisionStatus
+	renderPatches []porchv1alpha2.PackageRevisionStatus
+	renderErr     error
+	markerVisible bool
+}
+
+func newFinalizeHarness(t *testing.T) *finalizeHarness {
+	h := &finalizeHarness{
+		pr: &porchv1alpha2.PackageRevision{
+			ObjectMeta: readyObjectMeta("test-pr", "default", "my-repo"),
+			Spec: porchv1alpha2.PackageRevisionSpec{
+				PackageName: "my-pkg", RepositoryName: "my-repo", WorkspaceName: "ws-1",
+				Lifecycle: porchv1alpha2.PackageRevisionLifecycleDraft,
+			},
+		},
+		client:        mockclient.NewMockClient(t),
+		cache:         mockrepository.NewMockContentCache(t),
+		draft:         &fakeDraftSlim{},
+		markerVisible: true,
+	}
+	statusWriter := mockclient.NewMockSubResourceWriter(t)
+	statusWriter.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything, mock.Anything).
+		RunAndReturn(func(_ context.Context, obj client.Object, _ client.Patch, opts ...client.SubResourcePatchOption) error {
+			st := obj.(*porchv1alpha2.PackageRevision).Status
+			for _, o := range opts {
+				if fo, ok := o.(client.FieldOwner); ok && string(fo) == fieldManagerPRControllerRender {
+					h.renderPatches = append(h.renderPatches, st)
+					return h.renderErr
+				}
+			}
+			h.readyPatches = append(h.readyPatches, st)
+			return nil
+		}).Maybe()
+	h.client.EXPECT().Status().Return(statusWriter).Maybe()
+	h.client.EXPECT().Get(mock.Anything, client.ObjectKeyFromObject(h.pr), mock.AnythingOfType("*v1alpha2.PackageRevision")).
+		Run(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) {
+			fresh := obj.(*porchv1alpha2.PackageRevision)
+			*fresh = *h.pr
+			if h.markerVisible && len(h.readyPatches) > 0 {
+				fresh.Status.CreationSource = h.readyPatches[0].CreationSource
+				fresh.Status.LastSubpackageOperationHash = h.readyPatches[0].LastSubpackageOperationHash
+			}
+		}).Return(nil).Maybe()
+	return h
+}
+
+func (h *finalizeHarness) run(t *testing.T, creationSource, hash string) (*ctrl.Result, error) {
+	r := newTestReconciler(h.client, h.cache)
+	return r.finalizeDraftAndUpdateStatus(t.Context(), h.pr, testRepoKey, h.draft,
+		map[string]string{"Kptfile": "kf"}, creationSource, hash)
+}
+
+func readyOf(st porchv1alpha2.PackageRevisionStatus) metav1.Condition {
+	for _, c := range st.Conditions {
+		if c.Type == porchv1alpha2.ConditionReady {
+			return c
+		}
+	}
+	return metav1.Condition{}
+}
+
+// TestFinalizeDraftSuccess covers both callers: a source operation records
+// CreationSource, a subpackage operation records LastSubpackageOperationHash.
+func TestFinalizeDraftSuccess(t *testing.T) {
+	tests := map[string]struct {
+		creationSource, hash, wantCommitMsg string
+	}{
+		"source operation":     {creationSource: "clone", wantCommitMsg: "clone"},
+		"subpackage operation": {hash: "sha256:abc", wantCommitMsg: "sha256:abc"},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			h := newFinalizeHarness(t)
+			content := mockrepository.NewMockPackageContent(t)
+			content.EXPECT().Lifecycle(mock.Anything).Return("Draft").Maybe()
+			setupMockContentDefaults(content)
+			h.cache.EXPECT().CloseDraft(mock.Anything, testRepoKey, h.draft, 0).Return(nil)
+			h.cache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(content, nil)
+
+			result, err := h.run(t, tc.creationSource, tc.hash)
+
+			require.NoError(t, err)
+			assert.Equal(t, &ctrl.Result{RequeueAfter: reconciledRetryInterval}, result)
+			assert.Equal(t, map[string]string{"Kptfile": "kf"}, h.draft.resources)
+			assert.Equal(t, tc.wantCommitMsg, h.draft.commitMsg)
+			require.Len(t, h.readyPatches, 1)
+			assert.Equal(t, tc.creationSource, h.readyPatches[0].CreationSource)
+			assert.Equal(t, tc.hash, h.readyPatches[0].LastSubpackageOperationHash)
+			ready := readyOf(h.readyPatches[0])
+			assert.Equal(t, metav1.ConditionFalse, ready.Status)
+			assert.Equal(t, porchv1alpha2.ReasonPending, ready.Reason)
+			assert.Equal(t, "awaiting render", ready.Message)
+			require.Len(t, h.renderPatches, 1)
+			require.Len(t, h.renderPatches[0].Conditions, 1)
+			rendered := h.renderPatches[0].Conditions[0]
+			assert.Equal(t, porchv1alpha2.ConditionRendered, rendered.Type)
+			assert.Equal(t, metav1.ConditionUnknown, rendered.Status)
+			assert.Equal(t, "awaiting render", rendered.Message)
+		})
+	}
+}
+
+func TestFinalizeDraftCommitFails(t *testing.T) {
+	tests := map[string]struct {
+		updateErr, closeErr error
+		wantErr             string
+	}{
+		"update resources fails": {updateErr: errors.New("disk full"), wantErr: "update resources: disk full"},
+		"close draft fails":      {closeErr: errors.New("push rejected"), wantErr: "close draft: push rejected"},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			h := newFinalizeHarness(t)
+			h.draft.updateErr = tc.updateErr
+			if tc.updateErr == nil {
+				h.cache.EXPECT().CloseDraft(mock.Anything, testRepoKey, h.draft, 0).Return(tc.closeErr)
+			}
+
+			result, err := h.run(t, "init", "")
+
+			assert.Nil(t, result)
+			assert.EqualError(t, err, tc.wantErr)
+			require.Len(t, h.readyPatches, 1, "the failure is recorded in status")
+			assert.Empty(t, h.readyPatches[0].CreationSource, "a failed commit must not record the completion marker")
+			assert.Equal(t, porchv1alpha2.ReasonFailed, readyOf(h.readyPatches[0]).Reason)
+		})
+	}
+}
+
+// TestFinalizeDraftReadBackFails checks that failing to read the committed package back
+// doesn't fail the operation: the marker is still recorded and render is still requeued.
+func TestFinalizeDraftReadBackFails(t *testing.T) {
+	h := newFinalizeHarness(t)
+	h.cache.EXPECT().CloseDraft(mock.Anything, testRepoKey, h.draft, 0).Return(nil)
+	h.cache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(nil, errors.New("cache miss"))
+
+	result, err := h.run(t, "init", "")
+
+	require.NoError(t, err)
+	assert.Equal(t, &ctrl.Result{RequeueAfter: reconciledRetryInterval}, result)
+	require.Len(t, h.readyPatches, 1)
+	assert.Equal(t, "init", h.readyPatches[0].CreationSource)
+	assert.Len(t, h.renderPatches, 1)
+}
+
+// TestFinalizeDraftRenderMarkerFails checks that failing to set Rendered=Unknown is
+// best effort: the operation still succeeds and requeues for render.
+func TestFinalizeDraftRenderMarkerFails(t *testing.T) {
+	h := newFinalizeHarness(t)
+	h.renderErr = errors.New("conflict")
+	content := mockrepository.NewMockPackageContent(t)
+	content.EXPECT().Lifecycle(mock.Anything).Return("Draft").Maybe()
+	setupMockContentDefaults(content)
+	h.cache.EXPECT().CloseDraft(mock.Anything, testRepoKey, h.draft, 0).Return(nil)
+	h.cache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(content, nil)
+
+	result, err := h.run(t, "init", "")
+
+	require.NoError(t, err)
+	assert.Equal(t, &ctrl.Result{RequeueAfter: reconciledRetryInterval}, result)
+	assert.Len(t, h.renderPatches, 1)
+}
+
+// TestFinalizeDraftMarkerNotConfirmed checks the committed-but-unconfirmed path: within the
+// deadline it requeues in the transient-retry state and keeps the marker; past the deadline
+// it fails. Each case waits out the in-reconcile readback window (statusReadbackDeadline).
+func TestFinalizeDraftMarkerNotConfirmed(t *testing.T) {
+	tests := map[string]struct {
+		streakStart  time.Time
+		wantRequeue  bool
+		wantReason   string
+		wantErrorMsg string
+	}{
+		"within the deadline requeues": {
+			wantRequeue: true, wantReason: transientRetryReasonInternal,
+		},
+		"past the deadline fails": {
+			streakStart: time.Now().Add(-2 * defaultTransientErrorRetryDeadline),
+			wantReason:  porchv1alpha2.ReasonFailed, wantErrorMsg: "completion status not confirmed",
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			h := newFinalizeHarness(t)
+			h.markerVisible = false
+			if !tc.streakStart.IsZero() {
+				h.pr.Status.Conditions = []metav1.Condition{{
+					Type: porchv1alpha2.ConditionReady, Status: metav1.ConditionFalse,
+					Reason: transientRetryReasonInternal, LastTransitionTime: metav1.NewTime(tc.streakStart),
+				}}
+			}
+			content := mockrepository.NewMockPackageContent(t)
+			content.EXPECT().Lifecycle(mock.Anything).Return("Draft").Maybe()
+			setupMockContentDefaults(content)
+			h.cache.EXPECT().CloseDraft(mock.Anything, testRepoKey, h.draft, 0).Return(nil)
+			h.cache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(content, nil)
+
+			result, err := h.run(t, "init", "")
+
+			last := h.readyPatches[len(h.readyPatches)-1]
+			assert.Equal(t, tc.wantReason, readyOf(last).Reason)
+			assert.Empty(t, h.renderPatches, "render is not marked until the marker is confirmed")
+			if tc.wantRequeue {
+				require.NoError(t, err)
+				assert.Equal(t, &ctrl.Result{RequeueAfter: reconciledRetryInterval}, result)
+				assert.Equal(t, "init", last.CreationSource, "the retry keeps re-asserting the marker")
+				assert.Equal(t, "awaiting completion-status confirmation", readyOf(last).Message)
+			} else {
+				assert.Nil(t, result)
+				assert.ErrorContains(t, err, tc.wantErrorMsg)
+			}
+		})
+	}
 }

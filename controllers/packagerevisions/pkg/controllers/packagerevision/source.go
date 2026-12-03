@@ -36,13 +36,14 @@ import (
 func (r *PackageRevisionReconciler) reconcileSource(ctx context.Context, pr *porchv1alpha2.PackageRevision, repoKey key.RepositoryKey) (*ctrl.Result, error) {
 	var err error
 	sourceOperationType, action := r.selectPackageSourceAction(pr)
-	if sourceOperationType != "no-op" && action != nil {
-		defer measureCreateSourceOperation(ctx, pr, sourceOperationType)(&err)
-	}
 
-	// Skip if already created or no source to apply (same conditions as applySource).
-	if pr.Status.CreationSource != "" || pr.Spec.Source == nil {
+	// Skip if already created or no source to apply.
+	if sourceOperationType == "no-op" {
 		return nil, nil
+	}
+	// A source with no fields set has no action; it fails below without telemetry.
+	if action != nil {
+		defer measureCreateSourceOperation(ctx, pr, sourceOperationType)(&err)
 	}
 
 	// Reject source on non-migrated repos before any work; backstops the webhook.
@@ -51,12 +52,14 @@ func (r *PackageRevisionReconciler) reconcileSource(ctx context.Context, pr *por
 		return nil, r.setFailedConditionsAndLog(ctx, pr, "", err)
 	}
 
-	resources, err := r.applySource(ctx, pr)
-	if err != nil {
-		return r.requeueOrFailSource(ctx, pr, sourceOperationType, err)
+	if action == nil {
+		err = fmt.Errorf("source has no fields set")
+		return r.requeueOrFailOperation(ctx, pr, sourceOperationType, err)
 	}
-	if resources == nil {
-		return nil, nil
+
+	resources, err := action(ctx, pr)
+	if err != nil {
+		return r.requeueOrFailOperation(ctx, pr, sourceOperationType, err)
 	}
 
 	log := log.FromContext(ctx)
@@ -161,16 +164,4 @@ func (r *PackageRevisionReconciler) copyPackage(ctx context.Context, pr *porchv1
 	}
 
 	return content.GetResourceContents(ctx)
-}
-
-// applySource executes the package creation source and returns the resulting resources.
-// Returns nil, nil if no source needs to be applied (package already created).
-func (r *PackageRevisionReconciler) applySource(ctx context.Context, pr *porchv1alpha2.PackageRevision) (map[string]string, error) {
-	_, action := r.selectPackageSourceAction(pr)
-	if action == nil {
-		return nil, fmt.Errorf("source has no fields set")
-	}
-
-	resources, err := action(ctx, pr)
-	return resources, err
 }
