@@ -715,6 +715,12 @@ func TestUpgradeEqual(t *testing.T) {
 			},
 			equal: true,
 		},
+		{
+			name:  "force upgrade differs",
+			u1:    &v1alpha2.PackageUpgradeSpec{OldUpstream: v1alpha2.PackageRevisionRef{Name: "old"}},
+			u2:    &v1alpha2.PackageUpgradeSpec{OldUpstream: v1alpha2.PackageRevisionRef{Name: "old"}, ForceUpgrade: true},
+			equal: false,
+		},
 	}
 
 	for _, tt := range tests {

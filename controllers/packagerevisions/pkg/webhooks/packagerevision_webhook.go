@@ -342,7 +342,8 @@ func upgradeEqual(u1, u2 *v1alpha2.PackageUpgradeSpec) bool {
 	return u1.OldUpstream.Name == u2.OldUpstream.Name &&
 		u1.NewUpstream.Name == u2.NewUpstream.Name &&
 		u1.CurrentPackage.Name == u2.CurrentPackage.Name &&
-		u1.Strategy == u2.Strategy
+		u1.Strategy == u2.Strategy &&
+		u1.ForceUpgrade == u2.ForceUpgrade
 }
 
 // subpackageOperationChanged returns true if the SubpackageOperation has been set or changed.

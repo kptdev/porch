@@ -57,6 +57,10 @@ func (r *PackageRevisionReconciler) upgradePackage(ctx context.Context, pr *porc
 		return nil, pkgerrors.Wrapf(err, "current package")
 	}
 
+	if err := validateUpgradeUpstreams(upgrade, oldUpstreamPR, newUpstreamPR); err != nil {
+		return nil, err
+	}
+
 	// Read content and resources. Retain new upstream content for lock extraction.
 	oldUpstreamResources, err := r.getPackageResources(ctx, oldUpstreamPR)
 	if err != nil {
@@ -127,6 +131,22 @@ func (r *PackageRevisionReconciler) upgradePackage(ctx context.Context, pr *porc
 	}
 
 	return result, nil
+}
+
+// validateUpgradeUpstreams checks that the old and new upstream references in
+// an upgrade request point at revisions of the same package. ForceUpgrade
+// skips the check.
+func validateUpgradeUpstreams(upgrade *porchv1alpha2.PackageUpgradeSpec, oldUpstream, newUpstream *porchv1alpha2.PackageRevision) error {
+	if upgrade.ForceUpgrade {
+		return nil
+	}
+	if oldUpstream.Spec.RepositoryName != newUpstream.Spec.RepositoryName ||
+		oldUpstream.Spec.PackageName != newUpstream.Spec.PackageName {
+		return fmt.Errorf("new upstream %q (package %q in repository %q) is not a revision of the same package as old upstream %q (package %q in repository %q)",
+			newUpstream.Name, newUpstream.Spec.PackageName, newUpstream.Spec.RepositoryName,
+			oldUpstream.Name, oldUpstream.Spec.PackageName, oldUpstream.Spec.RepositoryName)
+	}
+	return nil
 }
 
 // getUpgrade returns the upgrade spec for a source upgrade or a subpackage operation upgrade.
