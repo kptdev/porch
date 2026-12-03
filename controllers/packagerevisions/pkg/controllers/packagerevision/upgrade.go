@@ -74,11 +74,7 @@ func (r *PackageRevisionReconciler) upgradePackage(ctx context.Context, pr *porc
 	// currentPR. Completed subpackage operations remain in spec, so if currentPR
 	// itself had a SubpackageOperation, using currentPR's spec would incorrectly
 	// extract only that subpackage's resources for a subsequent whole-package upgrade.
-	subpackageDir := ""
-	if pr.Spec.SubpackageOperation != nil && pr.Spec.SubpackageOperation.Upgrade != nil {
-		subpackageDir = pr.Spec.SubpackageOperation.SubpackageDir
-	}
-	currentResources, err := r.getPackageResourcesForUpgrade(ctx, currentPR, subpackageDir)
+	currentResources, err := r.getPackageResourcesForUpgrade(ctx, currentPR, upgradeSubpackageDir(pr))
 	if err != nil {
 		return nil, pkgerrors.Wrapf(err, "failed to read package resources for upgrade")
 	}
@@ -112,13 +108,7 @@ func (r *PackageRevisionReconciler) upgradePackage(ctx context.Context, pr *porc
 	// rehome-safe reference survives upgrades, not just the initial clone.
 	newUpstream.Ref = &kptfilev1.UpstreamRef{Name: newUpstreamPR.Name}
 	// For subpackage upgrades use the dot-separated subpackage name, matching v1alpha1 behaviour.
-	kptfileName := pr.Spec.PackageName
-	if pr.Spec.SubpackageOperation != nil && pr.Spec.SubpackageOperation.Upgrade != nil {
-		if name, err := porchapi.ComposeSubpkgObjName(pr.Spec.SubpackageOperation.SubpackageDir); err == nil {
-			kptfileName = name
-		}
-	}
-	if err := kptops.UpdateKptfileUpstream(kptfileName, updated.Contents, newUpstream, newUpstreamLock); err != nil {
+	if err := kptops.UpdateKptfileUpstream(upgradeKptfileName(pr), updated.Contents, newUpstream, newUpstreamLock); err != nil {
 		return nil, pkgerrors.Wrapf(err, "failed to update Kptfile upstream")
 	}
 
@@ -131,6 +121,26 @@ func (r *PackageRevisionReconciler) upgradePackage(ctx context.Context, pr *porc
 	}
 
 	return result, nil
+}
+
+// upgradeSubpackageDir returns the subpackage directory when pr is a subpackage
+// upgrade, and an empty string for a whole-package upgrade.
+func upgradeSubpackageDir(pr *porchv1alpha2.PackageRevision) string {
+	if pr.Spec.SubpackageOperation != nil && pr.Spec.SubpackageOperation.Upgrade != nil {
+		return pr.Spec.SubpackageOperation.SubpackageDir
+	}
+	return ""
+}
+
+// upgradeKptfileName returns the name used when updating the Kptfile upstream.
+// Subpackage upgrades use the dot-separated subpackage name, matching v1alpha1 behaviour.
+func upgradeKptfileName(pr *porchv1alpha2.PackageRevision) string {
+	if dir := upgradeSubpackageDir(pr); dir != "" {
+		if name, err := porchapi.ComposeSubpkgObjName(dir); err == nil {
+			return name
+		}
+	}
+	return pr.Spec.PackageName
 }
 
 // validateUpgradeUpstreams checks that the old and new upstream references in
