@@ -326,3 +326,141 @@ func TestGetPackageContentAndResourcesGetResourcesError(t *testing.T) {
 	_, _, err := r.getPackageContentAndResources(ctx, pr)
 	assert.Error(t, err)
 }
+
+func upgradeUpstreamPR(name, repo, pkg string) *porchv1alpha2.PackageRevision {
+	return &porchv1alpha2.PackageRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+		Spec:       porchv1alpha2.PackageRevisionSpec{RepositoryName: repo, PackageName: pkg},
+	}
+}
+
+func TestValidateUpgradeUpstreams(t *testing.T) {
+	oldPR := upgradeUpstreamPR("upstream.pkg.v1", "upstream", "pkg")
+
+	tests := []struct {
+		name    string
+		upgrade *porchv1alpha2.PackageUpgradeSpec
+		newPR   *porchv1alpha2.PackageRevision
+		wantErr string
+	}{
+		{
+			name:    "same package",
+			upgrade: &porchv1alpha2.PackageUpgradeSpec{},
+			newPR:   upgradeUpstreamPR("upstream.pkg.v2", "upstream", "pkg"),
+		},
+		{
+			name:    "different package",
+			upgrade: &porchv1alpha2.PackageUpgradeSpec{},
+			newPR:   upgradeUpstreamPR("upstream.other.v2", "upstream", "other"),
+			wantErr: "not a revision of the same package",
+		},
+		{
+			name:    "different repository",
+			upgrade: &porchv1alpha2.PackageUpgradeSpec{},
+			newPR:   upgradeUpstreamPR("other.pkg.v2", "other", "pkg"),
+			wantErr: "not a revision of the same package",
+		},
+		{
+			name:    "force upgrade skips the check",
+			upgrade: &porchv1alpha2.PackageUpgradeSpec{ForceUpgrade: true},
+			newPR:   upgradeUpstreamPR("upstream.other.v2", "upstream", "other"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateUpgradeUpstreams(tt.upgrade, oldPR, tt.newPR)
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
+// expectUpgradeGet makes the mock client return a package revision with the given spec details.
+func expectUpgradeGet(mc *mockclient.MockClient, name, repo, pkg, ws string, lifecycle porchv1alpha2.PackageRevisionLifecycle) {
+	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: name}, &porchv1alpha2.PackageRevision{}).
+		RunAndReturn(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+			pr := obj.(*porchv1alpha2.PackageRevision)
+			pr.Namespace = "default"
+			pr.Spec.RepositoryName = repo
+			pr.Spec.PackageName = pkg
+			pr.Spec.WorkspaceName = ws
+			pr.Spec.Lifecycle = lifecycle
+			return nil
+		})
+}
+
+// The content cache is left nil on purpose: if upgradePackage skipped the
+// upstream validation it would go on to read package content and panic.
+func TestUpgradePackageRejectsMismatchedUpstreams(t *testing.T) {
+	published := porchv1alpha2.PackageRevisionLifecyclePublished
+	upgrade := &porchv1alpha2.PackageUpgradeSpec{
+		OldUpstream:    porchv1alpha2.PackageRevisionRef{Name: "upstream.pkg.v1"},
+		NewUpstream:    porchv1alpha2.PackageRevisionRef{Name: "upstream.other.v2"},
+		CurrentPackage: porchv1alpha2.PackageRevisionRef{Name: "downstream.pkg.v1"},
+	}
+
+	t.Run("source upgrade", func(t *testing.T) {
+		mc := mockclient.NewMockClient(t)
+		expectUpgradeGet(mc, "upstream.pkg.v1", "upstream", "pkg", "v1", published)
+		expectUpgradeGet(mc, "upstream.other.v2", "upstream", "other", "v2", published)
+		expectUpgradeGet(mc, "downstream.pkg.v1", "downstream", "pkg", "v1", published)
+		r := &PackageRevisionReconciler{Client: mc}
+
+		pr := &porchv1alpha2.PackageRevision{
+			ObjectMeta: metav1.ObjectMeta{Name: "downstream.pkg.v2", Namespace: "default"},
+			Spec: porchv1alpha2.PackageRevisionSpec{
+				PackageName:    "pkg",
+				RepositoryName: "downstream",
+				Source:         &porchv1alpha2.PackageSource{Upgrade: upgrade},
+			},
+		}
+
+		_, err := r.applySource(context.Background(), pr)
+		assert.ErrorContains(t, err, "not a revision of the same package")
+	})
+
+	t.Run("subpackage upgrade", func(t *testing.T) {
+		mc := mockclient.NewMockClient(t)
+		expectUpgradeGet(mc, "upstream.pkg.v1", "upstream", "pkg", "v1", published)
+		expectUpgradeGet(mc, "upstream.other.v2", "upstream", "other", "v2", published)
+		expectUpgradeGet(mc, "downstream.pkg.v1", "downstream", "pkg", "v1", porchv1alpha2.PackageRevisionLifecycleDraft)
+		r := &PackageRevisionReconciler{Client: mc}
+
+		pr := &porchv1alpha2.PackageRevision{
+			ObjectMeta: metav1.ObjectMeta{Name: "downstream.pkg.v2", Namespace: "default"},
+			Spec: porchv1alpha2.PackageRevisionSpec{
+				PackageName:         "pkg",
+				RepositoryName:      "downstream",
+				SubpackageOperation: &porchv1alpha2.SubpackageOperation{SubpackageDir: "sub", Upgrade: upgrade},
+			},
+		}
+
+		_, err := r.upgradePackage(context.Background(), pr)
+		assert.ErrorContains(t, err, "not a revision of the same package")
+	})
+}
+
+func TestUpgradeKptfileName(t *testing.T) {
+	pr := &porchv1alpha2.PackageRevision{
+		Spec: porchv1alpha2.PackageRevisionSpec{PackageName: "pkg"},
+	}
+	name, err := upgradeKptfileName(pr)
+	require.NoError(t, err)
+	assert.Equal(t, "pkg", name)
+
+	pr.Spec.SubpackageOperation = &porchv1alpha2.SubpackageOperation{
+		SubpackageDir: "dir/sub",
+		Upgrade:       &porchv1alpha2.PackageUpgradeSpec{},
+	}
+	name, err = upgradeKptfileName(pr)
+	require.NoError(t, err)
+	assert.Equal(t, "dir.sub", name)
+
+	pr.Spec.SubpackageOperation.SubpackageDir = "../escape"
+	_, err = upgradeKptfileName(pr)
+	assert.Error(t, err)
+}

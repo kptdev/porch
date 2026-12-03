@@ -1240,36 +1240,3 @@ func (r *PackageRevisionReconciler) sourceStep(ctx context.Context, pr *porchv1a
 func (r *PackageRevisionReconciler) subpackageStep(ctx context.Context, pr *porchv1alpha2.PackageRevision) (*ctrl.Result, error) {
 	return r.reconcileSubpackageOperation(ctx, pr, key.RepositoryKey{Namespace: pr.Namespace, Name: pr.Spec.RepositoryName})
 }
-
-func upgradeUpstreamPR(name, repo, pkg string) *porchv1alpha2.PackageRevision {
-	return &porchv1alpha2.PackageRevision{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
-		Spec:       porchv1alpha2.PackageRevisionSpec{RepositoryName: repo, PackageName: pkg},
-	}
-}
-
-func TestValidateUpgradeUpstreams(t *testing.T) {
-	oldPR := upgradeUpstreamPR("upstream.pkg.v1", "upstream", "pkg")
-
-	t.Run("same package", func(t *testing.T) {
-		newPR := upgradeUpstreamPR("upstream.pkg.v2", "upstream", "pkg")
-		assert.NoError(t, validateUpgradeUpstreams(&porchv1alpha2.PackageUpgradeSpec{}, oldPR, newPR))
-	})
-
-	t.Run("different package", func(t *testing.T) {
-		newPR := upgradeUpstreamPR("upstream.other.v2", "upstream", "other")
-		err := validateUpgradeUpstreams(&porchv1alpha2.PackageUpgradeSpec{}, oldPR, newPR)
-		assert.ErrorContains(t, err, "not a revision of the same package")
-	})
-
-	t.Run("different repository", func(t *testing.T) {
-		newPR := upgradeUpstreamPR("other.pkg.v2", "other", "pkg")
-		err := validateUpgradeUpstreams(&porchv1alpha2.PackageUpgradeSpec{}, oldPR, newPR)
-		assert.ErrorContains(t, err, "not a revision of the same package")
-	})
-
-	t.Run("force upgrade skips the check", func(t *testing.T) {
-		newPR := upgradeUpstreamPR("upstream.other.v2", "upstream", "other")
-		assert.NoError(t, validateUpgradeUpstreams(&porchv1alpha2.PackageUpgradeSpec{ForceUpgrade: true}, oldPR, newPR))
-	})
-}
