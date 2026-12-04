@@ -702,13 +702,11 @@ func TestUpgradeEqual(t *testing.T) {
 		{
 			name: "identical specs",
 			u1: &v1alpha2.PackageUpgradeSpec{
-				OldUpstream:    v1alpha2.PackageRevisionRef{Name: "old"},
 				NewUpstream:    v1alpha2.PackageRevisionRef{Name: "new"},
 				CurrentPackage: v1alpha2.PackageRevisionRef{Name: "current"},
 				Strategy:       "fast-forward",
 			},
 			u2: &v1alpha2.PackageUpgradeSpec{
-				OldUpstream:    v1alpha2.PackageRevisionRef{Name: "old"},
 				NewUpstream:    v1alpha2.PackageRevisionRef{Name: "new"},
 				CurrentPackage: v1alpha2.PackageRevisionRef{Name: "current"},
 				Strategy:       "fast-forward",
@@ -717,8 +715,8 @@ func TestUpgradeEqual(t *testing.T) {
 		},
 		{
 			name:  "force upgrade differs",
-			u1:    &v1alpha2.PackageUpgradeSpec{OldUpstream: v1alpha2.PackageRevisionRef{Name: "old"}},
-			u2:    &v1alpha2.PackageUpgradeSpec{OldUpstream: v1alpha2.PackageRevisionRef{Name: "old"}, ForceUpgrade: true},
+			u1:    &v1alpha2.PackageUpgradeSpec{NewUpstream: v1alpha2.PackageRevisionRef{Name: "new"}},
+			u2:    &v1alpha2.PackageUpgradeSpec{NewUpstream: v1alpha2.PackageRevisionRef{Name: "new"}, ForceUpgrade: true},
 			equal: false,
 		},
 	}
@@ -1960,7 +1958,6 @@ func TestHandlePackageRevisionWebhookDeleteWithUpgradeReference(t *testing.T) {
 			Lifecycle:      v1alpha2.PackageRevisionLifecycleDraft,
 			Source: &v1alpha2.PackageSource{
 				Upgrade: &v1alpha2.PackageUpgradeSpec{
-					OldUpstream: v1alpha2.PackageRevisionRef{Name: "upstream-v1"},
 					NewUpstream: v1alpha2.PackageRevisionRef{Name: "upstream-v2"},
 				},
 			},
@@ -2149,7 +2146,6 @@ func TestSubpackageOperationChangedForceUpgrade(t *testing.T) {
 		return &v1alpha2.SubpackageOperation{
 			SubpackageDir: "sub",
 			Upgrade: &v1alpha2.PackageUpgradeSpec{
-				OldUpstream:    v1alpha2.PackageRevisionRef{Name: "old"},
 				NewUpstream:    v1alpha2.PackageRevisionRef{Name: "new"},
 				CurrentPackage: v1alpha2.PackageRevisionRef{Name: "current"},
 				ForceUpgrade:   force,

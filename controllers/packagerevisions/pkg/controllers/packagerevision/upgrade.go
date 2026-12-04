@@ -16,15 +16,18 @@ package packagerevision
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
 	kptfilev1 "github.com/kptdev/kpt/api/kptfile/v1"
+	"github.com/kptdev/kpt/pkg/kptfile/kptfileutil"
 	"github.com/kptdev/kpt/pkg/lib/kptops"
 	porchapi "github.com/kptdev/porch/api/porch"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
 	"github.com/kptdev/porch/pkg/repository"
 	pkgerrors "github.com/pkg/errors"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -34,41 +37,14 @@ import (
 func (r *PackageRevisionReconciler) upgradePackage(ctx context.Context, pr *porchv1alpha2.PackageRevision) (map[string]string, error) {
 	upgrade := r.getUpgrade(pr)
 
-	log := log.FromContext(ctx)
-	log.V(1).Info("upgrading package", "oldUpstream", upgrade.OldUpstream.Name,
-		"newUpstream", upgrade.NewUpstream.Name, "current", upgrade.CurrentPackage.Name)
-
 	strategy := string(upgrade.Strategy)
 	if strategy == "" {
 		strategy = string(porchv1alpha2.ResourceMerge)
 	}
 
-	// Look up all three package revisions.
-	oldUpstreamPR, err := r.getPublishedPackageRevision(ctx, pr.Namespace, upgrade.OldUpstream.Name)
-	if err != nil {
-		return nil, pkgerrors.Wrapf(err, "old upstream")
-	}
-	newUpstreamPR, err := r.getPublishedPackageRevision(ctx, pr.Namespace, upgrade.NewUpstream.Name)
-	if err != nil {
-		return nil, pkgerrors.Wrapf(err, "new upstream")
-	}
 	currentPR, err := r.getPackageRevisionForUpgrade(ctx, pr)
 	if err != nil {
 		return nil, pkgerrors.Wrapf(err, "current package")
-	}
-
-	if err := validateUpgradeUpstreams(upgrade, oldUpstreamPR, newUpstreamPR); err != nil {
-		return nil, pkgerrors.Wrapf(err, "invalid upstream package reference")
-	}
-
-	// Read content and resources. Retain new upstream content for lock extraction.
-	oldUpstreamResources, err := r.getPackageResources(ctx, oldUpstreamPR)
-	if err != nil {
-		return nil, pkgerrors.Wrapf(err, "failed to read old upstream resources")
-	}
-	newUpstreamContent, newUpstreamResources, err := r.getPackageContentAndResources(ctx, newUpstreamPR)
-	if err != nil {
-		return nil, pkgerrors.Wrapf(err, "failed to read new upstream resources")
 	}
 	// Pass the subpackage dir from the operation being reconciled (pr), not from
 	// currentPR. Completed subpackage operations remain in spec, so if currentPR
@@ -77,6 +53,30 @@ func (r *PackageRevisionReconciler) upgradePackage(ctx context.Context, pr *porc
 	currentResources, err := r.getPackageResourcesForUpgrade(ctx, currentPR, upgradeSubpackageDir(pr))
 	if err != nil {
 		return nil, pkgerrors.Wrapf(err, "failed to read package resources for upgrade")
+	}
+	oldUpstreamPR, err := r.getOldUpstream(ctx, pr.Namespace, currentResources[kptfilev1.KptFileName])
+	if err != nil {
+		return nil, pkgerrors.Wrapf(err, "old upstream")
+	}
+	newUpstreamPR, err := r.getPublishedPackageRevision(ctx, pr.Namespace, upgrade.NewUpstream.Name)
+	if err != nil {
+		return nil, pkgerrors.Wrapf(err, "new upstream")
+	}
+	if err := validateUpgradeUpstreams(upgrade, oldUpstreamPR, newUpstreamPR); err != nil {
+		return nil, pkgerrors.Wrapf(err, "invalid upstream package reference")
+	}
+
+	log := log.FromContext(ctx)
+	log.V(1).Info("upgrading package", "oldUpstream", oldUpstreamPR.Name,
+		"newUpstream", newUpstreamPR.Name, "current", currentPR.Name)
+
+	oldUpstreamResources, err := r.getPackageResources(ctx, oldUpstreamPR)
+	if err != nil {
+		return nil, pkgerrors.Wrapf(err, "failed to read old upstream resources")
+	}
+	newUpstreamContent, newUpstreamResources, err := r.getPackageContentAndResources(ctx, newUpstreamPR)
+	if err != nil {
+		return nil, pkgerrors.Wrapf(err, "failed to read new upstream resources")
 	}
 
 	// Workaround for kpt bug: fast-forward's hasKfDiff strips Upstream and
@@ -164,6 +164,41 @@ func validateUpgradeUpstreams(upgrade *porchv1alpha2.PackageUpgradeSpec, oldUpst
 			oldUpstream.Name, oldUpstream.Spec.PackageName, oldUpstream.Spec.RepositoryName)
 	}
 	return nil
+}
+
+// getOldUpstream returns the published package revision named by the Kptfile's
+// upstream ref or, when it has no ref, the one whose self lock matches its git upstream.
+func (r *PackageRevisionReconciler) getOldUpstream(ctx context.Context, namespace, kptfile string) (*porchv1alpha2.PackageRevision, error) {
+	kf, err := kptfileutil.DecodeKptfile(strings.NewReader(kptfile))
+	if err != nil {
+		return nil, pkgerrors.Wrap(err, "failed to read Kptfile")
+	}
+	if kf.Upstream == nil {
+		return nil, errors.New("no upstream in Kptfile")
+	}
+	if kf.Upstream.Ref != nil && kf.Upstream.Ref.Name != "" {
+		return r.getPublishedPackageRevision(ctx, namespace, kf.Upstream.Ref.Name)
+	}
+	git := kf.Upstream.Git
+	if git == nil {
+		return nil, errors.New("no ref or git source in Kptfile upstream")
+	}
+	var prs porchv1alpha2.PackageRevisionList
+	if err := r.List(ctx, &prs, client.InNamespace(namespace)); err != nil {
+		return nil, pkgerrors.Wrap(err, "failed to list package revisions")
+	}
+	for i := range prs.Items {
+		pr := &prs.Items[i]
+		lock := pr.Status.SelfLock
+		if !porchv1alpha2.LifecycleIsPublished(pr.Spec.Lifecycle) || lock == nil || lock.Git == nil {
+			continue
+		}
+		if strings.TrimSuffix(lock.Git.Repo, ".git") == strings.TrimSuffix(git.Repo, ".git") &&
+			lock.Git.Directory == git.Directory && lock.Git.Ref == git.Ref {
+			return pr, nil
+		}
+	}
+	return nil, fmt.Errorf("no published package revision matches Kptfile upstream repo %q directory %q ref %q", git.Repo, git.Directory, git.Ref)
 }
 
 // getUpgrade returns the upgrade spec for a source upgrade or a subpackage operation upgrade.

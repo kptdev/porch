@@ -17,6 +17,7 @@ package packagerevision
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/kptdev/porch/api/porch/key"
@@ -672,83 +673,65 @@ func TestApplySourceCloneIdempotent(t *testing.T) {
 	assert.Nil(t, resources)
 }
 
-func TestApplySourceUpgrade(t *testing.T) {
-	ctx := context.Background()
+const currentKptfile = `apiVersion: kpt.dev/v1
+kind: Kptfile
+metadata:
+  name: pkg
+upstream:
+  type: git
+  git:
+    repo: https://example.com/upstream.git
+    directory: pkg
+    ref: pkg/v1
+  ref:
+    name: upstream.pkg.v1
+`
 
-	mc := mockclient.NewMockClient(t)
-	// oldUpstream
-	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "upstream.pkg.v1"}, &porchv1alpha2.PackageRevision{}).
+const noRefKptfile = `apiVersion: kpt.dev/v1
+kind: Kptfile
+metadata:
+  name: pkg
+upstream:
+  type: git
+  git:
+    repo: https://example.com/upstream.git
+    directory: pkg
+    ref: pkg/v1
+`
+
+const upstreamKptfile = "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: pkg\n"
+
+func expectGetPR(mc *mockclient.MockClient, name, repo, workspace string, lifecycle porchv1alpha2.PackageRevisionLifecycle) {
+	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: name}, &porchv1alpha2.PackageRevision{}).
 		RunAndReturn(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
 			pr := obj.(*porchv1alpha2.PackageRevision)
+			pr.Name = name
 			pr.Namespace = "default"
 			pr.Spec.PackageName = "pkg"
-			pr.Spec.RepositoryName = "upstream"
-			pr.Spec.WorkspaceName = "v1"
-			pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecyclePublished
+			pr.Spec.RepositoryName = repo
+			pr.Spec.WorkspaceName = workspace
+			pr.Spec.Lifecycle = lifecycle
 			return nil
 		})
-	// newUpstream
-	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "upstream.pkg.v2"}, &porchv1alpha2.PackageRevision{}).
-		RunAndReturn(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
-			pr := obj.(*porchv1alpha2.PackageRevision)
-			pr.Namespace = "default"
-			pr.Spec.PackageName = "pkg"
-			pr.Spec.RepositoryName = "upstream"
-			pr.Spec.WorkspaceName = "v2"
-			pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecyclePublished
-			return nil
-		})
-	// currentPackage
-	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "downstream.pkg.v1"}, &porchv1alpha2.PackageRevision{}).
-		RunAndReturn(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
-			pr := obj.(*porchv1alpha2.PackageRevision)
-			pr.Namespace = "default"
-			pr.Spec.PackageName = "pkg"
-			pr.Spec.RepositoryName = "downstream"
-			pr.Spec.WorkspaceName = "v1"
-			pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecyclePublished
-			return nil
-		})
+}
 
-	kptfileContent := "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: pkg\n"
+func expectContent(t *testing.T, cache *mockrepository.MockPackageContentAccess, repo, workspace string, resources map[string]string) *mockrepository.MockPackageContent {
+	content := mockrepository.NewMockPackageContent(t)
+	content.EXPECT().GetResourceContents(mock.Anything).Return(resources, nil)
+	cache.EXPECT().GetPackageContent(mock.Anything, key.RepositoryKey{Namespace: "default", Name: repo}, "pkg", workspace).Return(content, nil)
+	return content
+}
 
-	// oldUpstream content
-	oldContent := mockrepository.NewMockPackageContent(t)
-	oldContent.EXPECT().GetResourceContents(ctx).Return(map[string]string{"Kptfile": kptfileContent}, nil)
-
-	// newUpstream content — used for both resources and lock
-	newContent := mockrepository.NewMockPackageContent(t)
-	newContent.EXPECT().GetResourceContents(ctx).Return(map[string]string{
-		"Kptfile":  kptfileContent,
-		"new.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: new\n",
-	}, nil)
-	newContent.EXPECT().GetLock(ctx).Return(
-		kptfilev1.Upstream{Type: kptfilev1.GitOrigin, Git: &kptfilev1.Git{Repo: "https://example.com/upstream.git", Directory: "/pkg", Ref: "v2"}},
-		kptfilev1.Locator{Type: kptfilev1.GitOrigin, Git: &kptfilev1.GitLock{Repo: "https://example.com/upstream.git", Directory: "/pkg", Ref: "v2", Commit: "def456"}},
+func expectNewUpstreamLock(content *mockrepository.MockPackageContent) {
+	content.EXPECT().GetLock(mock.Anything).Return(
+		kptfilev1.Upstream{Type: kptfilev1.GitOrigin, Git: &kptfilev1.Git{Repo: "https://example.com/upstream.git", Directory: "/pkg", Ref: "pkg/v2"}},
+		kptfilev1.Locator{Type: kptfilev1.GitOrigin, Git: &kptfilev1.GitLock{Repo: "https://example.com/upstream.git", Directory: "/pkg", Ref: "pkg/v2", Commit: "def456"}},
 		nil,
 	)
+}
 
-	// currentPackage content
-	currentContent := mockrepository.NewMockPackageContent(t)
-	currentContent.EXPECT().GetResourceContents(ctx).Return(map[string]string{
-		"Kptfile":    kptfileContent,
-		"local.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: local\n",
-	}, nil)
-
-	mockCache := mockrepository.NewMockPackageContentAccess(t)
-	mockCache.EXPECT().GetPackageContent(ctx,
-		key.RepositoryKey{Namespace: "default", Name: "upstream"}, "pkg", "v1",
-	).Return(oldContent, nil)
-	mockCache.EXPECT().GetPackageContent(ctx,
-		key.RepositoryKey{Namespace: "default", Name: "upstream"}, "pkg", "v2",
-	).Return(newContent, nil)
-	mockCache.EXPECT().GetPackageContent(ctx,
-		key.RepositoryKey{Namespace: "default", Name: "downstream"}, "pkg", "v1",
-	).Return(currentContent, nil)
-
-	r := &PackageRevisionReconciler{Client: mc, ContentAccess: mockCache}
-
-	pr := &porchv1alpha2.PackageRevision{
+func upgradeToV2() *porchv1alpha2.PackageRevision {
+	return &porchv1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{Name: "downstream.pkg.v2", Namespace: "default"},
 		Spec: porchv1alpha2.PackageRevisionSpec{
 			PackageName:    "pkg",
@@ -756,250 +739,251 @@ func TestApplySourceUpgrade(t *testing.T) {
 			WorkspaceName:  "v2",
 			Source: &porchv1alpha2.PackageSource{
 				Upgrade: &porchv1alpha2.PackageUpgradeSpec{
-					OldUpstream:    porchv1alpha2.PackageRevisionRef{Name: "upstream.pkg.v1"},
 					NewUpstream:    porchv1alpha2.PackageRevisionRef{Name: "upstream.pkg.v2"},
 					CurrentPackage: porchv1alpha2.PackageRevisionRef{Name: "downstream.pkg.v1"},
 				},
 			},
 		},
 	}
+}
+
+func TestApplySourceUpgrade(t *testing.T) {
+	mc := mockclient.NewMockClient(t)
+	expectGetPR(mc, "downstream.pkg.v1", "downstream", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
+	expectGetPR(mc, "upstream.pkg.v1", "upstream", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
+	expectGetPR(mc, "upstream.pkg.v2", "upstream", "v2", porchv1alpha2.PackageRevisionLifecyclePublished)
+
+	cache := mockrepository.NewMockPackageContentAccess(t)
+	expectContent(t, cache, "downstream", "v1", map[string]string{
+		"Kptfile":    currentKptfile,
+		"local.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: local\n",
+		"old.yaml":   "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: old\n",
+	})
+	expectContent(t, cache, "upstream", "v1", map[string]string{
+		"Kptfile":  upstreamKptfile,
+		"old.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: old\n",
+	})
+	expectNewUpstreamLock(expectContent(t, cache, "upstream", "v2", map[string]string{
+		"Kptfile":  upstreamKptfile,
+		"new.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: new\n",
+	}))
+
+	r := &PackageRevisionReconciler{Client: mc, ContentAccess: cache}
+	pr := upgradeToV2()
 
 	source, upgradeFunction := r.selectPackageSourceAction(pr)
 	assert.Equal(t, "upgrade", source)
 	expectedFunction := prResourceOperation(r.upgradePackage)
 	assert.Equal(t, fmt.Sprintf("%#v", expectedFunction), fmt.Sprintf("%#v", upgradeFunction))
 
-	resources, err := r.applySource(ctx, pr)
+	resources, err := r.applySource(t.Context(), pr)
 	require.NoError(t, err)
-	// Should contain both local and new upstream resources after merge.
 	assert.Contains(t, resources, "local.yaml")
 	assert.Contains(t, resources, "new.yaml")
-	assert.Contains(t, resources, "Kptfile")
-	// Kptfile should reference new upstream.
-	assert.Contains(t, resources["Kptfile"], "v2")
+	assert.NotContains(t, resources, "old.yaml", "a file deleted between the old and new upstream is deleted locally")
+	assert.Contains(t, resources["Kptfile"], "name: upstream.pkg.v2")
+}
+
+func TestApplySourceUpgradeOldUpstreamFromGitLocator(t *testing.T) {
+	selfLock := func(dir, ref string) *porchv1alpha2.Locator {
+		return &porchv1alpha2.Locator{Type: "git", Git: &porchv1alpha2.GitLock{
+			Repo: "https://example.com/upstream", Directory: dir, Ref: ref}}
+	}
+	candidate := func(name, workspace string, lifecycle porchv1alpha2.PackageRevisionLifecycle, lock *porchv1alpha2.Locator) porchv1alpha2.PackageRevision {
+		return porchv1alpha2.PackageRevision{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Spec: porchv1alpha2.PackageRevisionSpec{
+				PackageName: "pkg", RepositoryName: "upstream", WorkspaceName: workspace, Lifecycle: lifecycle,
+			},
+			Status: porchv1alpha2.PackageRevisionStatus{SelfLock: lock},
+		}
+	}
+
+	mc := mockclient.NewMockClient(t)
+	expectGetPR(mc, "downstream.pkg.v1", "downstream", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
+	expectGetPR(mc, "upstream.pkg.v2", "upstream", "v2", porchv1alpha2.PackageRevisionLifecyclePublished)
+	mc.EXPECT().List(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevisionList"), mock.Anything).
+		Run(func(_ context.Context, list client.ObjectList, _ ...client.ListOption) {
+			list.(*porchv1alpha2.PackageRevisionList).Items = []porchv1alpha2.PackageRevision{
+				candidate("upstream.pkg.draft", "draft", porchv1alpha2.PackageRevisionLifecycleDraft, selfLock("pkg", "pkg/v1")),
+				candidate("upstream.other.v1", "other", porchv1alpha2.PackageRevisionLifecyclePublished, selfLock("other", "pkg/v1")),
+				candidate("upstream.pkg.v1", "v1", porchv1alpha2.PackageRevisionLifecyclePublished, selfLock("pkg", "pkg/v1")),
+			}
+		}).Return(nil)
+
+	cache := mockrepository.NewMockPackageContentAccess(t)
+	expectContent(t, cache, "downstream", "v1", map[string]string{
+		"Kptfile":  noRefKptfile,
+		"old.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: old\n",
+	})
+	expectContent(t, cache, "upstream", "v1", map[string]string{
+		"Kptfile":  upstreamKptfile,
+		"old.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: old\n",
+	})
+	expectNewUpstreamLock(expectContent(t, cache, "upstream", "v2", map[string]string{
+		"Kptfile":  upstreamKptfile,
+		"new.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: new\n",
+	}))
+
+	r := &PackageRevisionReconciler{Client: mc, ContentAccess: cache}
+	resources, err := r.applySource(t.Context(), upgradeToV2())
+	require.NoError(t, err)
+	assert.Contains(t, resources, "new.yaml")
+	assert.NotContains(t, resources, "old.yaml")
+}
+
+func TestApplySourceUpgradeOldUpstreamUnresolved(t *testing.T) {
+	tests := map[string]struct {
+		kptfile string
+		list    bool
+		wantErr string
+	}{
+		"no upstream": {
+			kptfile: upstreamKptfile,
+			wantErr: "no upstream in Kptfile",
+		},
+		"no matching package revision": {
+			kptfile: noRefKptfile,
+			list:    true,
+			wantErr: "no published package revision matches Kptfile upstream",
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			mc := mockclient.NewMockClient(t)
+			expectGetPR(mc, "downstream.pkg.v1", "downstream", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
+			if tc.list {
+				mc.EXPECT().List(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevisionList"), mock.Anything).Return(nil)
+			}
+			cache := mockrepository.NewMockPackageContentAccess(t)
+			expectContent(t, cache, "downstream", "v1", map[string]string{"Kptfile": tc.kptfile})
+
+			r := &PackageRevisionReconciler{Client: mc, ContentAccess: cache}
+			_, err := r.applySource(t.Context(), upgradeToV2())
+			assert.ErrorContains(t, err, "old upstream")
+			assert.ErrorContains(t, err, tc.wantErr)
+		})
+	}
 }
 
 func TestApplySourceUpgradeOldUpstreamNotFound(t *testing.T) {
 	mc := mockclient.NewMockClient(t)
+	expectGetPR(mc, "downstream.pkg.v1", "downstream", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
 	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "upstream.pkg.v1"}, &porchv1alpha2.PackageRevision{}).
 		Return(assert.AnError)
+	cache := mockrepository.NewMockPackageContentAccess(t)
+	expectContent(t, cache, "downstream", "v1", map[string]string{"Kptfile": currentKptfile})
 
-	r := &PackageRevisionReconciler{Client: mc}
-
-	pr := &porchv1alpha2.PackageRevision{
-		ObjectMeta: metav1.ObjectMeta{Name: "downstream.pkg.v2", Namespace: "default"},
-		Spec: porchv1alpha2.PackageRevisionSpec{
-			PackageName:    "pkg",
-			RepositoryName: "downstream",
-			Source: &porchv1alpha2.PackageSource{
-				Upgrade: &porchv1alpha2.PackageUpgradeSpec{
-					OldUpstream:    porchv1alpha2.PackageRevisionRef{Name: "upstream.pkg.v1"},
-					NewUpstream:    porchv1alpha2.PackageRevisionRef{Name: "upstream.pkg.v2"},
-					CurrentPackage: porchv1alpha2.PackageRevisionRef{Name: "downstream.pkg.v1"},
-				},
-			},
-		},
-	}
-
-	_, err := r.applySource(context.Background(), pr)
+	r := &PackageRevisionReconciler{Client: mc, ContentAccess: cache}
+	_, err := r.applySource(t.Context(), upgradeToV2())
 	assert.ErrorContains(t, err, "old upstream")
 	assert.ErrorContains(t, err, "failed to get package")
 }
 
 func TestApplySourceUpgradeNewUpstreamNotPublished(t *testing.T) {
 	mc := mockclient.NewMockClient(t)
-	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "upstream.pkg.v1"}, &porchv1alpha2.PackageRevision{}).
-		RunAndReturn(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
-			obj.(*porchv1alpha2.PackageRevision).Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecyclePublished
-			return nil
-		})
-	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "upstream.pkg.v2"}, &porchv1alpha2.PackageRevision{}).
-		RunAndReturn(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
-			obj.(*porchv1alpha2.PackageRevision).Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecycleDraft
-			return nil
-		})
+	expectGetPR(mc, "downstream.pkg.v1", "downstream", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
+	expectGetPR(mc, "upstream.pkg.v1", "upstream", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
+	expectGetPR(mc, "upstream.pkg.v2", "upstream", "v2", porchv1alpha2.PackageRevisionLifecycleDraft)
+	cache := mockrepository.NewMockPackageContentAccess(t)
+	expectContent(t, cache, "downstream", "v1", map[string]string{"Kptfile": currentKptfile})
 
-	r := &PackageRevisionReconciler{Client: mc}
-
-	pr := &porchv1alpha2.PackageRevision{
-		ObjectMeta: metav1.ObjectMeta{Name: "downstream.pkg.v2", Namespace: "default"},
-		Spec: porchv1alpha2.PackageRevisionSpec{
-			PackageName:    "pkg",
-			RepositoryName: "downstream",
-			Source: &porchv1alpha2.PackageSource{
-				Upgrade: &porchv1alpha2.PackageUpgradeSpec{
-					OldUpstream:    porchv1alpha2.PackageRevisionRef{Name: "upstream.pkg.v1"},
-					NewUpstream:    porchv1alpha2.PackageRevisionRef{Name: "upstream.pkg.v2"},
-					CurrentPackage: porchv1alpha2.PackageRevisionRef{Name: "downstream.pkg.v1"},
-				},
-			},
-		},
-	}
-
-	_, err := r.applySource(context.Background(), pr)
+	r := &PackageRevisionReconciler{Client: mc, ContentAccess: cache}
+	_, err := r.applySource(t.Context(), upgradeToV2())
 	assert.ErrorContains(t, err, "new upstream")
 	assert.ErrorContains(t, err, "must be published")
 }
 
 func TestApplySourceUpgradeCurrentPackageNotFound(t *testing.T) {
 	mc := mockclient.NewMockClient(t)
-	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "upstream.pkg.v1"}, &porchv1alpha2.PackageRevision{}).
-		RunAndReturn(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
-			obj.(*porchv1alpha2.PackageRevision).Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecyclePublished
-			return nil
-		})
-	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "upstream.pkg.v2"}, &porchv1alpha2.PackageRevision{}).
-		RunAndReturn(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
-			obj.(*porchv1alpha2.PackageRevision).Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecyclePublished
-			return nil
-		})
 	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "downstream.pkg.v1"}, &porchv1alpha2.PackageRevision{}).
 		Return(assert.AnError)
 
 	r := &PackageRevisionReconciler{Client: mc}
-
-	pr := &porchv1alpha2.PackageRevision{
-		ObjectMeta: metav1.ObjectMeta{Name: "downstream.pkg.v2", Namespace: "default"},
-		Spec: porchv1alpha2.PackageRevisionSpec{
-			PackageName:    "pkg",
-			RepositoryName: "downstream",
-			Source: &porchv1alpha2.PackageSource{
-				Upgrade: &porchv1alpha2.PackageUpgradeSpec{
-					OldUpstream:    porchv1alpha2.PackageRevisionRef{Name: "upstream.pkg.v1"},
-					NewUpstream:    porchv1alpha2.PackageRevisionRef{Name: "upstream.pkg.v2"},
-					CurrentPackage: porchv1alpha2.PackageRevisionRef{Name: "downstream.pkg.v1"},
-				},
-			},
-		},
-	}
-
-	_, err := r.applySource(context.Background(), pr)
+	_, err := r.applySource(t.Context(), upgradeToV2())
 	assert.ErrorContains(t, err, "current package")
 	assert.ErrorContains(t, err, "failed to get package")
 }
 
 func TestApplySourceUpgradeReadResourcesError(t *testing.T) {
-	ctx := context.Background()
-
 	mc := mockclient.NewMockClient(t)
-	for _, name := range []string{"upstream.pkg.v1", "upstream.pkg.v2", "downstream.pkg.v1"} {
-		mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: name}, &porchv1alpha2.PackageRevision{}).
-			RunAndReturn(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
-				pr := obj.(*porchv1alpha2.PackageRevision)
-				pr.Namespace = "default"
-				pr.Spec.RepositoryName = "upstream"
-				pr.Spec.PackageName = "pkg"
-				pr.Spec.WorkspaceName = "v1"
-				pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecyclePublished
-				return nil
-			})
-	}
+	expectGetPR(mc, "downstream.pkg.v1", "downstream", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
+	expectGetPR(mc, "upstream.pkg.v1", "upstream", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
+	expectGetPR(mc, "upstream.pkg.v2", "upstream", "v2", porchv1alpha2.PackageRevisionLifecyclePublished)
+	cache := mockrepository.NewMockPackageContentAccess(t)
+	expectContent(t, cache, "downstream", "v1", map[string]string{"Kptfile": currentKptfile})
+	cache.EXPECT().GetPackageContent(mock.Anything, key.RepositoryKey{Namespace: "default", Name: "upstream"}, "pkg", "v1").
+		Return(nil, assert.AnError)
 
-	mockCache := mockrepository.NewMockPackageContentAccess(t)
-	mockCache.EXPECT().GetPackageContent(ctx,
-		key.RepositoryKey{Namespace: "default", Name: "upstream"}, "pkg", "v1",
-	).Return(nil, assert.AnError)
-
-	r := &PackageRevisionReconciler{Client: mc, ContentAccess: mockCache}
-
-	pr := &porchv1alpha2.PackageRevision{
-		ObjectMeta: metav1.ObjectMeta{Name: "downstream.pkg.v2", Namespace: "default"},
-		Spec: porchv1alpha2.PackageRevisionSpec{
-			PackageName:    "pkg",
-			RepositoryName: "downstream",
-			Source: &porchv1alpha2.PackageSource{
-				Upgrade: &porchv1alpha2.PackageUpgradeSpec{
-					OldUpstream:    porchv1alpha2.PackageRevisionRef{Name: "upstream.pkg.v1"},
-					NewUpstream:    porchv1alpha2.PackageRevisionRef{Name: "upstream.pkg.v2"},
-					CurrentPackage: porchv1alpha2.PackageRevisionRef{Name: "downstream.pkg.v1"},
-				},
-			},
-		},
-	}
-
-	_, err := r.applySource(ctx, pr)
+	r := &PackageRevisionReconciler{Client: mc, ContentAccess: cache}
+	_, err := r.applySource(t.Context(), upgradeToV2())
 	assert.ErrorContains(t, err, "failed to read old upstream resources")
 }
 
 func TestApplySourceUpgradeGetLockError(t *testing.T) {
-	ctx := context.Background()
+	mc := mockclient.NewMockClient(t)
+	expectGetPR(mc, "downstream.pkg.v1", "downstream", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
+	expectGetPR(mc, "upstream.pkg.v1", "upstream", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
+	expectGetPR(mc, "upstream.pkg.v2", "upstream", "v2", porchv1alpha2.PackageRevisionLifecyclePublished)
+	cache := mockrepository.NewMockPackageContentAccess(t)
+	expectContent(t, cache, "downstream", "v1", map[string]string{"Kptfile": currentKptfile})
+	expectContent(t, cache, "upstream", "v1", map[string]string{"Kptfile": upstreamKptfile})
+	newContent := expectContent(t, cache, "upstream", "v2", map[string]string{"Kptfile": upstreamKptfile})
+	newContent.EXPECT().GetLock(mock.Anything).Return(kptfilev1.Upstream{}, kptfilev1.Locator{}, assert.AnError)
+
+	r := &PackageRevisionReconciler{Client: mc, ContentAccess: cache}
+	_, err := r.applySource(t.Context(), upgradeToV2())
+	assert.ErrorContains(t, err, "failed to get new upstream lock")
+}
+
+func TestUpgradeSubpackageReadsSubpackageKptfile(t *testing.T) {
+	parentKptfile := strings.ReplaceAll(currentKptfile, "upstream.pkg.v1", "parent-upstream.v1")
 
 	mc := mockclient.NewMockClient(t)
-	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "upstream.pkg.v1"}, &porchv1alpha2.PackageRevision{}).
-		RunAndReturn(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
-			pr := obj.(*porchv1alpha2.PackageRevision)
-			pr.Namespace = "default"
-			pr.Spec.PackageName = "pkg"
-			pr.Spec.RepositoryName = "upstream"
-			pr.Spec.WorkspaceName = "v1"
-			pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecyclePublished
-			return nil
-		})
-	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "upstream.pkg.v2"}, &porchv1alpha2.PackageRevision{}).
-		RunAndReturn(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
-			pr := obj.(*porchv1alpha2.PackageRevision)
-			pr.Namespace = "default"
-			pr.Spec.PackageName = "pkg"
-			pr.Spec.RepositoryName = "upstream"
-			pr.Spec.WorkspaceName = "v2"
-			pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecyclePublished
-			return nil
-		})
-	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "downstream.pkg.v1"}, &porchv1alpha2.PackageRevision{}).
-		RunAndReturn(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
-			pr := obj.(*porchv1alpha2.PackageRevision)
-			pr.Namespace = "default"
-			pr.Spec.PackageName = "pkg"
-			pr.Spec.RepositoryName = "downstream"
-			pr.Spec.WorkspaceName = "v1"
-			pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecyclePublished
-			return nil
-		})
+	expectGetPR(mc, "downstream.pkg.v2", "downstream", "v2", porchv1alpha2.PackageRevisionLifecycleDraft)
+	expectGetPR(mc, "upstream.pkg.v1", "upstream", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
+	expectGetPR(mc, "upstream.pkg.v2", "upstream", "v2", porchv1alpha2.PackageRevisionLifecyclePublished)
 
-	kptfileContent := "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: pkg\n"
+	cache := mockrepository.NewMockPackageContentAccess(t)
+	expectContent(t, cache, "downstream", "v2", map[string]string{
+		"Kptfile":          parentKptfile,
+		"sub/Kptfile":      currentKptfile,
+		"sub/old.yaml":     "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: old\n",
+		"sub/local.yaml":   "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: local\n",
+		"parent-only.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: parent\n",
+	})
+	expectContent(t, cache, "upstream", "v1", map[string]string{
+		"Kptfile":  upstreamKptfile,
+		"old.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: old\n",
+	})
+	expectNewUpstreamLock(expectContent(t, cache, "upstream", "v2", map[string]string{
+		"Kptfile":  upstreamKptfile,
+		"new.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: new\n",
+	}))
 
-	oldContent := mockrepository.NewMockPackageContent(t)
-	oldContent.EXPECT().GetResourceContents(ctx).Return(map[string]string{"Kptfile": kptfileContent}, nil)
-
-	// newUpstream content — GetResourceContents succeeds, GetLock fails.
-	newContent := mockrepository.NewMockPackageContent(t)
-	newContent.EXPECT().GetResourceContents(ctx).Return(map[string]string{"Kptfile": kptfileContent}, nil)
-	newContent.EXPECT().GetLock(ctx).Return(kptfilev1.Upstream{}, kptfilev1.Locator{}, assert.AnError)
-
-	currentContent := mockrepository.NewMockPackageContent(t)
-	currentContent.EXPECT().GetResourceContents(ctx).Return(map[string]string{"Kptfile": kptfileContent}, nil)
-
-	mockCache := mockrepository.NewMockPackageContentAccess(t)
-	mockCache.EXPECT().GetPackageContent(ctx,
-		key.RepositoryKey{Namespace: "default", Name: "upstream"}, "pkg", "v1",
-	).Return(oldContent, nil)
-	mockCache.EXPECT().GetPackageContent(ctx,
-		key.RepositoryKey{Namespace: "default", Name: "upstream"}, "pkg", "v2",
-	).Return(newContent, nil)
-	mockCache.EXPECT().GetPackageContent(ctx,
-		key.RepositoryKey{Namespace: "default", Name: "downstream"}, "pkg", "v1",
-	).Return(currentContent, nil)
-
-	r := &PackageRevisionReconciler{Client: mc, ContentAccess: mockCache}
-
+	r := &PackageRevisionReconciler{Client: mc, ContentAccess: cache}
 	pr := &porchv1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{Name: "downstream.pkg.v2", Namespace: "default"},
 		Spec: porchv1alpha2.PackageRevisionSpec{
 			PackageName:    "pkg",
 			RepositoryName: "downstream",
 			WorkspaceName:  "v2",
-			Source: &porchv1alpha2.PackageSource{
+			SubpackageOperation: &porchv1alpha2.SubpackageOperation{
+				SubpackageDir: "sub",
 				Upgrade: &porchv1alpha2.PackageUpgradeSpec{
-					OldUpstream:    porchv1alpha2.PackageRevisionRef{Name: "upstream.pkg.v1"},
 					NewUpstream:    porchv1alpha2.PackageRevisionRef{Name: "upstream.pkg.v2"},
-					CurrentPackage: porchv1alpha2.PackageRevisionRef{Name: "downstream.pkg.v1"},
+					CurrentPackage: porchv1alpha2.PackageRevisionRef{Name: "downstream.pkg.v2"},
 				},
 			},
 		},
 	}
 
-	_, err := r.applySource(ctx, pr)
-	assert.ErrorContains(t, err, "failed to get new upstream lock")
+	resources, err := r.upgradePackage(t.Context(), pr)
+	require.NoError(t, err)
+	assert.Contains(t, resources, "local.yaml")
+	assert.Contains(t, resources, "new.yaml")
+	assert.NotContains(t, resources, "old.yaml")
+	assert.Contains(t, resources["Kptfile"], "name: upstream.pkg.v2")
 }
 
 func TestApplySourceUpgradeIdempotent(t *testing.T) {
@@ -1009,7 +993,6 @@ func TestApplySourceUpgradeIdempotent(t *testing.T) {
 			PackageName: "pkg",
 			Source: &porchv1alpha2.PackageSource{
 				Upgrade: &porchv1alpha2.PackageUpgradeSpec{
-					OldUpstream:    porchv1alpha2.PackageRevisionRef{Name: "upstream.pkg.v1"},
 					NewUpstream:    porchv1alpha2.PackageRevisionRef{Name: "upstream.pkg.v2"},
 					CurrentPackage: porchv1alpha2.PackageRevisionRef{Name: "downstream.pkg.v1"},
 				},
@@ -1114,7 +1097,6 @@ func sourceStepCases() map[string]sourceStepCase {
 		},
 		"upgrade": {
 			spec: porchv1alpha2.PackageRevisionSpec{Source: &porchv1alpha2.PackageSource{Upgrade: &porchv1alpha2.PackageUpgradeSpec{
-				OldUpstream:    porchv1alpha2.PackageRevisionRef{Name: "upstream.v1"},
 				NewUpstream:    porchv1alpha2.PackageRevisionRef{Name: "upstream.v2"},
 				CurrentPackage: porchv1alpha2.PackageRevisionRef{Name: "current.v1"},
 			}}},
