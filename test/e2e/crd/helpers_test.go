@@ -435,11 +435,10 @@ func withCopyFrom(sourceCRDName string) prOption {
 	}
 }
 
-func withUpgrade(oldUpstream, newUpstream, currentPkg string) prOption {
+func withUpgrade(newUpstream, currentPkg string) prOption {
 	return func(pr *porchv1alpha2.PackageRevision) {
 		pr.Spec.Source = &porchv1alpha2.PackageSource{
 			Upgrade: &porchv1alpha2.PackageUpgradeSpec{
-				OldUpstream:    porchv1alpha2.PackageRevisionRef{Name: oldUpstream},
 				NewUpstream:    porchv1alpha2.PackageRevisionRef{Name: newUpstream},
 				CurrentPackage: porchv1alpha2.PackageRevisionRef{Name: currentPkg},
 			},
@@ -447,11 +446,10 @@ func withUpgrade(oldUpstream, newUpstream, currentPkg string) prOption {
 	}
 }
 
-func withUpgradeStrategy(oldUpstream, newUpstream, currentPkg string, strategy porchv1alpha2.PackageMergeStrategy) prOption {
+func withUpgradeStrategy(newUpstream, currentPkg string, strategy porchv1alpha2.PackageMergeStrategy) prOption {
 	return func(pr *porchv1alpha2.PackageRevision) {
 		pr.Spec.Source = &porchv1alpha2.PackageSource{
 			Upgrade: &porchv1alpha2.PackageUpgradeSpec{
-				OldUpstream:    porchv1alpha2.PackageRevisionRef{Name: oldUpstream},
 				NewUpstream:    porchv1alpha2.PackageRevisionRef{Name: newUpstream},
 				CurrentPackage: porchv1alpha2.PackageRevisionRef{Name: currentPkg},
 				Strategy:       strategy,

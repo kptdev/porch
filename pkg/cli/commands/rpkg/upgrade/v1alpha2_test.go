@@ -975,7 +975,6 @@ func TestV1Alpha2DoSubpackageUpgrade(t *testing.T) {
 		assert.NoError(t, err)
 		assert.NotNil(t, parentPR.Spec.SubpackageOperation)
 		assert.Equal(t, "my-subpkg", parentPR.Spec.SubpackageOperation.SubpackageDir)
-		assert.Equal(t, upstreamV1.Name, parentPR.Spec.SubpackageOperation.Upgrade.OldUpstream.Name)
 		assert.Equal(t, upstreamV2.Name, parentPR.Spec.SubpackageOperation.Upgrade.NewUpstream.Name)
 		assert.Equal(t, parentPR.Name, parentPR.Spec.SubpackageOperation.Upgrade.CurrentPackage.Name)
 	})
@@ -1268,7 +1267,6 @@ func TestV1Alpha2DoSubpackageUpgradeByRef(t *testing.T) {
 		err := r.doSubpackageUpgrade(parentPR)
 		assert.NoError(t, err)
 		assert.NotNil(t, parentPR.Spec.SubpackageOperation)
-		assert.Equal(t, upstreamV1.Name, parentPR.Spec.SubpackageOperation.Upgrade.OldUpstream.Name)
 		assert.Equal(t, upstreamV2.Name, parentPR.Spec.SubpackageOperation.Upgrade.NewUpstream.Name)
 	})
 
@@ -1309,6 +1307,6 @@ func TestV1Alpha2DoSubpackageUpgradeByRef(t *testing.T) {
 		}
 		err := r.doSubpackageUpgrade(parentPR)
 		assert.NoError(t, err)
-		assert.Equal(t, upstreamV1.Name, parentPR.Spec.SubpackageOperation.Upgrade.OldUpstream.Name)
+		assert.Equal(t, upstreamV2.Name, parentPR.Spec.SubpackageOperation.Upgrade.NewUpstream.Name)
 	})
 }
