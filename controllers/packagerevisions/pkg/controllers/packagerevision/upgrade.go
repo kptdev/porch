@@ -58,7 +58,7 @@ func (r *PackageRevisionReconciler) upgradePackage(ctx context.Context, pr *porc
 	}
 
 	if err := validateUpgradeUpstreams(upgrade, oldUpstreamPR, newUpstreamPR); err != nil {
-		return nil, err
+		return nil, pkgerrors.Wrapf(err, "invalid upstream package reference")
 	}
 
 	// Read content and resources. Retain new upstream content for lock extraction.
