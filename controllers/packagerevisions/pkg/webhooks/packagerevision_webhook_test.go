@@ -715,6 +715,12 @@ func TestUpgradeEqual(t *testing.T) {
 			},
 			equal: true,
 		},
+		{
+			name:  "force upgrade differs",
+			u1:    &v1alpha2.PackageUpgradeSpec{OldUpstream: v1alpha2.PackageRevisionRef{Name: "old"}},
+			u2:    &v1alpha2.PackageUpgradeSpec{OldUpstream: v1alpha2.PackageRevisionRef{Name: "old"}, ForceUpgrade: true},
+			equal: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -2102,4 +2108,24 @@ func TestFormatBlockersCapsList(t *testing.T) {
 	assert.Contains(t, got, "... (5 more)")
 
 	assert.Equal(t, "ns/a, ns/b", formatBlockers([]string{"ns/a", "ns/b"}))
+}
+
+// TestSubpackageOperationChangedForceUpgrade checks that flipping forceUpgrade
+// on a subpackage upgrade counts as a change, so the operation runs again.
+func TestSubpackageOperationChangedForceUpgrade(t *testing.T) {
+	op := func(force bool) *v1alpha2.SubpackageOperation {
+		return &v1alpha2.SubpackageOperation{
+			SubpackageDir: "sub",
+			Upgrade: &v1alpha2.PackageUpgradeSpec{
+				OldUpstream:    v1alpha2.PackageRevisionRef{Name: "old"},
+				NewUpstream:    v1alpha2.PackageRevisionRef{Name: "new"},
+				CurrentPackage: v1alpha2.PackageRevisionRef{Name: "current"},
+				ForceUpgrade:   force,
+			},
+		}
+	}
+
+	assert.False(t, subpackageOperationChanged(op(false), op(false)))
+	assert.True(t, subpackageOperationChanged(op(false), op(true)))
+	assert.True(t, subpackageOperationChanged(op(true), op(false)))
 }
