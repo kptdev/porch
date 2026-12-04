@@ -699,6 +699,25 @@ upstream:
     ref: pkg/v1
 `
 
+const shortRefLockedKptfile = `apiVersion: kpt.dev/v1
+kind: Kptfile
+metadata:
+  name: pkg
+upstream:
+  type: git
+  git:
+    repo: https://example.com/upstream.git
+    directory: pkg
+    ref: v1
+upstreamLock:
+  type: git
+  git:
+    repo: https://example.com/upstream.git
+    directory: pkg
+    ref: v1
+    commit: abc123
+`
+
 const upstreamKptfile = "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: pkg\n"
 
 func expectGetPR(mc *mockclient.MockClient, name, repo, workspace string, lifecycle porchv1alpha2.PackageRevisionLifecycle) {
@@ -785,9 +804,9 @@ func TestApplySourceUpgrade(t *testing.T) {
 }
 
 func TestApplySourceUpgradeOldUpstreamFromGitLocator(t *testing.T) {
-	selfLock := func(dir, ref string) *porchv1alpha2.Locator {
+	selfLock := func(dir, ref, commit string) *porchv1alpha2.Locator {
 		return &porchv1alpha2.Locator{Type: "git", Git: &porchv1alpha2.GitLock{
-			Repo: "https://example.com/upstream", Directory: dir, Ref: ref}}
+			Repo: "https://example.com/upstream", Directory: dir, Ref: ref, Commit: commit}}
 	}
 	candidate := func(name, workspace string, lifecycle porchv1alpha2.PackageRevisionLifecycle, lock *porchv1alpha2.Locator) porchv1alpha2.PackageRevision {
 		return porchv1alpha2.PackageRevision{
@@ -799,37 +818,57 @@ func TestApplySourceUpgradeOldUpstreamFromGitLocator(t *testing.T) {
 		}
 	}
 
-	mc := mockclient.NewMockClient(t)
-	expectGetPR(mc, "downstream.pkg.v1", "downstream", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
-	expectGetPR(mc, "upstream.pkg.v2", "upstream", "v2", porchv1alpha2.PackageRevisionLifecyclePublished)
-	mc.EXPECT().List(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevisionList"), mock.Anything).
-		Run(func(_ context.Context, list client.ObjectList, _ ...client.ListOption) {
-			list.(*porchv1alpha2.PackageRevisionList).Items = []porchv1alpha2.PackageRevision{
-				candidate("upstream.pkg.draft", "draft", porchv1alpha2.PackageRevisionLifecycleDraft, selfLock("pkg", "pkg/v1")),
-				candidate("upstream.other.v1", "other", porchv1alpha2.PackageRevisionLifecyclePublished, selfLock("other", "pkg/v1")),
-				candidate("upstream.pkg.v1", "v1", porchv1alpha2.PackageRevisionLifecyclePublished, selfLock("pkg", "pkg/v1")),
-			}
-		}).Return(nil)
+	tests := map[string]struct {
+		kptfile    string
+		candidates []porchv1alpha2.PackageRevision
+	}{
+		"ref match without locked commit": {
+			kptfile: noRefKptfile,
+			candidates: []porchv1alpha2.PackageRevision{
+				candidate("upstream.pkg.draft", "draft", porchv1alpha2.PackageRevisionLifecycleDraft, selfLock("pkg", "pkg/v1", "")),
+				candidate("upstream.other.v1", "other", porchv1alpha2.PackageRevisionLifecyclePublished, selfLock("other", "pkg/v1", "")),
+				candidate("upstream.pkg.v1", "v1", porchv1alpha2.PackageRevisionLifecyclePublished, selfLock("pkg", "pkg/v1", "")),
+			},
+		},
+		"short ref matched by locked commit": {
+			kptfile: shortRefLockedKptfile,
+			candidates: []porchv1alpha2.PackageRevision{
+				candidate("upstream.pkg.v0", "v0", porchv1alpha2.PackageRevisionLifecyclePublished, selfLock("pkg", "v1", "stale")),
+				candidate("upstream.pkg.v1", "v1", porchv1alpha2.PackageRevisionLifecyclePublished, selfLock("pkg", "pkg/v1", "abc123")),
+			},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			mc := mockclient.NewMockClient(t)
+			expectGetPR(mc, "downstream.pkg.v1", "downstream", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
+			expectGetPR(mc, "upstream.pkg.v2", "upstream", "v2", porchv1alpha2.PackageRevisionLifecyclePublished)
+			mc.EXPECT().List(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevisionList"), mock.Anything).
+				Run(func(_ context.Context, list client.ObjectList, _ ...client.ListOption) {
+					list.(*porchv1alpha2.PackageRevisionList).Items = tc.candidates
+				}).Return(nil)
 
-	cache := mockrepository.NewMockPackageContentAccess(t)
-	expectContent(t, cache, "downstream", "v1", map[string]string{
-		"Kptfile":  noRefKptfile,
-		"old.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: old\n",
-	})
-	expectContent(t, cache, "upstream", "v1", map[string]string{
-		"Kptfile":  upstreamKptfile,
-		"old.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: old\n",
-	})
-	expectNewUpstreamLock(expectContent(t, cache, "upstream", "v2", map[string]string{
-		"Kptfile":  upstreamKptfile,
-		"new.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: new\n",
-	}))
+			cache := mockrepository.NewMockPackageContentAccess(t)
+			expectContent(t, cache, "downstream", "v1", map[string]string{
+				"Kptfile":  tc.kptfile,
+				"old.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: old\n",
+			})
+			expectContent(t, cache, "upstream", "v1", map[string]string{
+				"Kptfile":  upstreamKptfile,
+				"old.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: old\n",
+			})
+			expectNewUpstreamLock(expectContent(t, cache, "upstream", "v2", map[string]string{
+				"Kptfile":  upstreamKptfile,
+				"new.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: new\n",
+			}))
 
-	r := &PackageRevisionReconciler{Client: mc, ContentAccess: cache}
-	resources, err := r.applySource(t.Context(), upgradeToV2())
-	require.NoError(t, err)
-	assert.Contains(t, resources, "new.yaml")
-	assert.NotContains(t, resources, "old.yaml")
+			r := &PackageRevisionReconciler{Client: mc, ContentAccess: cache}
+			resources, err := r.applySource(t.Context(), upgradeToV2())
+			require.NoError(t, err)
+			assert.Contains(t, resources, "new.yaml")
+			assert.NotContains(t, resources, "old.yaml")
+		})
+	}
 }
 
 func TestApplySourceUpgradeOldUpstreamUnresolved(t *testing.T) {

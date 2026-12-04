@@ -167,7 +167,8 @@ func validateUpgradeUpstreams(upgrade *porchv1alpha2.PackageUpgradeSpec, oldUpst
 }
 
 // getOldUpstream returns the published package revision named by the Kptfile's
-// upstream ref or, when it has no ref, the one whose self lock matches its git upstream.
+// upstream ref or, when it has no ref, the one whose self lock matches its git upstream
+// lock commit, falling back to the git upstream ref when no commit is locked.
 func (r *PackageRevisionReconciler) getOldUpstream(ctx context.Context, namespace, kptfile string) (*porchv1alpha2.PackageRevision, error) {
 	kf, err := kptfileutil.DecodeKptfile(strings.NewReader(kptfile))
 	if err != nil {
@@ -183,6 +184,10 @@ func (r *PackageRevisionReconciler) getOldUpstream(ctx context.Context, namespac
 	if git == nil {
 		return nil, errors.New("no ref or git source in Kptfile upstream")
 	}
+	var commit string
+	if kf.UpstreamLock != nil && kf.UpstreamLock.Git != nil {
+		commit = kf.UpstreamLock.Git.Commit
+	}
 	var prs porchv1alpha2.PackageRevisionList
 	if err := r.List(ctx, &prs, client.InNamespace(namespace)); err != nil {
 		return nil, pkgerrors.Wrap(err, "failed to list package revisions")
@@ -193,12 +198,14 @@ func (r *PackageRevisionReconciler) getOldUpstream(ctx context.Context, namespac
 		if !porchv1alpha2.LifecycleIsPublished(pr.Spec.Lifecycle) || lock == nil || lock.Git == nil {
 			continue
 		}
-		if strings.TrimSuffix(lock.Git.Repo, ".git") == strings.TrimSuffix(git.Repo, ".git") &&
-			lock.Git.Directory == git.Directory && lock.Git.Ref == git.Ref {
+		if strings.TrimSuffix(lock.Git.Repo, ".git") != strings.TrimSuffix(git.Repo, ".git") || lock.Git.Directory != git.Directory {
+			continue
+		}
+		if (commit != "" && lock.Git.Commit == commit) || (commit == "" && lock.Git.Ref == git.Ref) {
 			return pr, nil
 		}
 	}
-	return nil, fmt.Errorf("no published package revision matches Kptfile upstream repo %q directory %q ref %q", git.Repo, git.Directory, git.Ref)
+	return nil, fmt.Errorf("no published package revision matches Kptfile upstream repo %q directory %q ref %q commit %q", git.Repo, git.Directory, git.Ref, commit)
 }
 
 // getUpgrade returns the upgrade spec for a source upgrade or a subpackage operation upgrade.
