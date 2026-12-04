@@ -67,6 +67,7 @@ func TestShouldSkipSubpackageOperationDifferentHash(t *testing.T) {
 	r := &PackageRevisionReconciler{}
 	pr := &porchv1alpha2.PackageRevision{
 		Spec: porchv1alpha2.PackageRevisionSpec{
+			Lifecycle: porchv1alpha2.PackageRevisionLifecycleDraft,
 			SubpackageOperation: &porchv1alpha2.SubpackageOperation{
 				SubpackageDir: "my-subpkg",
 				CloneFrom: &porchv1alpha2.UpstreamPackage{

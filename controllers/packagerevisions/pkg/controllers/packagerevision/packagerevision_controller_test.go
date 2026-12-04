@@ -3023,6 +3023,41 @@ func TestReconcileSubpackageOperationSkippedWhenAlreadyExecuted(t *testing.T) {
 	assert.Nil(t, result)
 }
 
+func TestReconcileSubpackageOperationSkippedPastDraft(t *testing.T) {
+	for _, lifecycle := range []porchv1alpha2.PackageRevisionLifecycle{
+		porchv1alpha2.PackageRevisionLifecycleProposed,
+		porchv1alpha2.PackageRevisionLifecyclePublished,
+		porchv1alpha2.PackageRevisionLifecycleDeletionProposed,
+	} {
+		t.Run(string(lifecycle), func(t *testing.T) {
+			r := newTestReconciler(mockclient.NewMockClient(t), mockrepository.NewMockContentCache(t))
+			pr := &porchv1alpha2.PackageRevision{
+				ObjectMeta: readyObjectMeta("test-pr", "default", "my-repo"),
+				Spec: porchv1alpha2.PackageRevisionSpec{
+					PackageName:    "my-pkg",
+					RepositoryName: "my-repo",
+					WorkspaceName:  "ws-1",
+					Lifecycle:      lifecycle,
+					SubpackageOperation: &porchv1alpha2.SubpackageOperation{
+						SubpackageDir: "my-subpkg",
+						Upgrade: &porchv1alpha2.PackageUpgradeSpec{
+							NewUpstream:    porchv1alpha2.PackageRevisionRef{Name: "upstream.pkg.v2"},
+							CurrentPackage: porchv1alpha2.PackageRevisionRef{Name: "sub.pkg.v1"},
+						},
+					},
+				},
+				Status: porchv1alpha2.PackageRevisionStatus{
+					LastSubpackageOperationHash: "sha256:hash-from-older-release",
+				},
+			}
+
+			result, err := r.reconcileSubpackageOperation(t.Context(), pr, testRepoKey)
+			assert.NoError(t, err)
+			assert.Nil(t, result)
+		})
+	}
+}
+
 func TestReconcileSubpackageOperationInvalidSubpackageDir(t *testing.T) {
 	mockClient := mockclient.NewMockClient(t)
 	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
