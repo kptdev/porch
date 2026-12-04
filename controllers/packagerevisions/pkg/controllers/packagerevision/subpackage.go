@@ -164,8 +164,7 @@ func (r *PackageRevisionReconciler) upgradeSubpackageResourcesInDraftResources(c
 
 // shouldSkipSubpackageOperation checks if the subpackage operation should be skipped
 func (r *PackageRevisionReconciler) shouldSkipSubpackageOperation(pr *porchv1alpha2.PackageRevision) bool {
-	if pr.Spec.SubpackageOperation == nil ||
-		pr.Spec.Lifecycle == porchv1alpha2.PackageRevisionLifecycleProposed || pr.IsPublished() {
+	if pr.Spec.SubpackageOperation == nil || pr.IsPublished() {
 		return true
 	}
 
