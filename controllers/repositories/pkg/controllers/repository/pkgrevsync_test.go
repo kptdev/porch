@@ -468,6 +468,24 @@ func TestSyncPackageRevisions(t *testing.T) {
 	// Pre-build the "up to date" resource for the skip test
 	upToDatePR, _ := buildPackageRevision(ctx, repo, draftPkgRev, false)
 
+	userSource := &porchv1alpha2.PackageSource{Init: &porchv1alpha2.PackageInitSpec{}}
+	userCreatedInGitOutdated := porchv1alpha2.PackageRevision{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      draftPkgRev.KubeObjectName(),
+			Namespace: "default",
+			Labels:    map[string]string{RepositoryLabel: "my-repo"},
+		},
+		Spec: porchv1alpha2.PackageRevisionSpec{Source: userSource},
+	}
+	userCreatedNotInGit := porchv1alpha2.PackageRevision{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "user-created-pr",
+			Namespace: "default",
+			Labels:    map[string]string{RepositoryLabel: "my-repo"},
+		},
+		Spec: porchv1alpha2.PackageRevisionSpec{Source: userSource},
+	}
+
 	tests := []struct {
 		name        string
 		pkgRevs     []repository.PackageRevision
@@ -522,6 +540,30 @@ func TestSyncPackageRevisions(t *testing.T) {
 				m.EXPECT().Delete(mock.Anything, mock.MatchedBy(func(obj client.Object) bool {
 					return obj.GetName() == "stale-pr"
 				})).Return(nil)
+			},
+		},
+		{
+			name:    "does not update user-created PackageRevision found in git",
+			pkgRevs: []repository.PackageRevision{draftPkgRev},
+			setupMocks: func(t *testing.T, m *mockclient.MockClient) {
+				mockListReturning(m, []porchv1alpha2.PackageRevision{userCreatedInGitOutdated})
+			},
+		},
+		{
+			name:    "does not delete user-created PackageRevision missing from git",
+			pkgRevs: nil,
+			setupMocks: func(t *testing.T, m *mockclient.MockClient) {
+				mockListReturning(m, []porchv1alpha2.PackageRevision{userCreatedNotInGit})
+			},
+		},
+		{
+			name:    "deletes stale repo-owned PackageRevision but keeps user-created one",
+			pkgRevs: nil,
+			setupMocks: func(t *testing.T, m *mockclient.MockClient) {
+				mockListReturning(m, []porchv1alpha2.PackageRevision{userCreatedNotInGit, stalePR})
+				m.EXPECT().Delete(mock.Anything, mock.MatchedBy(func(obj client.Object) bool {
+					return obj.GetName() == "stale-pr"
+				})).Return(nil).Once()
 			},
 		},
 		{
