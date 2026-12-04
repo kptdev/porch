@@ -1,4 +1,4 @@
-// Copyright 2022, 2025 The kpt Authors
+// Copyright 2022, 2025-2026 The kpt Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -135,12 +135,26 @@ func KptUpstreamLock2KptUpstream(kptLock kptfilev1.Locator) kptfilev1.Upstream {
 	return kptUpstream
 }
 
+// ValidatePackageName rejects package names that start with a slash. The name
+// is always relative to the path configured on the Repository, so a leading
+// slash is ambiguous (repository root or git repository root).
+func ValidatePackageName(name string) error {
+	if path.IsAbs(name) {
+		return fmt.Errorf("package name %q must be relative to the repository path and cannot start with a slash", name)
+	}
+	return nil
+}
+
 // ValidatePackagePathOverlap checks for path conflicts with existing packages
 func ValidatePackagePathOverlap(newPr *porchapi.PackageRevision, existingRevs []PackageRevision) error {
+	if err := ValidatePackageName(newPr.Spec.PackageName); err != nil {
+		return err
+	}
+	newPath := newPr.Spec.PackageName
 	existingPaths := make(map[string]bool)
 	for _, r := range existingRevs {
-		pkgPath := r.Key().PkgKey.Package
-		if pkgPath == newPr.Spec.PackageName && r.Key().PkgKey.RepoKey.Name == newPr.Spec.RepositoryName {
+		pkgPath := r.Key().PkgKey.ToPkgPathname()
+		if pkgPath == newPath && r.Key().PkgKey.RepoKey.Name == newPr.Spec.RepositoryName {
 			return fmt.Errorf("package %q already exists in repository %q", newPr.Spec.PackageName, newPr.Spec.RepositoryName)
 		}
 		if r.Key().PkgKey.RepoKey.Name == newPr.Spec.RepositoryName {
@@ -148,7 +162,6 @@ func ValidatePackagePathOverlap(newPr *porchapi.PackageRevision, existingRevs []
 		}
 	}
 
-	newPath := newPr.Spec.PackageName
 	for existingPath := range existingPaths {
 		if PathsOverlap(newPath, existingPath) {
 			return fmt.Errorf("package path %q conflicts with existing package %q: packages cannot be nested", newPath, existingPath)
