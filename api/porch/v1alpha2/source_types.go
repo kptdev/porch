@@ -32,17 +32,15 @@ type PackageInitSpec struct {
 
 // PackageUpgradeSpec defines the package upgrade parameters.
 // Used when merging changes from a new upstream version into a local package.
+// The old upstream, the common ancestor of the local package and the new
+// upstream, is the upstream recorded in the local package's Kptfile.
 type PackageUpgradeSpec struct {
-	// OldUpstream is the reference to the original upstream package revision that is
-	// the common ancestor of the local package and the new upstream package revision.
-	OldUpstream PackageRevisionRef `json:"oldUpstream,omitempty"`
-
 	// NewUpstream is the reference to the new upstream package revision that the
 	// local package will be upgraded to.
 	NewUpstream PackageRevisionRef `json:"newUpstream,omitempty"`
 
 	// CurrentPackage is the reference to the current local package revision that
-	// contains all the local changes on top of the OldUpstream package revision.
+	// contains all the local changes on top of its old upstream package revision.
 	CurrentPackage PackageRevisionRef `json:"currentPackage,omitempty"`
 
 	// Strategy defines which strategy should be used to update the package. It defaults to 'resource-merge'.
@@ -55,8 +53,8 @@ type PackageUpgradeSpec struct {
 	//  * copy-merge: Copy all the remote changes to the local package.
 	Strategy PackageMergeStrategy `json:"strategy,omitempty"`
 
-	// `ForceUpgrade` skips validation of e.g. that the packages referenced by OldUpstream,
-	// NewUpstream, and CurrentPackage match. It defaults to false, meaning
+	// `ForceUpgrade` skips validation of e.g. that the packages referenced by
+	// NewUpstream and CurrentPackage match. It defaults to false, meaning
 	// validation IS conducted.
 	ForceUpgrade bool `json:"forceUpgrade,omitempty"`
 }

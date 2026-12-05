@@ -210,7 +210,7 @@ spec:
                       currentPackage:
                         description: |-
                           CurrentPackage is the reference to the current local package revision that
-                          contains all the local changes on top of the OldUpstream package revision.
+                          contains all the local changes on top of its old upstream package revision.
                         properties:
                           name:
                             type: string
@@ -219,24 +219,14 @@ spec:
                         type: object
                       forceUpgrade:
                         description: |-
-                          `ForceUpgrade` skips validation of e.g. that the packages referenced by OldUpstream,
-                          NewUpstream, and CurrentPackage match. It defaults to false, meaning
+                          `ForceUpgrade` skips validation of e.g. that the packages referenced by
+                          NewUpstream and CurrentPackage match. It defaults to false, meaning
                           validation IS conducted.
                         type: boolean
                       newUpstream:
                         description: |-
                           NewUpstream is the reference to the new upstream package revision that the
                           local package will be upgraded to.
-                        properties:
-                          name:
-                            type: string
-                        required:
-                        - name
-                        type: object
-                      oldUpstream:
-                        description: |-
-                          OldUpstream is the reference to the original upstream package revision that is
-                          the common ancestor of the local package and the new upstream package revision.
                         properties:
                           name:
                             type: string
@@ -346,7 +336,7 @@ spec:
                       currentPackage:
                         description: |-
                           CurrentPackage is the reference to the current local package revision that
-                          contains all the local changes on top of the OldUpstream package revision.
+                          contains all the local changes on top of its old upstream package revision.
                         properties:
                           name:
                             type: string
@@ -355,24 +345,14 @@ spec:
                         type: object
                       forceUpgrade:
                         description: |-
-                          `ForceUpgrade` skips validation of e.g. that the packages referenced by OldUpstream,
-                          NewUpstream, and CurrentPackage match. It defaults to false, meaning
+                          `ForceUpgrade` skips validation of e.g. that the packages referenced by
+                          NewUpstream and CurrentPackage match. It defaults to false, meaning
                           validation IS conducted.
                         type: boolean
                       newUpstream:
                         description: |-
                           NewUpstream is the reference to the new upstream package revision that the
                           local package will be upgraded to.
-                        properties:
-                          name:
-                            type: string
-                        required:
-                        - name
-                        type: object
-                      oldUpstream:
-                        description: |-
-                          OldUpstream is the reference to the original upstream package revision that is
-                          the common ancestor of the local package and the new upstream package revision.
                         properties:
                           name:
                             type: string

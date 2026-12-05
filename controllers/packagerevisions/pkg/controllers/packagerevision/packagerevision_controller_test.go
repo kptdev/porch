@@ -3023,6 +3023,70 @@ func TestReconcileSubpackageOperationSkippedWhenAlreadyExecuted(t *testing.T) {
 	assert.Nil(t, result)
 }
 
+func TestReconcileSubpackageOperationSkippedWhenPublished(t *testing.T) {
+	for _, lifecycle := range []porchv1alpha2.PackageRevisionLifecycle{
+		porchv1alpha2.PackageRevisionLifecyclePublished,
+		porchv1alpha2.PackageRevisionLifecycleDeletionProposed,
+	} {
+		t.Run(string(lifecycle), func(t *testing.T) {
+			r := newTestReconciler(mockclient.NewMockClient(t), mockrepository.NewMockContentCache(t))
+			pr := &porchv1alpha2.PackageRevision{
+				ObjectMeta: readyObjectMeta("test-pr", "default", "my-repo"),
+				Spec: porchv1alpha2.PackageRevisionSpec{
+					PackageName:    "my-pkg",
+					RepositoryName: "my-repo",
+					WorkspaceName:  "ws-1",
+					Lifecycle:      lifecycle,
+					SubpackageOperation: &porchv1alpha2.SubpackageOperation{
+						SubpackageDir: "my-subpkg",
+						Upgrade: &porchv1alpha2.PackageUpgradeSpec{
+							NewUpstream:    porchv1alpha2.PackageRevisionRef{Name: "upstream.pkg.v2"},
+							CurrentPackage: porchv1alpha2.PackageRevisionRef{Name: "sub.pkg.v1"},
+						},
+					},
+				},
+				Status: porchv1alpha2.PackageRevisionStatus{
+					LastSubpackageOperationHash: "sha256:hash-from-older-release",
+				},
+			}
+
+			result, err := r.reconcileSubpackageOperation(t.Context(), pr, testRepoKey)
+			assert.NoError(t, err)
+			assert.Nil(t, result)
+		})
+	}
+}
+
+func TestReconcileSubpackageOperationRunsWhenProposed(t *testing.T) {
+	mockClient := mockclient.NewMockClient(t)
+	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	mockClient.EXPECT().Status().Return(mockStatusWriter)
+
+	r := &PackageRevisionReconciler{
+		Client:       mockClient,
+		ContentCache: mockrepository.NewMockContentCache(t),
+	}
+	pr := &porchv1alpha2.PackageRevision{
+		ObjectMeta: readyObjectMeta("test-pr", "default", "my-repo"),
+		Spec: porchv1alpha2.PackageRevisionSpec{
+			PackageName:    "my-pkg",
+			RepositoryName: "my-repo",
+			WorkspaceName:  "ws-1",
+			Lifecycle:      porchv1alpha2.PackageRevisionLifecycleProposed,
+			SubpackageOperation: &porchv1alpha2.SubpackageOperation{
+				SubpackageDir: "/absolute-path",
+				CloneFrom: &porchv1alpha2.UpstreamPackage{
+					UpstreamRef: &porchv1alpha2.PackageRevisionRef{Name: "upstream.pkg.v1"},
+				},
+			},
+		},
+	}
+
+	_, err := r.reconcileSubpackageOperation(t.Context(), pr, testRepoKey)
+	assert.ErrorContains(t, err, "invalid")
+}
+
 func TestReconcileSubpackageOperationInvalidSubpackageDir(t *testing.T) {
 	mockClient := mockclient.NewMockClient(t)
 	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
