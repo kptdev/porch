@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -28,6 +29,12 @@ import (
 	api "github.com/kptdev/porch/api/porchconfig/v1alpha1"
 	"github.com/kptdev/porch/pkg/repository"
 	"github.com/robfig/cron/v3"
+)
+
+// Bounds of the delay before a full sync is retried after PackageRevisions failed to sync.
+const (
+	pkgRevSyncRetryMin = 5 * time.Minute
+	pkgRevSyncRetryMax = 30 * time.Minute
 )
 
 // OperationType defines the type of operation
@@ -103,6 +110,9 @@ func (s *Sync) HandleSync(ctx context.Context, repo *api.Repository) SyncResult 
 	repo.Status.GitCommitHash = commitHash
 
 	next := s.reconciler.calculateNextFullSyncTime(repo)
+	if retry, ok := pkgRevSyncRetryTime(pkgRevSync.resolve(repo.Status.Conditions), now.Time); ok && retry.Before(next) {
+		next = retry
+	}
 	repo.Status.NextFullSyncTime = &metav1.Time{Time: next}
 
 	return SyncResult{Status: RepositoryStatusReady, Error: nil, NextSyncTime: &next, PkgRevSync: pkgRevSync}
@@ -324,6 +334,11 @@ func (r *RepositoryReconciler) isFullSyncDue(repo *api.Repository) bool {
 		return true
 	}
 
+	if retry, ok := pkgRevSyncRetryTime(findPkgRevSyncCondition(repo), lastFullSync); ok && !time.Now().Before(retry) {
+		log.FromContext(context.Background()).Info("Full sync due: retrying after PackageRevision sync failure", "lastFullSync", lastFullSync.Format(time.RFC3339))
+		return true
+	}
+
 	if repo.Spec.Sync != nil && repo.Spec.Sync.Schedule != "" {
 		schedule, err := cron.ParseStandard(repo.Spec.Sync.Schedule)
 		if err != nil {
@@ -455,6 +470,12 @@ func (r *RepositoryReconciler) calculateNextSyncInterval(repo *api.Repository) t
 		}
 	}
 
+	if retry, ok := pkgRevSyncRetryTime(findPkgRevSyncCondition(repo), lastFullSync); ok {
+		if untilRetry := time.Until(retry); untilRetry > 0 && untilRetry < nextFullSync {
+			nextFullSync = untilRetry
+		}
+	}
+
 	// Return the minimum of health check and full sync intervals
 	if nextHealthCheck < nextFullSync {
 		return nextHealthCheck
@@ -509,6 +530,27 @@ func (r *RepositoryReconciler) calculateNextFullSyncTime(repo *api.Repository) t
 		}
 	}
 	return time.Now().Add(r.FullSyncFrequency)
+}
+
+// pkgRevSyncRetryTime returns when to retry the full sync that ended at lastFullSync
+// with condition PackageRevisionSyncComplete=False (PartialSyncFailure or SyncFailed).
+// ok is false when no retry is needed.
+//
+// The delay is how long the condition has been False, kept between pkgRevSyncRetryMin
+// and pkgRevSyncRetryMax, so it about doubles with each failed retry. LastTransitionTime
+// only moves when the status changes, so a clean sync resets the backoff and no attempt
+// count has to be stored.
+func pkgRevSyncRetryTime(condition *metav1.Condition, lastFullSync time.Time) (time.Time, bool) {
+	if condition == nil || condition.Status != metav1.ConditionFalse || lastFullSync.IsZero() ||
+		(condition.Reason != api.ReasonPartialSyncFailure && condition.Reason != api.ReasonSyncFailed) {
+		return time.Time{}, false
+	}
+	delay := min(max(lastFullSync.Sub(condition.LastTransitionTime.Time), pkgRevSyncRetryMin), pkgRevSyncRetryMax)
+	return lastFullSync.Add(delay), true
+}
+
+func findPkgRevSyncCondition(repo *api.Repository) *metav1.Condition {
+	return meta.FindStatusCondition(repo.Status.Conditions, api.RepositoryPackageRevisionSyncComplete)
 }
 
 // getRunOnceAt safely extracts runOnceAt from repository spec

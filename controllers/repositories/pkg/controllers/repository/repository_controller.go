@@ -281,8 +281,12 @@ func (r *RepositoryReconciler) performHealthCheckSync(ctx context.Context, repo 
 	if statusErr := r.updateRepoStatusWithBackoff(ctx, repo, RepositoryStatusReady, nil, &nextFullSync); statusErr != nil {
 		log.Error(statusErr, "Failed to update repository status after successful health check")
 	}
-	// Always requeue after HealthCheckFrequency - don't try to calculate based on potentially stale data
-	return ctrl.Result{RequeueAfter: r.HealthCheckFrequency}, nil
+	// Requeue after HealthCheckFrequency, or sooner when a PackageRevision sync retry is due first
+	requeueAfter := r.HealthCheckFrequency
+	if retry, ok := pkgRevSyncRetryTime(findPkgRevSyncCondition(repo), r.getLastFullSyncTime(repo)); ok {
+		requeueAfter = min(requeueAfter, max(time.Until(retry), time.Second))
+	}
+	return ctrl.Result{RequeueAfter: requeueAfter}, nil
 }
 
 // performFullSync executes asynchronous full sync
