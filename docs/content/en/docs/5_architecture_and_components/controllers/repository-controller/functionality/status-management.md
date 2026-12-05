@@ -61,13 +61,46 @@ Health checks can detect connectivity failures and transition the repository to 
 The status uses standard Kubernetes conditions with type `RepositoryReady`:
 
 | Condition Status | Reason | Meaning |
-|-----------------|--------|----------|
+|------------------|--------|---------|
 | `True` | `Ready` | Repository is healthy and synced |
 | `False` | `Reconciling` | Sync operation in progress |
 | `False` | `Error` | Sync failed, will retry |
 | `Unknown` | - | Initializing (rare) |
 
 The condition's `lastTransitionTime` only updates when the status actually changes. If a repository is already `Ready` and a health check succeeds, the timestamp doesn't change. This prevents timestamp churn and makes it easier to see when the last real state change occurred.
+
+### PackageRevisionSyncComplete
+
+Repositories enabled for v1alpha2 (annotated with `porch.kpt.dev/v1alpha2-migration: "true"`) also carry a `PackageRevisionSyncComplete` condition. It reports whether the last full sync brought every PackageRevision resource in line with the packages discovered in the repository.
+
+This condition is independent of `Ready`. `Ready` reports whether the repository is reachable. A repository can be `Ready=True` while some of its PackageRevisions failed to sync.
+
+| Condition Status | Reason | Meaning |
+|------------------|--------|---------|
+| `True` | `SyncComplete` | Every PackageRevision was created, updated, or deleted successfully |
+| `False` | `PartialSyncFailure` | One or more PackageRevisions failed to sync; the others were synced |
+| `False` | `SyncFailed` | The PackageRevision sync did not run to completion, so nothing was synced |
+| `False` | `V1Alpha2SyncDisabled` | The repository is annotated for v1alpha2, but the controller runs with `--repositories.create-v1alpha2-rpkg=false` |
+
+The condition covers the PackageRevisions that the Repository controller manages: creating, updating, and deleting them to match the packages in git. It does not cover user-created PackageRevisions (those with `spec.source` set) or anything the PackageRevision controller does, such as rendering.
+
+After the controller is upgraded or restarted, repositories that were synced before are only reopened, not fully synced. The condition appears after their next scheduled full sync. Until then, a missing condition does not indicate a failure.
+
+For `PartialSyncFailure`, the message gives the number of failed PackageRevisions and lists the first few, sorted by name, with their errors. For example: `2 of 18 PackageRevisions failed to sync: <name>: <error>; <name>: <error>`.
+
+The counts in the message cover only the PackageRevisions that the Repository controller manages. When the sync skipped user-created PackageRevisions, the message says how many, for example `18 of 18 PackageRevisions synced (3 user-created PackageRevisions skipped)`.
+
+The condition is updated only at the end of a full sync:
+
+- When the full sync reaches the PackageRevision sync step, the condition is set to one of the values in the table above.
+- When the repository is not annotated for v1alpha2, the condition is removed.
+- Health checks, cold-start opens, sync-in-progress updates, and full syncs that fail before the PackageRevision sync step (for example, when git is unreachable) leave the condition unchanged. Those failures are reported by `Ready=False`.
+
+A successful sync of an individual PackageRevision never clears the condition. It returns to `True` only after a full sync in which every PackageRevision synced.
+
+The condition reflects the last full sync (`status.lastFullSyncTime`), so it can be stale until the next one. After the cause of a failure is fixed, it stays `False`. After a PackageRevision is deleted outside the sync, it stays `True`. Full syncs run every `--repositories.full-sync-frequency` (default 1 hour), or on the repository's `spec.sync.schedule` when one is set. To run a full sync sooner, use `porchctl repo sync <repo-name>`. It schedules a one-time full sync, by default one minute from now; use `--run-once` to choose a different time.
+
+Only the Repository controller writes this condition. The PackageRevision controller never changes it.
 
 ## Server-Side Apply
 
