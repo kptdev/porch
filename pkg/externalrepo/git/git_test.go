@@ -2981,3 +2981,25 @@ func TestDoGitWithAuth_ContextCancelledDuringBackoff(t *testing.T) {
 		t.Fatalf("expected op to run once before cancellation, ran %d times", opCalls)
 	}
 }
+
+func TestCacheDirNameKeepsReadablePrefix(t *testing.T) {
+	name := cacheDirName("http://172.18.255.204:3000/porch/blueprints.git")
+
+	assert.True(t, strings.HasPrefix(name, "http---172.18.255.204-3000-porch-blueprints.git-"), name)
+	assert.Len(t, name, len("http---172.18.255.204-3000-porch-blueprints.git-")+cacheDirHashLength)
+	assert.NotContains(t, name, "/")
+}
+
+func TestCacheDirNameDistinctURLsDistinctDirs(t *testing.T) {
+	// Each pair has the same readable part, which used to be the whole directory name.
+	pairs := [][2]string{
+		{"https://git.example/a/b.git", "https://git.example/a-b.git"},
+		{"http://host:3000/x.git", "http://host/3000/x.git"},
+		{"http://host/a-b.git", "http://host/a//b.git"},
+	}
+	for _, p := range pairs {
+		t.Run(p[0]+" vs "+p[1], func(t *testing.T) {
+			assert.NotEqual(t, cacheDirName(p[0]), cacheDirName(p[1]))
+		})
+	}
+}

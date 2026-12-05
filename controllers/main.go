@@ -63,6 +63,9 @@ import (
 
 const errInitScheme = "error initializing scheme: %w"
 
+// defaultLogVerbosity is the controller-runtime logger verbosity when --log-verbosity is not set.
+const defaultLogVerbosity = 2
+
 var (
 
 	// repoReconciler and prReconciler are declared separately so main can
@@ -79,6 +82,9 @@ var (
 	)
 
 	certDir string
+	// logVerbosity is the controller-runtime logger verbosity (the V-level of log.FromContext
+	// and ctrl.Log calls). It is separate from klog's -v, which only affects klog callers.
+	logVerbosity int
 )
 
 // Reconciler is the interface implemented by (our) reconcilers, which includes some configuration and initialization.
@@ -174,6 +180,7 @@ func parseFlags(fs *flag.FlagSet, args []string) string {
 	fs.StringVar(&enabledReconcilersString, "reconcilers", "", "reconcilers that should be enabled; use * to mean 'enable all'")
 	fs.StringVar(&certDir, "cert-dir", "/etc/webhook/certs", "directory containing TLS certs for the webhook server")
 
+	fs.IntVar(&logVerbosity, "log-verbosity", defaultLogVerbosity, "verbosity of the controller-runtime logger (webhooks and reconcilers); higher values log more. Does not affect klog, which is set by -v")
 	for name, reconciler := range reconcilers {
 		reconciler.BindFlags(name+".", fs)
 	}
@@ -204,7 +211,7 @@ func initScheme() (*runtime.Scheme, error) {
 
 func newManager(scheme *runtime.Scheme) (ctrl.Manager, error) {
 	config := textlogger.NewConfig(
-		textlogger.Verbosity(2),
+		textlogger.Verbosity(logVerbosity),
 		textlogger.Output(os.Stdout),
 	)
 	ctrl.SetLogger(textlogger.NewLogger(config))

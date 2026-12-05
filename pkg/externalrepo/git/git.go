@@ -54,6 +54,22 @@ import (
 
 var tracer = otel.Tracer("git")
 
+// cacheDirHashLength is the number of hex characters of the URL hash kept in a cache
+// directory name (64 bits), enough to make collisions between URLs negligible.
+const cacheDirHashLength = 16
+
+// cacheDirName returns the cache directory name for a git repository URL.
+//
+// The readable part replaces "/" and ":" with "-". That alone is lossy: different
+// URLs such as https://host/a/b.git and https://host/a-b.git give the same name and
+// would share one clone. A hash of the exact URL is appended so every URL gets its
+// own directory, while Porch repositories that use the same URL still share one.
+func cacheDirName(repoURL string) string {
+	readable := strings.NewReplacer("/", "-", ":", "-").Replace(repoURL)
+	sum := sha256.Sum256([]byte(repoURL))
+	return readable + "-" + hex.EncodeToString(sum[:])[:cacheDirHashLength]
+}
+
 const (
 	defaultMainReferenceName plumbing.ReferenceName = "refs/heads/main"
 	originName               string                 = "origin"
@@ -157,8 +173,7 @@ func OpenRepository(ctx context.Context, name, namespace string, spec *configapi
 	start := time.Now()
 	defer func() { klog.V(4).Infof("git.go::OpenRepository (%s) took %s", spec.Repo, time.Since(start)) }()
 
-	replace := strings.NewReplacer("/", "-", ":", "-")
-	repoPath := replace.Replace(spec.Repo)
+	repoPath := cacheDirName(spec.Repo)
 	// Sanitize path to prevent traversal attacks
 	repoPath = filepath.Clean(repoPath)
 	if strings.Contains(repoPath, "..") {
