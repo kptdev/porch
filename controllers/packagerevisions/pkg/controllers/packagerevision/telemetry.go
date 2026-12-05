@@ -44,7 +44,7 @@ const (
 //
 // Usage (single line in the caller):
 //
-//	defer telemetry.measureControllerAPIOperation(ctx, op, resource, desiredLifecycle, pr)(&err, nil)
+//	defer measureControllerAPIOperation(ctx, op, resource, desiredLifecycle, pr)(&err, nil)
 //
 // The op supplies both the verb (op.AllCaps) and, combined with resource, the
 // porch operation name (op.TitleCase + resource). Pass a non-nil lifecycleAfter
@@ -97,9 +97,8 @@ func measurePkgRevResourcesGet(ctx context.Context, pr *porchv1alpha2.PackageRev
 
 // measureSourceOperation times a one-time source/subpackage draft operation.
 //
-// (err != nil && verb.AllCaps == telemetry.Operations.Create.AllCaps) detects
-// when a CREATE operation encounters an error, in which case the package revision
-// has not been properly create and we record an empty lifeycle_after
+// When a CREATE operation fails, the package revision has not been created, so an
+// empty lifecycle_after is recorded. Otherwise the PR's current lifecycle is recorded.
 //
 // Usage (single line in the caller):
 //
@@ -115,18 +114,14 @@ func measureSourceOperation(
 	finish := measureControllerAPIOperation(
 		ctx, op, prTelemetryName,
 		porchv1alpha2.PackageRevisionLifecycleDraft, pr)
+	isCreate := verb.AllCaps == telemetry.Operations.Create.AllCaps
 	return func(errPtr *error) {
 		finish(errPtr, func() porchv1alpha2.PackageRevisionLifecycle {
-			var err error
-			if errPtr != nil {
-				err = *errPtr
+			failed := errPtr != nil && *errPtr != nil
+			if failed && isCreate {
+				return ""
 			}
-			return func(err error) porchv1alpha2.PackageRevisionLifecycle {
-				if (err != nil && verb.AllCaps == telemetry.Operations.Create.AllCaps) || pr == nil {
-					return ""
-				}
-				return pr.Spec.Lifecycle
-			}(err)
+			return pr.Spec.Lifecycle
 		})
 	}
 }
@@ -134,6 +129,7 @@ func measureSourceOperation(
 func measureCreateSourceOperation(ctx context.Context, pr *porchv1alpha2.PackageRevision, operationType string) OperationFinishFunc {
 	return measureSourceOperation(ctx, pr, telemetry.Operations.Create, operationType)
 }
+
 func measureUpdateSourceOperation(ctx context.Context, pr *porchv1alpha2.PackageRevision, operationType string) OperationFinishFunc {
 	return measureSourceOperation(ctx, pr, telemetry.Operations.Update, operationType)
 }
@@ -166,8 +162,7 @@ func measureLifecycleUpdate(
 				return desiredLifecycle
 			}
 			return currentLifecycle
-		},
-		)
+		})
 	}
 }
 
