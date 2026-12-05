@@ -1971,3 +1971,128 @@ func TestSyncRepositoryPkgRevSyncCondition(t *testing.T) {
 		})
 	}
 }
+
+// pkgRevSyncRetryRepo returns a Ready repository whose last full sync ended
+// sinceSync ago with PackageRevisionSyncComplete in status/reason since sinceTransition ago.
+func pkgRevSyncRetryRepo(now time.Time, status metav1.ConditionStatus, reason string, sinceTransition, sinceSync time.Duration) *api.Repository {
+	repo := createTestRepo("test-repo", "test-ns")
+	repo.Status = api.RepositoryStatus{
+		ObservedGeneration: repo.Generation,
+		LastFullSyncTime:   &metav1.Time{Time: now.Add(-sinceSync)},
+		Conditions: []metav1.Condition{
+			{
+				Type:               api.RepositoryReady,
+				Status:             metav1.ConditionTrue,
+				Reason:             api.ReasonReady,
+				LastTransitionTime: metav1.NewTime(now.Add(-time.Minute)),
+			},
+			{
+				Type:               api.RepositoryPackageRevisionSyncComplete,
+				Status:             status,
+				Reason:             reason,
+				LastTransitionTime: metav1.NewTime(now.Add(-sinceTransition)),
+			},
+		},
+	}
+	return repo
+}
+
+func TestDetermineSyncDecisionRetriesAfterPkgRevSyncFailure(t *testing.T) {
+	now := time.Now()
+	tests := []struct {
+		name            string
+		status          metav1.ConditionStatus
+		reason          string
+		sinceTransition time.Duration
+		sinceSync       time.Duration
+		wantFullSync    bool
+	}{
+		{"first partial failure retries after 5m", metav1.ConditionFalse, api.ReasonPartialSyncFailure, 6 * time.Minute, 6 * time.Minute, true},
+		{"first partial failure waits 5m", metav1.ConditionFalse, api.ReasonPartialSyncFailure, 4 * time.Minute, 4 * time.Minute, false},
+		{"first SyncFailed retries after 5m", metav1.ConditionFalse, api.ReasonSyncFailed, 6 * time.Minute, 6 * time.Minute, true},
+		{"delay grows with the failure streak", metav1.ConditionFalse, api.ReasonPartialSyncFailure, 35 * time.Minute, 15 * time.Minute, false},
+		{"grown delay elapses", metav1.ConditionFalse, api.ReasonPartialSyncFailure, 41 * time.Minute, 21 * time.Minute, true},
+		{"delay is capped at 30m", metav1.ConditionFalse, api.ReasonPartialSyncFailure, 3 * time.Hour, 31 * time.Minute, true},
+		{"capped delay not yet elapsed", metav1.ConditionFalse, api.ReasonPartialSyncFailure, 3 * time.Hour, 29 * time.Minute, false},
+		{"clean sync does not retry", metav1.ConditionTrue, api.ReasonSyncComplete, 10 * time.Minute, 10 * time.Minute, false},
+		{"V1Alpha2SyncDisabled does not retry", metav1.ConditionFalse, api.ReasonV1Alpha2SyncDisabled, 10 * time.Minute, 10 * time.Minute, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := pkgRevSyncRetryRepo(now, tt.status, tt.reason, tt.sinceTransition, tt.sinceSync)
+			r := &RepositoryReconciler{FullSyncFrequency: time.Hour, HealthCheckFrequency: 5 * time.Minute}
+			r.coldStartRepos.Store(repo.Namespace+"/"+repo.Name, true)
+
+			decision := r.determineSyncDecision(context.Background(), repo)
+
+			if tt.wantFullSync {
+				assert.Equal(t, OperationFullSync, decision.Type)
+				assert.True(t, decision.SyncNecessary)
+			} else {
+				assert.False(t, decision.SyncNecessary)
+				assert.LessOrEqual(t, decision.DelayBeforeNextSync, r.HealthCheckFrequency)
+			}
+		})
+	}
+}
+
+func TestGetRequeueIntervalWakesForPkgRevSyncRetry(t *testing.T) {
+	now := time.Now()
+	repo := pkgRevSyncRetryRepo(now, metav1.ConditionFalse, api.ReasonPartialSyncFailure, 3*time.Minute, 3*time.Minute)
+	r := &RepositoryReconciler{FullSyncFrequency: time.Hour, HealthCheckFrequency: 10 * time.Minute}
+
+	assert.InDelta(t, (2 * time.Minute).Seconds(), r.getRequeueInterval(repo).Seconds(), 2)
+}
+
+func TestHandleSyncSchedulesPkgRevSyncRetry(t *testing.T) {
+	ctx := context.Background()
+	staleCR := porchv1alpha2.PackageRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: "stale-pr", Namespace: "test-ns", Labels: map[string]string{RepositoryLabel: "test-repo"}},
+	}
+
+	tests := []struct {
+		name     string
+		deleteOK bool
+		wantNext time.Duration
+	}{
+		{"failing again backs off by the failure streak", false, 20 * time.Minute},
+		{"clean sync resets to the normal schedule", true, time.Hour},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			now := time.Now()
+			// The previous full syncs have been failing for 20 minutes.
+			repo := pkgRevSyncRetryRepo(now, metav1.ConditionFalse, api.ReasonPartialSyncFailure, 20*time.Minute, 10*time.Minute)
+			repo.Annotations = map[string]string{api.AnnotationKeyV1Alpha2Migration: api.AnnotationValueMigrationEnabled}
+
+			mockCache := cachetypes.NewMockCache(t)
+			mockClient := mockclient.NewMockClient(t)
+			mockRepository := mockRepo.NewMockRepository(t)
+			mockCache.EXPECT().CheckRepositoryConnectivity(ctx, repo).Return(nil)
+			mockCache.EXPECT().ValidateRepositoryHistory(ctx, repo).Return(nil)
+			mockCache.EXPECT().OpenRepository(ctx, repo).Return(mockRepository, nil)
+			mockRepository.EXPECT().Refresh(ctx).Return(nil)
+			mockRepository.EXPECT().ListPackageRevisions(ctx, mock.Anything).Return(nil, nil)
+			mockRepository.EXPECT().BranchCommitHash(ctx).Return("abc123", nil)
+			mockClient.EXPECT().List(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevisionList"), mock.Anything, mock.Anything).
+				Run(func(_ context.Context, list client.ObjectList, _ ...client.ListOption) {
+					list.(*porchv1alpha2.PackageRevisionList).Items = []porchv1alpha2.PackageRevision{staleCR}
+				}).Return(nil)
+			var deleteErr error
+			if !tt.deleteOK {
+				deleteErr = errors.New("delete denied")
+			}
+			mockClient.EXPECT().Delete(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision")).Return(deleteErr)
+
+			r := &RepositoryReconciler{Client: mockClient, Cache: mockCache, CreateV1Alpha2Rpkg: true, FullSyncFrequency: time.Hour}
+			result := (&Sync{reconciler: r}).HandleSync(ctx, repo)
+
+			require.NoError(t, result.Error)
+			require.NotNil(t, result.NextSyncTime)
+			assert.InDelta(t, tt.wantNext.Seconds(), time.Until(*result.NextSyncTime).Seconds(), 2)
+			assert.Equal(t, *result.NextSyncTime, repo.Status.NextFullSyncTime.Time)
+		})
+	}
+}

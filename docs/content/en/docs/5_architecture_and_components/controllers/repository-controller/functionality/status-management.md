@@ -98,7 +98,7 @@ The condition is updated only at the end of a full sync:
 
 A successful sync of an individual PackageRevision never clears the condition. It returns to `True` only after a full sync in which every PackageRevision synced.
 
-The condition reflects the last full sync (`status.lastFullSyncTime`), so it can be stale until the next one. After the cause of a failure is fixed, it stays `False`. After a PackageRevision is deleted outside the sync, it stays `True`. Full syncs run every `--repositories.full-sync-frequency` (default 1 hour), or on the repository's `spec.sync.schedule` when one is set. To run a full sync sooner, use `porchctl repo sync <repo-name>`. It schedules a one-time full sync, by default one minute from now; use `--run-once` to choose a different time.
+The condition reflects the last full sync (`status.lastFullSyncTime`), so it can be stale until the next one. After the cause of a failure is fixed, it stays `False`. After a PackageRevision is deleted outside the sync, it stays `True`. Full syncs run every `--repositories.full-sync-frequency` (default 1 hour), or on the repository's `spec.sync.schedule` when one is set. After a full sync that ends with `PartialSyncFailure` or `SyncFailed`, the next full sync runs sooner: after 5 minutes, then after as long as the condition has been `False`, up to 30 minutes, and never later than the normal schedule. The first full sync that ends with `True` stops the retries. To run a full sync sooner, use `porchctl repo sync <repo-name>`. It schedules a one-time full sync, by default one minute from now; use `--run-once` to choose a different time.
 
 Only the Repository controller writes this condition. The PackageRevision controller never changes it.
 
