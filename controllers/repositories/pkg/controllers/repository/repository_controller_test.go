@@ -349,8 +349,41 @@ func TestPerformHealthCheckSync(t *testing.T) {
 	}
 }
 
+func TestPerformHealthCheckSyncWakesForPkgRevSyncRetry(t *testing.T) {
+	ctx := t.Context()
+	repo := pkgRevSyncRetryRepo(time.Now(), metav1.ConditionFalse, api.ReasonPartialSyncFailure, 3*time.Minute, 3*time.Minute)
+	mockClient := mockclient.NewMockClient(t)
+	mockCache := cachetypes.NewMockCache(t)
+	mockCache.EXPECT().CheckRepositoryConnectivity(ctx, repo).Return(nil)
+	setupMockStatusWriter(t, mockClient, nil)
+
+	r := newTestReconciler(mockClient, mockCache)
+	r.Cfg.HealthCheckFrequency.Duration = 10 * time.Minute
+	result, err := r.performHealthCheckSync(ctx, repo)
+
+	assert.NoError(t, err)
+	assert.InDelta(t, (2 * time.Minute).Seconds(), result.RequeueAfter.Seconds(), 2)
+}
+
 func TestPerformOpenOnly(t *testing.T) {
 	ctx := t.Context()
+
+	t.Run("wakes for a pending PackageRevision sync retry", func(t *testing.T) {
+		repo := pkgRevSyncRetryRepo(time.Now(), metav1.ConditionFalse, api.ReasonPartialSyncFailure, 3*time.Minute, 3*time.Minute)
+		mockClient := mockclient.NewMockClient(t)
+		mockCache := cachetypes.NewMockCache(t)
+		mockCache.EXPECT().CheckRepositoryConnectivity(ctx, repo).Return(nil)
+		mockCache.EXPECT().ValidateRepositoryHistory(ctx, repo).Return(nil)
+		mockCache.EXPECT().OpenRepository(ctx, repo).Return(nil, nil)
+		setupMockStatusWriter(t, mockClient, nil)
+
+		r := newTestReconciler(mockClient, mockCache)
+		r.Cfg.HealthCheckFrequency.Duration = 10 * time.Minute
+		result, err := r.performOpenOnly(ctx, repo)
+
+		assert.NoError(t, err)
+		assert.InDelta(t, (2 * time.Minute).Seconds(), result.RequeueAfter.Seconds(), 2)
+	})
 
 	t.Run("health check fails sets error and does not open or mark handled", func(t *testing.T) {
 		repo := createTestRepo("test-repo", "test-ns")

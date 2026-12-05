@@ -224,8 +224,7 @@ func (r *RepositoryReconciler) performOpenOnly(ctx context.Context, repo *api.Re
 		log.Error(statusErr, "Failed to update repository status after cold-start open")
 	}
 
-	// Requeue on health-check cadence.
-	return ctrl.Result{RequeueAfter: r.Cfg.HealthCheckFrequency.Duration}, nil
+	return ctrl.Result{RequeueAfter: r.healthCheckRequeueInterval(repo)}, nil
 }
 
 // performHealthCheckSync executes synchronous health check
@@ -272,8 +271,7 @@ func (r *RepositoryReconciler) performHealthCheckSync(ctx context.Context, repo 
 	if statusErr := r.updateRepoStatusWithBackoff(ctx, repo, RepositoryStatusReady, nil, &nextFullSync); statusErr != nil {
 		log.Error(statusErr, "Failed to update repository status after successful health check")
 	}
-	// Always requeue after HealthCheckFrequency - don't try to calculate based on potentially stale data
-	return ctrl.Result{RequeueAfter: r.Cfg.HealthCheckFrequency.Duration}, nil
+	return ctrl.Result{RequeueAfter: r.healthCheckRequeueInterval(repo)}, nil
 }
 
 // performFullSync executes asynchronous full sync
