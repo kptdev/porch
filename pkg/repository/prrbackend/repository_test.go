@@ -851,6 +851,39 @@ func TestPRRRepository_UpdatePackageRevision_OpensStoreOnlyDraftSeededFromStore(
 	assert.Equal(t, porchapi.PackageRevisionLifecycleProposed, lifecycle, "keeps the store's lifecycle")
 }
 
+// A store-only revision (an unpushed or migrated draft) moves to git on its first write
+// once draft pushes are enabled: the git draft is seeded from the store, pushed on close,
+// and the marker is cleared under the version it was seeded from.
+func TestPRRRepository_StoreOnlyDraftMovesToGitWhenPushEnabled(t *testing.T) {
+	ext := mockrepo.NewMockRepository(t)
+	store := mockprrstore.NewMockPRRStore(t)
+	r := newTestPRRRepository(ext, store) // skipDraftPush is false
+
+	sd := newStoreDraftRevision(storeOnlyRev("pkg", "ws", prrstore.StoreOnlyDraft), store)
+	content := map[string]string{"Kptfile": "", "cm.yaml": "migrated"}
+	store.EXPECT().GetResources(mock.Anything, sd.Key()).Return(content, nil)
+	store.EXPECT().GetResourceVersion(mock.Anything, sd.Key()).Return("v1", nil)
+
+	inner := mockrepo.NewMockPackageRevisionDraft(t)
+	inner.EXPECT().Key().Return(sd.Key())
+	ext.EXPECT().CreatePackageRevisionDraft(mock.Anything, mock.Anything).Return(inner, nil)
+	inner.EXPECT().UpdateResources(mock.Anything, mock.MatchedBy(func(prr *porchapi.PackageRevisionResources) bool {
+		return prr.Spec.Resources["cm.yaml"] == "migrated"
+	}), mock.Anything).Return(nil)
+
+	draft, err := r.UpdatePackageRevision(context.Background(), sd)
+	require.NoError(t, err)
+
+	closed := mockrepo.NewMockPackageRevision(t)
+	closed.EXPECT().Key().Return(sd.Key())
+	closed.EXPECT().GetResources(mock.Anything).Return(prrResources(content), nil)
+	ext.EXPECT().ClosePackageRevisionDraft(mock.Anything, inner, 0).Return(closed, nil)
+	store.EXPECT().WriteResourcesAsIfUnchanged(mock.Anything, sd.Key(), content, "", "v1").Return("v2", false, nil)
+
+	_, err = r.ClosePackageRevisionDraft(context.Background(), draft, 0)
+	require.NoError(t, err)
+}
+
 func TestPRRRepository_Delete_StoreOnlyRemovesStoreRowOnly(t *testing.T) {
 	ext := mockrepo.NewMockRepository(t) // no DeletePackageRevision expectation: git must not be touched
 	store := mockprrstore.NewMockPRRStore(t)

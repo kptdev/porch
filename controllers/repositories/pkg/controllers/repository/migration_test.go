@@ -25,12 +25,17 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/kptdev/porch/api/porch/key"
 	porchapi "github.com/kptdev/porch/api/porch/v1alpha1"
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
+	"github.com/kptdev/porch/pkg/prrstore"
 	"github.com/kptdev/porch/pkg/repository"
 	cachetypes "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/cache/types"
+	mockprrstore "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/prrstore"
 	repositorymocks "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/repository"
 )
 
@@ -354,6 +359,7 @@ func TestOrchestrateMigrationAllDBOnlyInvalid(t *testing.T) {
 	assert.Equal(t, 0, result.ValidDBOnlyCount, "no valid DB-only packages")
 	assert.Equal(t, 3, result.SkippedCount, "all 3 DB-only packages skipped")
 	assert.NoError(t, result.DBDiscoveryErr, "no error in orchestration itself")
+	assert.Empty(t, result.DBOnly, "drafts with invalid workspace names are not copied")
 }
 
 // TestOrchestrateMigrationEmptyDiscovered tests with no discovered packages
@@ -410,6 +416,7 @@ func TestOrchestrateMigrationDeduplication(t *testing.T) {
 	assert.Equal(t, 1, result.DiscoveredCount, "discovered count correct")
 	assert.Equal(t, 1, result.ValidDBOnlyCount, "DB-only package was valid (before dedup)")
 	assert.Equal(t, 0, result.SkippedCount, "no skipped packages")
+	assert.Empty(t, result.DBOnly, "a revision also in git is not copied from the DB")
 }
 
 // TestFilterValidDraftsEdgeCases tests edge cases in DB-only package filtering (Draft and Proposed)
@@ -720,9 +727,10 @@ func TestDiscoverDBOnlyPackagesSuccess(t *testing.T) {
 	mockCache := cachetypes.NewMockCache(t)
 	expectedPackages := make([]repository.PackageRevision, 2)
 	mockCache.On("ListPackageRevisions", ctx, mock.MatchedBy(func(f repository.ListPackageRevisionFilter) bool {
-		return len(f.Lifecycles) == 2 &&
+		return len(f.Lifecycles) == 3 &&
 			f.Lifecycles[0] == porchapi.PackageRevisionLifecycleDraft &&
 			f.Lifecycles[1] == porchapi.PackageRevisionLifecycleProposed &&
+			f.Lifecycles[2] == porchapi.PackageRevisionLifecycleDeletionProposed &&
 			f.Key.RKey().Name == "repo" && f.Key.RKey().Namespace == "ns"
 	})).Return(expectedPackages, nil)
 
@@ -875,4 +883,122 @@ func TestHandleSync_V1Alpha2UnavailableIsReportedWithLongRetry(t *testing.T) {
 	require.ErrorIs(t, result.Error, errV1Alpha2Unavailable)
 	require.NotNil(t, result.NextSyncTime)
 	assert.GreaterOrEqual(t, result.NextSyncTime.Sub(before), 10*time.Minute)
+}
+
+func dbOnlyRevision(t *testing.T, pkg string, lifecycle porchapi.PackageRevisionLifecycle, resources map[string]string) (*repositorymocks.MockPackageRevision, key.PackageRevisionKey) {
+	prKey := key.PackageRevisionKey{
+		PkgKey:        key.PackageKey{RepoKey: key.RepositoryKey{Name: "repo", Namespace: "ns"}, Package: pkg},
+		WorkspaceName: "ws1",
+	}
+	pr := repositorymocks.NewMockPackageRevision(t)
+	pr.EXPECT().Key().Return(prKey).Maybe()
+	pr.EXPECT().Lifecycle(mock.Anything).Return(lifecycle)
+	if resources != nil {
+		pr.EXPECT().GetResources(mock.Anything).Return(&porchapi.PackageRevisionResources{
+			Spec: porchapi.PackageRevisionResourcesSpec{Resources: resources},
+		}, nil)
+	}
+	return pr, prKey
+}
+
+func TestSeedPRRStoreCopiesDBOnlyRevisionsAsStoreOnly(t *testing.T) {
+	draft, draftKey := dbOnlyRevision(t, "draft", porchapi.PackageRevisionLifecycleDraft, map[string]string{"Kptfile": "d"})
+	proposed, proposedKey := dbOnlyRevision(t, "proposed", porchapi.PackageRevisionLifecycleProposed, map[string]string{"Kptfile": "p"})
+	stored, storedKey := dbOnlyRevision(t, "stored", porchapi.PackageRevisionLifecycleDraft, map[string]string{"Kptfile": "s"})
+
+	store := mockprrstore.NewMockPRRStore(t)
+	store.EXPECT().WriteResourcesAsIfUnchanged(mock.Anything, draftKey, map[string]string{"Kptfile": "d"}, prrstore.StoreOnlyDraft, "").Return("v1", false, nil)
+	store.EXPECT().WriteResourcesAsIfUnchanged(mock.Anything, proposedKey, map[string]string{"Kptfile": "p"}, prrstore.StoreOnlyProposed, "").Return("v1", false, nil)
+	// Already in the store: the stored content is kept.
+	store.EXPECT().WriteResourcesAsIfUnchanged(mock.Anything, storedKey, map[string]string{"Kptfile": "s"}, prrstore.StoreOnlyDraft, "").Return("", true, nil)
+
+	r := &RepositoryReconciler{PRRStore: store}
+	require.NoError(t, r.seedPRRStore(context.Background(), []repository.PackageRevision{draft, proposed, stored}))
+}
+
+func TestSeedPRRStoreReportsFailuresAfterTryingEveryRevision(t *testing.T) {
+	unreadable, _ := dbOnlyRevision(t, "unreadable", porchapi.PackageRevisionLifecycleDraft, nil)
+	unreadable.EXPECT().GetResources(mock.Anything).Return(nil, fmt.Errorf("db read failed"))
+	unwritable, unwritableKey := dbOnlyRevision(t, "unwritable", porchapi.PackageRevisionLifecycleDraft, map[string]string{"Kptfile": "u"})
+	ok, okKey := dbOnlyRevision(t, "ok", porchapi.PackageRevisionLifecycleProposed, map[string]string{"Kptfile": "o"})
+
+	store := mockprrstore.NewMockPRRStore(t)
+	store.EXPECT().WriteResourcesAsIfUnchanged(mock.Anything, unwritableKey, mock.Anything, prrstore.StoreOnlyDraft, "").Return("", false, fmt.Errorf("pool exhausted"))
+	store.EXPECT().WriteResourcesAsIfUnchanged(mock.Anything, okKey, mock.Anything, prrstore.StoreOnlyProposed, "").Return("v1", false, nil)
+
+	r := &RepositoryReconciler{PRRStore: store}
+	err := r.seedPRRStore(context.Background(), []repository.PackageRevision{unreadable, unwritable, ok})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "db read failed")
+	assert.Contains(t, err.Error(), "pool exhausted")
+}
+
+func TestSeedPRRStoreWithoutStore(t *testing.T) {
+	r := &RepositoryReconciler{}
+	assert.NoError(t, r.seedPRRStore(context.Background(), nil), "nothing to copy needs no store")
+
+	draft, _ := dbOnlyRevision(t, "draft", porchapi.PackageRevisionLifecycleDraft, nil)
+	draft.EXPECT().Lifecycle(mock.Anything).Unset()
+	assert.Error(t, r.seedPRRStore(context.Background(), []repository.PackageRevision{draft}))
+}
+
+// syncV1Alpha2MigrationWithStoreWrite runs a migration sync for one DB-only draft whose
+// PRRStore write returns writeErr, and reports whether the CRD sync ran.
+func syncV1Alpha2MigrationWithStoreWrite(t *testing.T, writeErr error) bool {
+	ctx := context.Background()
+	draft, draftKey := dbOnlyRevision(t, "draft", porchapi.PackageRevisionLifecycleDraft, map[string]string{"Kptfile": "d"})
+	mockCache := cachetypes.NewMockCache(t)
+	mockCache.EXPECT().ListPackageRevisions(ctx, mock.Anything).Return([]repository.PackageRevision{draft}, nil)
+
+	store := mockprrstore.NewMockPRRStore(t)
+	store.EXPECT().WriteResourcesAsIfUnchanged(mock.Anything, draftKey, mock.Anything, prrstore.StoreOnlyDraft, "").Return("v1", false, writeErr)
+
+	synced := false
+	c := fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			synced = true
+			return fmt.Errorf("stop after the sync started")
+		},
+	}).Build()
+
+	r := &RepositoryReconciler{Client: c, Cache: mockCache, PRRStore: store}
+	r.syncV1Alpha2Migration(ctx, migrationTestRepo(), nil)
+	return synced
+}
+
+// A CRD must never point at content the PRRStore does not hold, and a failed round must
+// not run the stale-CRD cleanup either; the next sync retries.
+func TestSyncV1Alpha2MigrationAbortsWhenCopyFails(t *testing.T) {
+	assert.False(t, syncV1Alpha2MigrationWithStoreWrite(t, fmt.Errorf("pool exhausted")), "no CRD sync after a failed copy")
+	assert.True(t, syncV1Alpha2MigrationWithStoreWrite(t, nil), "CRDs are synced once the copy succeeds")
+}
+
+// DeletionProposed is held only in the v1alpha1 DB; git lists the revision as Published.
+func TestApplyDeletionProposedMarksGitRevision(t *testing.T) {
+	ctx := context.Background()
+	gitDoomed, doomedKey := dbOnlyRevision(t, "doomed", porchapi.PackageRevisionLifecyclePublished, nil)
+	gitKept, _ := dbOnlyRevision(t, "kept", porchapi.PackageRevisionLifecyclePublished, nil)
+	dbDoomed := repositorymocks.NewMockPackageRevision(t)
+	dbDoomed.EXPECT().Key().Return(doomedKey)
+	dbDoomed.EXPECT().Lifecycle(mock.Anything).Return(porchapi.PackageRevisionLifecycleDeletionProposed)
+	dbDraft, _ := dbOnlyRevision(t, "draft", porchapi.PackageRevisionLifecycleDraft, nil)
+
+	discovered, dbOnly := applyDeletionProposed(ctx,
+		[]repository.PackageRevision{gitDoomed, gitKept}, []repository.PackageRevision{dbDoomed, dbDraft})
+
+	require.Len(t, discovered, 2)
+	assert.Equal(t, porchapi.PackageRevisionLifecycleDeletionProposed, discovered[0].Lifecycle(ctx))
+	assert.Equal(t, doomedKey, discovered[0].Key(), "everything but the lifecycle comes from git")
+	assert.Equal(t, porchapi.PackageRevisionLifecyclePublished, discovered[1].Lifecycle(ctx))
+	assert.Equal(t, []repository.PackageRevision{dbDraft}, dbOnly, "DeletionProposed revisions are not copied to the PRRStore")
+}
+
+func TestApplyDeletionProposedWithoutGitCounterpartIsDropped(t *testing.T) {
+	ctx := context.Background()
+	dbDoomed, _ := dbOnlyRevision(t, "doomed", porchapi.PackageRevisionLifecycleDeletionProposed, nil)
+
+	discovered, dbOnly := applyDeletionProposed(ctx, nil, []repository.PackageRevision{dbDoomed})
+
+	assert.Empty(t, discovered)
+	assert.Empty(t, dbOnly)
 }

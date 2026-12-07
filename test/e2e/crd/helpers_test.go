@@ -31,6 +31,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/onsi/gomega/types"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -730,6 +731,23 @@ func listGiteaRefs(repoName, refType string) []string {
 		names[i] = r.Name
 	}
 	return names
+}
+
+// controllersPushDraftsToGit reports the porch-controllers push-drafts-to-git setting.
+// ok is false when the controllers do not run in-cluster, so the setting is unknown.
+func controllersPushDraftsToGit(ctx context.Context) (enabled, ok bool) {
+	deploy := &appsv1.Deployment{}
+	if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: "porch-system", Name: "porch-controllers"}, deploy); err != nil {
+		return false, false
+	}
+	for _, c := range deploy.Spec.Template.Spec.Containers {
+		for _, arg := range c.Args {
+			if v, found := strings.CutPrefix(arg, "--repositories.push-drafts-to-git="); found {
+				return v == "true", true
+			}
+		}
+	}
+	return false, true
 }
 
 // branchExistsWithin polls gitea for a branch containing substr, returning true

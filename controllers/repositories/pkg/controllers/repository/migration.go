@@ -26,6 +26,7 @@ import (
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
 	cachetypes "github.com/kptdev/porch/pkg/cache/types"
 	"github.com/kptdev/porch/pkg/externalrepo"
+	"github.com/kptdev/porch/pkg/prrstore"
 	"github.com/kptdev/porch/pkg/repository"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -38,8 +39,9 @@ func isValidWorkspaceName(name string) bool {
 	return len(validation.IsDNS1123Label(name)) == 0
 }
 
-// discoverDBOnlyPackages reads Draft/Proposed packages for this repo from the v1alpha1 DB
-// directly: a migration repo's prrbackend handle lists only git and PRRStore content.
+// discoverDBOnlyPackages reads the revisions whose state only the v1alpha1 DB holds:
+// Draft/Proposed content, and DeletionProposed, which is never written to git. A migration
+// repo's prrbackend handle lists only git and PRRStore content.
 func (r *RepositoryReconciler) discoverDBOnlyPackages(ctx context.Context, repo *configapi.Repository) ([]repository.PackageRevision, error) {
 	repoKey, err := externalrepo.RepositoryKey(repo)
 	if err != nil {
@@ -50,9 +52,47 @@ func (r *RepositoryReconciler) discoverDBOnlyPackages(ctx context.Context, repo 
 		Lifecycles: []porchapi.PackageRevisionLifecycle{
 			porchapi.PackageRevisionLifecycleDraft,
 			porchapi.PackageRevisionLifecycleProposed,
+			porchapi.PackageRevisionLifecycleDeletionProposed,
 		},
 	}
 	return r.Cache.ListPackageRevisions(ctx, filter)
+}
+
+// withLifecycle overrides the lifecycle of a revision; everything else comes from the wrapped one.
+type withLifecycle struct {
+	repository.PackageRevision
+	lifecycle porchapi.PackageRevisionLifecycle
+}
+
+func (w withLifecycle) Lifecycle(context.Context) porchapi.PackageRevisionLifecycle {
+	return w.lifecycle
+}
+
+// applyDeletionProposed separates DeletionProposed revisions from the DB-only list and marks
+// their git counterparts DeletionProposed: git only holds them as Published. One without a
+// git counterpart is dropped, as there is no content to migrate.
+func applyDeletionProposed(ctx context.Context, discovered, dbOnly []repository.PackageRevision) ([]repository.PackageRevision, []repository.PackageRevision) {
+	proposedForDeletion := make(map[string]bool)
+	var rest []repository.PackageRevision
+	for _, pr := range dbOnly {
+		if pr.Lifecycle(ctx) == porchapi.PackageRevisionLifecycleDeletionProposed {
+			proposedForDeletion[pr.Key().K8SName()] = true
+			continue
+		}
+		rest = append(rest, pr)
+	}
+	if len(proposedForDeletion) == 0 {
+		return discovered, rest
+	}
+
+	marked := make([]repository.PackageRevision, len(discovered))
+	for i, pr := range discovered {
+		marked[i] = pr
+		if proposedForDeletion[pr.Key().K8SName()] && pr.Lifecycle(ctx) == porchapi.PackageRevisionLifecyclePublished {
+			marked[i] = withLifecycle{PackageRevision: pr, lifecycle: porchapi.PackageRevisionLifecycleDeletionProposed}
+		}
+	}
+	return marked, rest
 }
 
 // combinePackages merges discovered and DB-only packages, deduplicating by PackageRevisionKey.
@@ -78,8 +118,11 @@ type MigrationOrchestrationResult struct {
 	AllPackageRevisions []repository.PackageRevision
 	DiscoveredCount     int
 	ValidDBOnlyCount    int
-	SkippedCount        int
-	DBDiscoveryErr      error
+	// DBOnly are the DB-only revisions not also found in git; their content must be
+	// copied into the PRRStore before their CRDs are created.
+	DBOnly         []repository.PackageRevision
+	SkippedCount   int
+	DBDiscoveryErr error
 }
 
 // orchestrateMigration handles migration logic without side effects (pure function).
@@ -106,6 +149,7 @@ func orchestrateMigration(discoveredPkgRevs, dbOnlyPkgRevs []repository.PackageR
 	allPkgRevs := combinePackages(validDiscovered, validDBOnly)
 
 	result.AllPackageRevisions = allPkgRevs
+	result.DBOnly = allPkgRevs[len(validDiscovered):]
 	result.ValidDBOnlyCount = len(validDBOnly)
 	result.SkippedCount = discoveredSkipped + dbSkipped
 
@@ -133,6 +177,9 @@ func (r *RepositoryReconciler) syncV1Alpha2Migration(ctx context.Context, repo *
 	log := log.FromContext(ctx)
 
 	dbOnlyPkgRevs, err := r.discoverDBOnlyPackages(ctx, repo)
+	if err == nil {
+		discoveredPkgRevs, dbOnlyPkgRevs = applyDeletionProposed(ctx, discoveredPkgRevs, dbOnlyPkgRevs)
+	}
 	result := orchestrateMigration(discoveredPkgRevs, dbOnlyPkgRevs, err)
 
 	if result.DBDiscoveryErr != nil {
@@ -144,9 +191,62 @@ func (r *RepositoryReconciler) syncV1Alpha2Migration(ctx context.Context, repo *
 			"repo", repo.Name, "skippedCount", result.SkippedCount)
 	}
 
+	// The PRRRepository serves only git and PRRStore content, so without this copy the CRDs
+	// of DB-only revisions would have no content. A failure aborts this round; the next
+	// sync retries, and revisions already copied are kept.
+	if err := r.seedPRRStore(ctx, result.DBOnly); err != nil {
+		log.Error(err, "Aborting v1alpha2 migration: copying DB-only revisions to the PRRStore failed", "repo", repo.Name)
+		return
+	}
+
 	if err := r.syncPackageRevisions(ctx, repo, result.AllPackageRevisions); err != nil {
 		log.Error(err, "Failed to sync v1alpha2 PackageRevisions during migration", "repo", repo.Name)
 	}
+}
+
+// seedPRRStore copies DB-only Draft/Proposed revisions into the PRRStore as store-only
+// revisions. A revision the store already holds is left alone.
+func (r *RepositoryReconciler) seedPRRStore(ctx context.Context, revs []repository.PackageRevision) error {
+	if len(revs) == 0 {
+		return nil
+	}
+	if r.PRRStore == nil {
+		return errors.New("PRRStore is not configured")
+	}
+	log := log.FromContext(ctx)
+
+	var errs []error
+	for _, pr := range revs {
+		var marker string
+		switch pr.Lifecycle(ctx) {
+		case porchapi.PackageRevisionLifecycleDraft:
+			marker = prrstore.StoreOnlyDraft
+		case porchapi.PackageRevisionLifecycleProposed:
+			marker = prrstore.StoreOnlyProposed
+		default:
+			continue
+		}
+		prr, err := pr.GetResources(ctx)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("read resources of %s: %w", pr.Key(), err))
+			continue
+		}
+		var resources map[string]string
+		if prr != nil {
+			resources = prr.Spec.Resources
+		}
+		_, conflict, err := r.PRRStore.WriteResourcesAsIfUnchanged(ctx, pr.Key(), resources, marker, "")
+		if err != nil {
+			errs = append(errs, fmt.Errorf("write %s to PRRStore: %w", pr.Key(), err))
+			continue
+		}
+		if conflict {
+			log.V(5).Info("DB-only revision already in PRRStore; keeping stored content", "packageRevision", pr.Key().K8SName())
+			continue
+		}
+		log.V(3).Info("Copied DB-only revision to PRRStore", "packageRevision", pr.Key().K8SName(), "lifecycle", marker)
+	}
+	return errors.Join(errs...)
 }
 
 // errV1Alpha2Unavailable marks a repository annotated for v1alpha2 that this controller
