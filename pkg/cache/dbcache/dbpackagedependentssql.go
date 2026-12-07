@@ -257,10 +257,11 @@ func readBatchKptfiles(ctx context.Context, tx *sql.Tx, batch []dependents.Key) 
 	}
 
 	rows, err := tx.QueryContext(ctx, `
-		SELECT r.k8s_name_space, r.k8s_name, r.resource_key, r.resource_value
+		SELECT r.k8s_name_space, r.k8s_name, r.resource_key, COALESCE(b.value, '')
 		FROM resources r
-		JOIN UNNEST($1::text[], $2::text[]) AS b(ns, name)
-		  ON r.k8s_name_space = b.ns AND r.k8s_name = b.name
+		JOIN UNNEST($1::text[], $2::text[]) AS batch(ns, name)
+		  ON r.k8s_name_space = batch.ns AND r.k8s_name = batch.name
+		LEFT JOIN `+resourceBlobJoinOn+`
 		WHERE `+kptfileResourceFilter, namespaces, names)
 	if err != nil {
 		return nil, err
