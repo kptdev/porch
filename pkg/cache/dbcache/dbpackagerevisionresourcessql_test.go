@@ -21,14 +21,13 @@ import (
 	"fmt"
 	"maps"
 	"strings"
-	"testing"
 	"time"
 
 	"github.com/kptdev/porch/api/porch/key"
 	cachetypes "github.com/kptdev/porch/pkg/cache/types"
+	"github.com/kptdev/porch/pkg/resourceblobs"
 	"github.com/kptdev/porch/pkg/util/selector"
 	mockcachetypes "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/cache/types"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 )
 
@@ -372,7 +371,7 @@ func (t *DbTestSuite) countMappings(content string) int {
 	t.T().Helper()
 	var n int
 	t.Require().NoError(GetDB().db.QueryRow(t.Context(),
-		`SELECT count(*) FROM resources WHERE content_hash=$1`, resourceContentHash(content)).Scan(&n))
+		`SELECT count(*) FROM resources WHERE content_hash=$1`, resourceblobs.Hash(content)).Scan(&n))
 	return n
 }
 
@@ -445,45 +444,6 @@ func (t *DbTestSuite) TestResourcesWriteRefreshesRevisionOnUnchangedFiles() {
 	t.Equal(0, wrong)
 }
 
-func TestPlanResourceWrite(t *testing.T) {
-	existing := map[string][]byte{
-		"same.yaml":    resourceContentHash("same"),
-		"changed.yaml": resourceContentHash("old"),
-		"gone.yaml":    resourceContentHash("gone"),
-	}
-	desired := map[string]string{
-		"same.yaml":    "same",
-		"changed.yaml": "new",
-		"added.yaml":   "shared",
-		"copy.yaml":    "shared",
-	}
-
-	plan := planResourceWrite(existing, desired)
-
-	assert.ElementsMatch(t, []string{"changed.yaml", "added.yaml", "copy.yaml"}, plan.changedKeys)
-	assert.Equal(t, []string{"gone.yaml"}, plan.removedKeys)
-
-	// changedHashes line up with changedKeys.
-	for i, k := range plan.changedKeys {
-		assert.Equal(t, resourceContentHash(desired[k]), plan.changedHashes[i], k)
-	}
-
-	// Two files with the same content need one blob; unchanged content needs none.
-	assert.Equal(t, map[string]string{
-		string(resourceContentHash("new")):    "new",
-		string(resourceContentHash("shared")): "shared",
-	}, plan.blobs)
-}
-
-func TestPlanResourceWriteNothingChanged(t *testing.T) {
-	existing := map[string][]byte{"a.yaml": resourceContentHash("a")}
-	plan := planResourceWrite(existing, map[string]string{"a.yaml": "a"})
-
-	assert.Empty(t, plan.changedKeys)
-	assert.Empty(t, plan.blobs)
-	assert.Empty(t, plan.removedKeys)
-}
-
 type failingBeginTxSQL struct {
 	dbSQLInterface
 }
@@ -531,7 +491,7 @@ func (t *DbTestSuite) breakResourceContent(pr dbPackageRevision, resourceKey str
 	t.T().Helper()
 	res, err := GetDB().db.Exec(t.Context(),
 		`UPDATE resources SET content_hash = $4 WHERE k8s_name_space=$1 AND k8s_name=$2 AND resource_key=$3`,
-		pr.Key().K8SNS(), pr.Key().K8SName(), resourceKey, resourceContentHash("dedup content that was never stored"))
+		pr.Key().K8SNS(), pr.Key().K8SName(), resourceKey, resourceblobs.Hash("dedup content that was never stored"))
 	t.Require().NoError(err)
 	n, err := res.RowsAffected()
 	t.Require().NoError(err)
@@ -544,20 +504,20 @@ func (t *DbTestSuite) TestResourcesReadReportsMissingContent() {
 	t.breakResourceContent(pr, helloResourceFile)
 
 	_, err := pkgRevResourcesReadFromDB(t.Context(), pr.Key(), selector.AllFiles)
-	t.Require().ErrorIs(err, ErrResourceContentMissing, "native read of all files")
+	t.Require().ErrorIs(err, resourceblobs.ErrContentMissing, "native read of all files")
 	t.ErrorContains(err, helloResourceFile)
 
 	_, err = pkgRevResourcesReadFromDB(t.Context(), pr.Key(), selector.PRRGet{FilePaths: []string{helloResourceFile}})
-	t.Require().ErrorIs(err, ErrResourceContentMissing, "native read of the broken file")
+	t.Require().ErrorIs(err, resourceblobs.ErrContentMissing, "native read of the broken file")
 
 	_, _, err = pkgRevResourceReadFromDB(t.Context(), pr.Key(), helloResourceFile)
-	t.Require().ErrorIs(err, ErrResourceContentMissing, "single-file read")
+	t.Require().ErrorIs(err, resourceblobs.ErrContentMissing, "single-file read")
 
 	origDB := GetDB().db
 	GetDB().db = &forceStdlibResourceQuerySQL{dbSQLInterface: origDB}
 	_, err = pkgRevResourcesReadFromDB(t.Context(), pr.Key(), selector.AllFiles)
 	GetDB().db = origDB
-	t.Require().ErrorIs(err, ErrResourceContentMissing, "stdlib fallback read")
+	t.Require().ErrorIs(err, resourceblobs.ErrContentMissing, "stdlib fallback read")
 
 	// Files whose content is stored, and path-only reads, are unaffected.
 	got, err := pkgRevResourcesReadFromDB(t.Context(), pr.Key(), selector.PRRGet{FilePaths: []string{goodbyeResourceFile}})
@@ -607,7 +567,7 @@ func (t *DbTestSuite) TestResourcesWriteSplitsLargePackagesIntoSeveralStatements
 
 	files := make(map[string]string)
 	filler := strings.Repeat("z", 5000) // 1,300 files of ~5 KB: over both the row and the 4 MiB limits
-	for i := 0; i < resourceInsertMaxRows+300; i++ {
+	for i := 0; i < resourceblobs.InsertMaxRows+300; i++ {
 		files[fmt.Sprintf("dir/file-%04d.yaml", i)] = fmt.Sprintf("file %d\n%s", i, filler)
 	}
 	pr.resources = files
@@ -670,7 +630,7 @@ func (t *DbTestSuite) TestResourcesWriteIsBoundedInTime() {
 	defer t.deleteTestRepo(pr.Key().RKey())
 
 	saved := resourceBlobTimings
-	resourceBlobTimings = resourceBlobSweepTimings{interval: time.Minute, grace: 400 * time.Millisecond}
+	resourceBlobTimings = resourceblobs.Timings{Interval: time.Minute, Grace: 400 * time.Millisecond}
 	defer func() { resourceBlobTimings = saved }()
 
 	holder, err := GetDB().db.BeginTx(t.Context(), nil)
@@ -697,7 +657,7 @@ func (t *DbTestSuite) TestResourceWriteToDBWaitsForTheRevisionLockAndIsBounded()
 	defer t.deleteTestRepo(pr.Key().RKey())
 
 	saved := resourceBlobTimings
-	resourceBlobTimings = resourceBlobSweepTimings{interval: time.Minute, grace: 400 * time.Millisecond}
+	resourceBlobTimings = resourceblobs.Timings{Interval: time.Minute, Grace: 400 * time.Millisecond}
 	defer func() { resourceBlobTimings = saved }()
 
 	holder, err := GetDB().db.BeginTx(t.Context(), nil)

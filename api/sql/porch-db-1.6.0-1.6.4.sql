@@ -77,12 +77,13 @@ ANALYZE resource_blobs;
 
 -- v1alpha2 PackageRevisionResources content store.
 -- Coexists with legacy `resources` table (v1alpha1). No breaking changes.
+-- Maps each file to its content in resource_blobs, shared with `resources`.
 
 CREATE TABLE IF NOT EXISTS package_revision_resources (
     k8s_name_space TEXT NOT NULL CHECK (k8s_name_space != ''),
     k8s_name       TEXT NOT NULL CHECK (k8s_name != ''),
     resource_key   TEXT NOT NULL CHECK (resource_key != ''),
-    resource_value TEXT NOT NULL,
+    content_hash   BYTEA NOT NULL,
     PRIMARY KEY (k8s_name_space, k8s_name, resource_key)
 );
 
@@ -101,6 +102,9 @@ CREATE TABLE IF NOT EXISTS prr_resource_versions (
 
 CREATE INDEX IF NOT EXISTS idx_prr_resources_lookup 
     ON package_revision_resources (k8s_name_space, k8s_name);
+
+CREATE INDEX IF NOT EXISTS idx_prr_resources_content_hash
+    ON package_revision_resources (content_hash);
 
 CREATE INDEX IF NOT EXISTS idx_prr_resource_versions_namespace
     ON prr_resource_versions (k8s_name_space);

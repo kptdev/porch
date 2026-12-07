@@ -15,25 +15,21 @@
 package dbcache
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"errors"
-	"sort"
-	"strings"
 	"sync/atomic"
-	"testing"
 	"time"
 
+	"github.com/kptdev/porch/pkg/resourceblobs"
 	"github.com/kptdev/porch/pkg/util/selector"
-	"github.com/stretchr/testify/assert"
 )
 
 func (t *DbTestSuite) countBlobs(content string) int {
 	t.T().Helper()
 	var n int
 	t.Require().NoError(GetDB().db.QueryRow(t.Context(),
-		`SELECT count(*) FROM resource_blobs WHERE content_hash=$1`, resourceContentHash(content)).Scan(&n))
+		`SELECT count(*) FROM resource_blobs WHERE content_hash=$1`, resourceblobs.Hash(content)).Scan(&n))
 	return n
 }
 
@@ -44,14 +40,14 @@ func (t *DbTestSuite) TestResourceBlobSweepRemovesOnlyOldUnreferencedBlobs() {
 	insert := func(content, age string) {
 		_, err := GetDB().db.Exec(t.Context(),
 			`INSERT INTO resource_blobs (content_hash, value, created) VALUES ($1, $2, now() - $3::interval)`,
-			resourceContentHash(content), content, age)
+			resourceblobs.Hash(content), content, age)
 		t.Require().NoError(err)
 	}
 	insert("dedup-sweep old orphan", "1 hour")
 	insert("dedup-sweep young orphan", "1 minute")
 	// Make a blob that is old but still referenced by backdating one that the fixture uses.
 	_, err := GetDB().db.Exec(t.Context(),
-		`UPDATE resource_blobs SET created = now() - interval '1 hour' WHERE content_hash=$1`, resourceContentHash(helloResourceContent))
+		`UPDATE resource_blobs SET created = now() - interval '1 hour' WHERE content_hash=$1`, resourceblobs.Hash(helloResourceContent))
 	t.Require().NoError(err)
 
 	removed, err := pkgRevResourceBlobsSweep(t.Context())
@@ -74,7 +70,7 @@ func (t *DbTestSuite) TestResourceBlobIsRefreshedWhenAnOldBlobIsReused() {
 	const orphan = "dedup-touch old orphan"
 	_, err := GetDB().db.Exec(t.Context(),
 		`INSERT INTO resource_blobs (content_hash, value, created) VALUES ($1, $2, now() - interval '1 hour')`,
-		resourceContentHash(orphan), orphan)
+		resourceblobs.Hash(orphan), orphan)
 	t.Require().NoError(err)
 
 	// A write that reuses the old orphan must refresh it, so a sweep that follows cannot remove it.
@@ -120,10 +116,10 @@ func (t *DbTestSuite) TestResourceBlobSweepKeepsBlobsReferencedByAnyReferrer() {
 	for _, content := range []string{kept, dropped} {
 		_, err := GetDB().db.Exec(t.Context(),
 			`INSERT INTO resource_blobs (content_hash, value, created) VALUES ($1, $2, now() - interval '1 hour')`,
-			resourceContentHash(content), content)
+			resourceblobs.Hash(content), content)
 		t.Require().NoError(err)
 	}
-	_, err = GetDB().db.Exec(t.Context(), `INSERT INTO sweep_test_referrer (content_hash) VALUES ($1)`, resourceContentHash(kept))
+	_, err = GetDB().db.Exec(t.Context(), `INSERT INTO sweep_test_referrer (content_hash) VALUES ($1)`, resourceblobs.Hash(kept))
 	t.Require().NoError(err)
 
 	saved := resourceBlobReferrers
@@ -137,23 +133,54 @@ func (t *DbTestSuite) TestResourceBlobSweepKeepsBlobsReferencedByAnyReferrer() {
 	t.Equal(0, t.countBlobs(dropped), "blob referenced by no table is removed")
 }
 
-func TestSortedResourceBlobs(t *testing.T) {
-	blobs := map[string]string{}
-	for _, v := range []string{"a", "b", "c", "d", "e"} {
-		blobs[string(resourceContentHash(v))] = v
+// v1alpha1 and v1alpha2 revisions share blobs; deleting one side must not take content from the other.
+func (t *DbTestSuite) TestResourceBlobSharedWithPRRStoreOutlivesV1alpha1Revision() {
+	pr := t.createResourcesFixture("dedup-shared-ns", "dedup-shared-repo", "dedup-shared-pkg", "dedup-shared-ws")
+	const shared = "dedup-shared content"
+	pr.resources = map[string]string{helloResourceFile: shared}
+	t.Require().NoError(pkgRevResourcesWriteToDB(t.Context(), &pr))
+
+	_, err := GetDB().db.Exec(t.Context(),
+		`INSERT INTO package_revision_resources (k8s_name_space, k8s_name, resource_key, content_hash) VALUES ($1, $2, $3, $4)`,
+		"dedup-shared-ns", "dedup-shared-prr", helloResourceFile, resourceblobs.Hash(shared))
+	t.Require().NoError(err)
+	deletePRRRow := func() {
+		_, err := GetDB().db.Exec(t.Context(), `DELETE FROM package_revision_resources WHERE k8s_name_space = $1`, "dedup-shared-ns")
+		t.Require().NoError(err)
+	}
+	defer deletePRRRow()
+	backdate := func() {
+		_, err := GetDB().db.Exec(t.Context(),
+			`UPDATE resource_blobs SET created = now() - interval '1 hour' WHERE content_hash = $1`, resourceblobs.Hash(shared))
+		t.Require().NoError(err)
 	}
 
-	hashes, values := sortedResourceBlobs(blobs)
+	t.deleteTestRepo(pr.Key().RKey())
+	backdate()
+	_, err = pkgRevResourceBlobsSweep(t.Context())
+	t.Require().NoError(err)
+	t.Equal(1, t.countBlobs(shared), "blob still used by PRRStore is kept")
 
-	assert.Len(t, hashes, len(blobs))
-	assert.True(t, sort.SliceIsSorted(hashes, func(i, j int) bool { return bytes.Compare(hashes[i], hashes[j]) < 0 }))
-	for i, h := range hashes {
-		assert.Equal(t, resourceContentHash(values[i]), h, "values line up with hashes")
-	}
+	deletePRRRow()
+	_, err = pkgRevResourceBlobsSweep(t.Context())
+	t.Require().NoError(err)
+	t.Equal(0, t.countBlobs(shared), "blob is removed once nothing references it")
+}
 
-	emptyHashes, emptyValues := sortedResourceBlobs(nil)
-	assert.Empty(t, emptyHashes)
-	assert.Empty(t, emptyValues)
+func (t *DbTestSuite) TestResourceBlobSweepSkipsMissingReferrerTables() {
+	const orphan = "dedup-missing-referrer orphan"
+	_, err := GetDB().db.Exec(t.Context(),
+		`INSERT INTO resource_blobs (content_hash, value, created) VALUES ($1, $2, now() - interval '1 hour')`,
+		resourceblobs.Hash(orphan), orphan)
+	t.Require().NoError(err)
+
+	saved := resourceBlobReferrers
+	resourceBlobReferrers = append(append([]string{}, saved...), "sweep_test_absent_table")
+	defer func() { resourceBlobReferrers = saved }()
+
+	_, err = pkgRevResourceBlobsSweep(t.Context())
+	t.Require().NoError(err)
+	t.Equal(0, t.countBlobs(orphan))
 }
 
 type failingExecSQL struct {
@@ -183,12 +210,12 @@ func (t *DbTestSuite) countBlobsWithPrefix(prefix string) int {
 
 func (t *DbTestSuite) TestResourceBlobSweepDeletesInBatchesUntilDone() {
 	const prefix = "dedup-batch orphan "
-	t.insertOldOrphanBlobs(prefix, resourceBlobSweepBatch+5)
+	t.insertOldOrphanBlobs(prefix, resourceblobs.SweepBatch+5)
 
 	removed, err := pkgRevResourceBlobsSweep(t.Context())
 	t.Require().NoError(err)
 
-	t.GreaterOrEqual(removed, int64(resourceBlobSweepBatch+5), "the sweep keeps going after a full batch")
+	t.GreaterOrEqual(removed, int64(resourceblobs.SweepBatch+5), "the sweep keeps going after a full batch")
 	t.Equal(0, t.countBlobsWithPrefix(prefix))
 }
 
@@ -231,7 +258,7 @@ func (t *DbTestSuite) TestResourceBlobSweeperRunsUntilCancelled() {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() {
-		runResourceBlobSweeper(ctx, 10*time.Millisecond)
+		runResourceBlobSweeper(ctx, 100*time.Millisecond)
 		close(done)
 	}()
 	stop := func() {
@@ -253,57 +280,13 @@ func (t *DbTestSuite) TestResourceBlobSweeperRunsUntilCancelled() {
 		"the sweeper removes old orphans once sweeps succeed again")
 }
 
-func TestResourceBlobSweepTimingsFromEnv(t *testing.T) {
-	defaults := resourceBlobSweepTimings{interval: defaultResourceBlobSweepInterval, grace: defaultResourceBlobSweepGrace}
-
-	for name, tc := range map[string]struct {
-		vars map[string]string
-		want resourceBlobSweepTimings
-	}{
-		"unset uses defaults": {vars: nil, want: defaults},
-		"empty uses defaults": {vars: map[string]string{envResourceBlobSweepInterval: "", envResourceBlobSweepGrace: ""}, want: defaults},
-		"valid overrides": {
-			vars: map[string]string{envResourceBlobSweepInterval: "5s", envResourceBlobSweepGrace: "20s"},
-			want: resourceBlobSweepTimings{interval: 5 * time.Second, grace: 20 * time.Second},
-		},
-		"malformed falls back per value": {
-			vars: map[string]string{envResourceBlobSweepInterval: "soon", envResourceBlobSweepGrace: "20s"},
-			want: resourceBlobSweepTimings{interval: defaultResourceBlobSweepInterval, grace: 20 * time.Second},
-		},
-		"too small grace cannot weaken the safety margin": {
-			vars: map[string]string{envResourceBlobSweepGrace: "1s"},
-			want: defaults,
-		},
-		"too small interval falls back": {
-			vars: map[string]string{envResourceBlobSweepInterval: "10ms"},
-			want: defaults,
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			// An empty value is treated as unset, and t.Setenv restores the original after the subtest.
-			t.Setenv(envResourceBlobSweepInterval, "")
-			t.Setenv(envResourceBlobSweepGrace, "")
-			for k, v := range tc.vars {
-				t.Setenv(k, v)
-			}
-			assert.Equal(t, tc.want, resourceBlobSweepTimingsFromEnv())
-		})
-	}
-}
-
-func TestResourceBlobTouchAfterLeavesWritersHalfTheGrace(t *testing.T) {
-	timings := resourceBlobSweepTimings{interval: time.Minute, grace: 20 * time.Second}
-	assert.Equal(t, 10*time.Second, timings.touchAfter())
-	assert.Less(t, timings.touchAfter(), timings.grace)
-}
-
 // The 1.6.0-1.6.4 migration hashes existing content in SQL, and the write path hashes new content in Go. If the two
 // disagreed, migrated content would be stored under keys that new writes never find, and dedup would silently stop.
 func (t *DbTestSuite) TestResourceContentHashMatchesSQLHash() {
 	for _, value := range []string{"", "Hello", "line one\nline two\n", "unicode: ünïcödé ✓ 日本語", "trailing space "} {
 		var sqlHash []byte
 		t.Require().NoError(GetDB().db.QueryRow(t.Context(), `SELECT sha256(convert_to($1, 'UTF8'))`, value).Scan(&sqlHash))
-		t.Equal(sqlHash, resourceContentHash(value), "value %q", value)
+		t.Equal(sqlHash, resourceblobs.Hash(value), "value %q", value)
 	}
 }
 
@@ -350,33 +333,4 @@ func (t *DbTestSuite) TestResourceBlobSweepRoundIsBoundedByTimeout() {
 	start := time.Now()
 	sweepResourceBlobsOnce(t.Context(), 100*time.Millisecond)
 	t.Less(time.Since(start), 5*time.Second, "a hung sweep statement is cancelled at the round's deadline")
-}
-
-func TestResourceBlobChunks(t *testing.T) {
-	big := strings.Repeat("x", resourceInsertMaxValueBytes/2+1)
-
-	for name, tc := range map[string]struct {
-		values []string
-		want   [][2]int
-	}{
-		"empty":            {values: nil, want: nil},
-		"one small":        {values: []string{"a"}, want: [][2]int{{0, 1}}},
-		"all fit":          {values: []string{"a", "b", "c"}, want: [][2]int{{0, 3}}},
-		"split by bytes":   {values: []string{big, big, "a"}, want: [][2]int{{0, 1}, {1, 3}}},
-		"oversize alone":   {values: []string{"a", strings.Repeat("y", resourceInsertMaxValueBytes+1), "b"}, want: [][2]int{{0, 1}, {1, 2}, {2, 3}}},
-		"oversize first":   {values: []string{strings.Repeat("y", resourceInsertMaxValueBytes+1), "b"}, want: [][2]int{{0, 1}, {1, 2}}},
-		"split by rows":    {values: make([]string, resourceInsertMaxRows+1), want: [][2]int{{0, resourceInsertMaxRows}, {resourceInsertMaxRows, resourceInsertMaxRows + 1}}},
-		"exactly one full": {values: make([]string, resourceInsertMaxRows), want: [][2]int{{0, resourceInsertMaxRows}}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, tc.want, resourceBlobChunks(tc.values))
-		})
-	}
-}
-
-func TestResourceBlobWriteBoundStaysInsideTheSafeWindow(t *testing.T) {
-	for _, grace := range []time.Duration{minResourceBlobSweepGrace, defaultResourceBlobSweepGrace} {
-		timings := resourceBlobSweepTimings{interval: time.Minute, grace: grace}
-		assert.Less(t, timings.maxWriteDuration(), timings.grace-timings.touchAfter(), "grace %v", grace)
-	}
 }
