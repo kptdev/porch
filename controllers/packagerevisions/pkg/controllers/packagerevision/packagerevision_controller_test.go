@@ -4226,7 +4226,7 @@ func TestReconcileLifecycleStatusWriteFailureRequeues(t *testing.T) {
 			current.EXPECT().Lifecycle(mock.Anything).Return(tt.current)
 			setupMockContentDefaults(current)
 
-			mockCache := mockrepository.NewMockContentCache(t)
+			mockCache := mockrepository.NewMockPackageContentAccess(t)
 			mockCache.EXPECT().GetPackageContent(mock.Anything, mock.Anything, "my-pkg", "ws-1").Return(current, nil)
 			if tt.current != string(tt.desired) {
 				updated := mockrepository.NewMockPackageContent(t)
