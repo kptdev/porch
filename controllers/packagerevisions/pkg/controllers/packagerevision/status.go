@@ -24,8 +24,10 @@ import (
 
 	kptfilev1 "github.com/kptdev/kpt/api/kptfile/v1"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
+	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
 	"github.com/kptdev/porch/pkg/repository"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -131,6 +133,9 @@ func (r *PackageRevisionReconciler) updateStatus(
 	status.SelfLock = pr.Status.SelfLock
 	status.UpstreamLock = pr.Status.UpstreamLock
 	status.ResourcesSizeBytes = pr.Status.ResourcesSizeBytes
+	if pr.Spec.Source != nil {
+		status.Deployment = r.deploymentFor(ctx, pr)
+	}
 
 	if content != nil {
 		if porchv1alpha2.LifecycleIsPublished(porchv1alpha2.PackageRevisionLifecycle(content.Lifecycle(ctx))) {
@@ -168,6 +173,19 @@ func (r *PackageRevisionReconciler) updateStatus(
 	if err := r.Status().Patch(ctx, applyObj, client.Apply, client.FieldOwner(fieldManagerPRController), client.ForceOwnership); err != nil {
 		log.FromContext(ctx).Error(err, "failed to apply status")
 	}
+}
+
+func (r *PackageRevisionReconciler) deploymentFor(ctx context.Context, pr *porchv1alpha2.PackageRevision) bool {
+	if pr.Spec.RepositoryName == "" {
+		return pr.Status.Deployment
+	}
+	var repo configapi.Repository
+	if err := r.Get(ctx, types.NamespacedName{Namespace: pr.Namespace, Name: pr.Spec.RepositoryName}, &repo); err != nil {
+		log.FromContext(ctx).V(1).Info("repository lookup failed; preserving status.deployment",
+			"name", pr.Name, "repository", pr.Spec.RepositoryName, "err", err.Error())
+		return pr.Status.Deployment
+	}
+	return repo.Spec.Deployment
 }
 
 // updateRenderStatus patches render tracking fields and Rendered condition via SSA.

@@ -1151,6 +1151,7 @@ func runSourceStep(t *testing.T, cache repository.ContentCache, tc sourceStepCas
 	if tc.reconcile == nil {
 		expectRepoGet(mockClient, "default", pr.Spec.RepositoryName, true)
 	}
+	allowRepositoryLookup(mockClient)
 	mockClient.EXPECT().Get(mock.Anything, mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision")).
 		RunAndReturn(func(_ context.Context, k client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
 			upstream, ok := upstreams[k.Name]

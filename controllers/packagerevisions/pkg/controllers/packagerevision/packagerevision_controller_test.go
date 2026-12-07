@@ -65,7 +65,14 @@ func mockMainContent(t *testing.T) *mockrepository.MockPackageContent {
 	return m
 }
 
+func allowRepositoryLookup(mockClient *mockclient.MockClient) {
+	mockClient.EXPECT().Get(mock.Anything, mock.Anything, mock.AnythingOfType("*v1alpha1.Repository")).
+		Return(apierrors.NewNotFound(schema.GroupResource{Group: configapi.GroupVersion.Group, Resource: "repositories"}, "repository")).
+		Maybe()
+}
+
 func newTestReconciler(mockClient *mockclient.MockClient, cache *mockrepository.MockContentCache) *PackageRevisionReconciler {
+	allowRepositoryLookup(mockClient)
 	return &PackageRevisionReconciler{
 		Client:                      mockClient,
 		ContentCache:                cache,
