@@ -18,9 +18,11 @@ import (
 	"context"
 	"testing"
 
+	"github.com/kptdev/porch/api/porch/key"
 	porchapi "github.com/kptdev/porch/api/porch/v1alpha1"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
+	"github.com/kptdev/porch/pkg/repository"
 	mockclient "github.com/kptdev/porch/test/mockery/mocks/external/sigs.k8s.io/controller-runtime/pkg/client"
 	mockprrstore "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/prrstore"
 	"github.com/stretchr/testify/assert"
@@ -422,4 +424,63 @@ func newV1Alpha2Repository(name, namespace string) *configapi.Repository {
 			},
 		},
 	}
+}
+
+// Git writes each file under the package path, so a traversal key would write into another package.
+func TestUpdateV1Alpha2RejectsPathsOutsideThePackage(t *testing.T) {
+	mockPRRStore := mockprrstore.NewMockPRRStore(t) // no WriteResources expectation: nothing is stored
+	mockClient := mockclient.NewMockClient(t)
+	v1alpha2Repo := newV1Alpha2Repository("test-repo", "default")
+	mockClient.On("Get", mock.Anything, mock.Anything, mock.AnythingOfType("*v1alpha1.Repository")).
+		Run(func(args mock.Arguments) { *args.Get(2).(*configapi.Repository) = *v1alpha2Repo }).Return(nil)
+	mockClient.On("Get", mock.Anything, mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision")).
+		Run(func(args mock.Arguments) {
+			args.Get(2).(*porchv1alpha2.PackageRevision).Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecycleDraft
+		}).Return(nil)
+	mockPRRStore.On("GetResources", mock.Anything, mock.Anything).Return(map[string]string{"Kptfile": "k"}, nil)
+
+	storage := &packageRevisionResources{
+		packageCommon: packageCommon{coreClient: mockClient, gr: porchapi.Resource("packagerevisions")},
+		store:         mockPRRStore,
+	}
+	objInfo := &mockUpdatedObjectInfo{updatedObj: &porchapi.PackageRevisionResources{
+		Spec: porchapi.PackageRevisionResourcesSpec{Resources: map[string]string{"../other-pkg/Kptfile": "x"}},
+	}}
+	ctx := request.WithNamespace(context.Background(), "default")
+
+	_, _, err := storage.Update(ctx, "test-repo.1234567890.v1", objInfo, nil, nil, false, &metav1.UpdateOptions{})
+
+	require.Error(t, err)
+	assert.True(t, apierrors.IsBadRequest(err), "got %v", err)
+}
+
+// A cluster-wide list has no request namespace; each revision is read under its own key.
+func TestListV1Alpha2ResourcesClusterWide(t *testing.T) {
+	mockPRRStore := mockprrstore.NewMockPRRStore(t)
+	mockClient := mockclient.NewMockClient(t)
+	mockClient.On("List", mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevisionList"), mock.Anything).
+		Run(func(args mock.Arguments) {
+			args.Get(1).(*porchv1alpha2.PackageRevisionList).Items = []porchv1alpha2.PackageRevision{{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-repo.sub.pkg.ws1", Namespace: "ns-a"},
+				Spec:       porchv1alpha2.PackageRevisionSpec{RepositoryName: "test-repo", PackageName: "sub/pkg", WorkspaceName: "ws1"},
+			}}
+		}).Return(nil)
+	mockPRRStore.On("GetResources", mock.Anything, mock.MatchedBy(func(k key.PackageRevisionKey) bool {
+		return k.K8SNS() == "ns-a" && k.K8SName() == "test-repo.sub.pkg.ws1"
+	})).Return(map[string]string{"Kptfile": "k"}, nil)
+
+	storage := &packageRevisionResources{
+		packageCommon: packageCommon{coreClient: mockClient, gr: porchapi.Resource("packagerevisions")},
+		store:         mockPRRStore,
+	}
+
+	var got []*porchapi.PackageRevisionResources
+	err := storage.listV1Alpha2Resources(context.Background(), "", repository.ListPackageRevisionFilter{},
+		func(prr *porchapi.PackageRevisionResources) error { got = append(got, prr); return nil })
+
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, "test-repo.sub.pkg.ws1", got[0].Name)
+	assert.Equal(t, "ns-a", got[0].Namespace)
+	assert.Equal(t, map[string]string{"Kptfile": "k"}, got[0].Spec.Resources)
 }

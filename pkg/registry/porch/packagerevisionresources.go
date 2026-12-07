@@ -29,6 +29,7 @@ import (
 	"github.com/kptdev/porch/internal/telemetry"
 	"github.com/kptdev/porch/pkg/prrstore"
 	"github.com/kptdev/porch/pkg/repository"
+	"github.com/kptdev/porch/pkg/util"
 	pctx "github.com/kptdev/porch/pkg/util/context"
 	"github.com/kptdev/porch/pkg/util/selector"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -189,16 +190,11 @@ func (r *packageRevisionResources) listV1Alpha2Resources(ctx context.Context, na
 	}
 
 	for _, prCRD := range prList.Items {
-		// Build key from v1alpha2 CRD
-		prKey := key.PackageRevisionKey{
-			PkgKey: key.PackageKey{
-				RepoKey: key.RepositoryKey{
-					Namespace: namespace,
-					Name:      prCRD.Spec.RepositoryName,
-				},
-				Package: prCRD.Spec.PackageName,
-			},
-			Revision: -1, // -1 means main/unpublished
+		// Same key as Get: a cluster-wide list has no request namespace, so use the CRD's.
+		prKey, err := key.PkgRevK8sName2Key(prCRD.Namespace, prCRD.Name)
+		if err != nil {
+			klog.V(3).Infof("skipping v1alpha2 PackageRevision %s/%s with an unparseable name: %v", prCRD.Namespace, prCRD.Name, err)
+			continue
 		}
 
 		// Check lifecycle filter (not applied at API server for multiple values, so check here)
@@ -225,8 +221,8 @@ func (r *packageRevisionResources) listV1Alpha2Resources(ctx context.Context, na
 				APIVersion: porchapi.SchemeGroupVersion.Identifier(),
 			},
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      prKey.K8SName(),
-				Namespace: namespace,
+				Name:      prCRD.Name,
+				Namespace: prCRD.Namespace,
 			},
 			Spec: porchapi.PackageRevisionResourcesSpec{
 				PackageName: prKey.PKey().Package,
@@ -508,6 +504,12 @@ func (r *packageRevisionResources) updateV1Alpha2(ctx context.Context, namespace
 	}
 
 	klog.InfoS("[API] Update operation started for PackageRevisionResources (v1alpha2)", pctx.LogMetadataFrom(ctx)...)
+
+	// Git writes each file under the package path, so a key such as "../other/Kptfile" would
+	// land in another package.
+	if err := util.ValidateResourcePaths(newObj.Spec.Resources); err != nil {
+		return nil, false, apierrors.NewBadRequest(err.Error())
+	}
 
 	// A partial update merges the submitted files into the existing ones.
 	resources := newObj.Spec.Resources
