@@ -12,9 +12,13 @@ import (
 
 	kptfilev1 "github.com/kptdev/kpt/api/kptfile/v1"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
+	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
 	mockclient "github.com/kptdev/porch/test/mockery/mocks/external/sigs.k8s.io/controller-runtime/pkg/client"
 	mockrepository "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/repository"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -134,6 +138,93 @@ func TestUpdateStatusWithPublishedContent(t *testing.T) {
 	assert.Equal(t, "user@example.com", captured.PublishedBy)
 	assert.NotNil(t, captured.PublishedAt)
 	assert.Equal(t, int64(8), captured.ResourcesSizeBytes)
+}
+
+func TestUpdateStatusSetsDeploymentFromRepository(t *testing.T) {
+	mockClient := mockclient.NewMockClient(t)
+	captured := captureStatusPatch(t, mockClient)
+	expectRepositoryDeployment(mockClient, true)
+
+	r := &PackageRevisionReconciler{Client: mockClient}
+	pr := userCreatedPR()
+
+	r.updateStatus(t.Context(), pr, nil, "init", "")
+
+	assert.True(t, captured.Deployment)
+}
+
+func TestUpdateStatusClearsDeploymentWhenRepositoryIsNotDeployment(t *testing.T) {
+	mockClient := mockclient.NewMockClient(t)
+	captured := captureStatusPatch(t, mockClient)
+	expectRepositoryDeployment(mockClient, false)
+
+	r := &PackageRevisionReconciler{Client: mockClient}
+	pr := userCreatedPR()
+	pr.Status.Deployment = true
+
+	r.updateStatus(t.Context(), pr, nil, "", "")
+
+	assert.False(t, captured.Deployment)
+}
+
+func TestUpdateStatusPreservesDeploymentWhenRepositoryLookupFails(t *testing.T) {
+	mockClient := mockclient.NewMockClient(t)
+	captured := captureStatusPatch(t, mockClient)
+	mockClient.EXPECT().Get(mock.Anything, types.NamespacedName{Namespace: "default", Name: "deploy-repo"}, mock.AnythingOfType("*v1alpha1.Repository")).
+		Return(apierrors.NewNotFound(schema.GroupResource{Group: configapi.GroupVersion.Group, Resource: "repositories"}, "deploy-repo"))
+
+	r := &PackageRevisionReconciler{Client: mockClient}
+	pr := userCreatedPR()
+	pr.Status.Deployment = true
+
+	r.updateStatus(t.Context(), pr, nil, "", "")
+
+	assert.True(t, captured.Deployment)
+}
+
+func TestUpdateStatusPreservesDeploymentWhenRepositoryNameEmpty(t *testing.T) {
+	mockClient := mockclient.NewMockClient(t)
+	captured := captureStatusPatch(t, mockClient)
+
+	r := &PackageRevisionReconciler{Client: mockClient}
+	pr := userCreatedPR()
+	pr.Spec.RepositoryName = ""
+	pr.Status.Deployment = true
+
+	r.updateStatus(t.Context(), pr, nil, "", "")
+
+	assert.True(t, captured.Deployment)
+}
+
+func TestUpdateStatusLeavesDeploymentToRepoControllerWhenSourceUnset(t *testing.T) {
+	mockClient := mockclient.NewMockClient(t)
+	captured := captureStatusPatch(t, mockClient)
+
+	r := &PackageRevisionReconciler{Client: mockClient}
+	pr := userCreatedPR()
+	pr.Spec.Source = nil
+	pr.Status.Deployment = true
+
+	r.updateStatus(t.Context(), pr, nil, "", "")
+
+	assert.False(t, captured.Deployment)
+}
+
+func userCreatedPR() *porchv1alpha2.PackageRevision {
+	pr := basePR()
+	pr.Spec.RepositoryName = "deploy-repo"
+	pr.Spec.Source = &porchv1alpha2.PackageSource{Init: &porchv1alpha2.PackageInitSpec{}}
+	return pr
+}
+
+func expectRepositoryDeployment(mockClient *mockclient.MockClient, deployment bool) {
+	mockClient.EXPECT().Get(mock.Anything, types.NamespacedName{Namespace: "default", Name: "deploy-repo"}, mock.AnythingOfType("*v1alpha1.Repository")).
+		Run(func(_ context.Context, _ types.NamespacedName, obj client.Object, _ ...client.GetOption) {
+			*obj.(*configapi.Repository) = configapi.Repository{
+				ObjectMeta: metav1.ObjectMeta{Name: "deploy-repo", Namespace: "default"},
+				Spec:       configapi.RepositorySpec{Deployment: deployment},
+			}
+		}).Return(nil)
 }
 
 func TestUpdateStatusWithDraftContent(t *testing.T) {
