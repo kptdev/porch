@@ -550,13 +550,13 @@ func TestVerifyResourcesAvailable_SuccessFirstAttempt(t *testing.T) {
 		Return(expectedResources, nil).
 		Once()
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().
 		GetPackageContent(context.Background(), key.RepositoryKey{}, "test-pkg", "v1").
 		Return(mockContent, nil).
 		Once()
 
-	reconciler := &PackageRevisionReconciler{ContentCache: mockCache}
+	reconciler := &PackageRevisionReconciler{ContentAccess: mockCache}
 	pr := &porchv1alpha2.PackageRevision{
 		Spec: porchv1alpha2.PackageRevisionSpec{
 			PackageName:   "test-pkg",
@@ -583,7 +583,7 @@ func TestVerifyResourcesAvailable_RetrySuccess(t *testing.T) {
 		Return(expectedResources, nil).
 		Once()
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 
 	// First call fails, second succeeds
 	mockCache.EXPECT().
@@ -595,7 +595,7 @@ func TestVerifyResourcesAvailable_RetrySuccess(t *testing.T) {
 		Return(mockContent, nil).
 		Once()
 
-	reconciler := &PackageRevisionReconciler{ContentCache: mockCache}
+	reconciler := &PackageRevisionReconciler{ContentAccess: mockCache}
 	pr := &porchv1alpha2.PackageRevision{
 		Spec: porchv1alpha2.PackageRevisionSpec{
 			PackageName:   "test-pkg",
@@ -612,7 +612,7 @@ func TestVerifyResourcesAvailable_RetrySuccess(t *testing.T) {
 // TestVerifyResourcesAvailable_RetryExhaustion tests that retries are properly
 // exhausted and error messages include retry count.
 func TestVerifyResourcesAvailable_RetryExhaustion(t *testing.T) {
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 
 	// All three attempts fail
 	mockCache.EXPECT().
@@ -620,7 +620,7 @@ func TestVerifyResourcesAvailable_RetryExhaustion(t *testing.T) {
 		Return(nil, errors.New("cache unavailable")).
 		Times(3)
 
-	reconciler := &PackageRevisionReconciler{ContentCache: mockCache}
+	reconciler := &PackageRevisionReconciler{ContentAccess: mockCache}
 	pr := &porchv1alpha2.PackageRevision{
 		Spec: porchv1alpha2.PackageRevisionSpec{
 			PackageName:   "test-pkg",
@@ -644,13 +644,13 @@ func TestVerifyResourcesAvailable_EmptyResources(t *testing.T) {
 		Return(map[string]string{}, nil).
 		Once()
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().
 		GetPackageContent(context.Background(), key.RepositoryKey{}, "test-pkg", "v1").
 		Return(mockContent, nil).
 		Once()
 
-	reconciler := &PackageRevisionReconciler{ContentCache: mockCache}
+	reconciler := &PackageRevisionReconciler{ContentAccess: mockCache}
 	pr := &porchv1alpha2.PackageRevision{
 		Spec: porchv1alpha2.PackageRevisionSpec{
 			PackageName:   "test-pkg",
@@ -674,13 +674,13 @@ func TestVerifyResourcesAvailable_GetResourceContentsError(t *testing.T) {
 		Return(nil, errors.New("failed to read resources")).
 		Once()
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().
 		GetPackageContent(context.Background(), key.RepositoryKey{}, "test-pkg", "v1").
 		Return(mockContent, nil).
 		Once()
 
-	reconciler := &PackageRevisionReconciler{ContentCache: mockCache}
+	reconciler := &PackageRevisionReconciler{ContentAccess: mockCache}
 	pr := &porchv1alpha2.PackageRevision{
 		Spec: porchv1alpha2.PackageRevisionSpec{
 			PackageName:   "test-pkg",
@@ -703,7 +703,7 @@ func TestVerifyResourcesAvailable_RetryDelayRespectsCancellation(t *testing.T) {
 		Return(map[string]string{"Kptfile": "test"}, nil).
 		Once()
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 
 	// First call succeeds (no delay)
 	mockCache.EXPECT().
@@ -711,7 +711,7 @@ func TestVerifyResourcesAvailable_RetryDelayRespectsCancellation(t *testing.T) {
 		Return(mockContent, nil).
 		Once()
 
-	reconciler := &PackageRevisionReconciler{ContentCache: mockCache}
+	reconciler := &PackageRevisionReconciler{ContentAccess: mockCache}
 	pr := &porchv1alpha2.PackageRevision{
 		Spec: porchv1alpha2.PackageRevisionSpec{
 			PackageName:   "test-pkg",
@@ -738,7 +738,7 @@ func TestVerifyResourcesAvailable_MultipleRetries(t *testing.T) {
 		Return(map[string]string{"Kptfile": "test"}, nil).
 		Once()
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 
 	// First two attempts fail, third succeeds
 	mockCache.EXPECT().
@@ -750,7 +750,7 @@ func TestVerifyResourcesAvailable_MultipleRetries(t *testing.T) {
 		Return(mockContent, nil).
 		Once()
 
-	reconciler := &PackageRevisionReconciler{ContentCache: mockCache}
+	reconciler := &PackageRevisionReconciler{ContentAccess: mockCache}
 	pr := &porchv1alpha2.PackageRevision{
 		Spec: porchv1alpha2.PackageRevisionSpec{
 			PackageName:   "test-pkg",
@@ -779,7 +779,7 @@ func TestVerifyResourcesAvailable_FinalRetrySucceeds(t *testing.T) {
 		Return(expectedResources, nil).
 		Once()
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 
 	// First two attempts fail, final (third) attempt succeeds
 	mockCache.EXPECT().
@@ -791,7 +791,7 @@ func TestVerifyResourcesAvailable_FinalRetrySucceeds(t *testing.T) {
 		Return(mockContent, nil).
 		Once()
 
-	reconciler := &PackageRevisionReconciler{ContentCache: mockCache}
+	reconciler := &PackageRevisionReconciler{ContentAccess: mockCache}
 	pr := &porchv1alpha2.PackageRevision{
 		Spec: porchv1alpha2.PackageRevisionSpec{
 			PackageName:   "test-pkg",
@@ -843,7 +843,7 @@ func TestRenderPendingFor(t *testing.T) {
 func TestVerifyResourcesAvailable_RecordsOutcome(t *testing.T) {
 	const operation = "GetPackageRevisionResources"
 
-	forAnyContext := func(cache *mockrepository.MockContentCache) *mockrepository.MockContentCache_GetPackageContent_Call {
+	forAnyContext := func(cache *mockrepository.MockPackageContentAccess) *mockrepository.MockPackageContentAccess_GetPackageContent_Call {
 		return cache.EXPECT().GetPackageContent(mock.Anything, key.RepositoryKey{}, "test-pkg", "v1")
 	}
 
@@ -851,11 +851,11 @@ func TestVerifyResourcesAvailable_RecordsOutcome(t *testing.T) {
 		name      string
 		cancelled bool // run with an already-cancelled context
 		wantErr   bool
-		setup     func(cache *mockrepository.MockContentCache, content *mockrepository.MockPackageContent)
+		setup     func(cache *mockrepository.MockPackageContentAccess, content *mockrepository.MockPackageContent)
 	}{
 		{
 			name: "success on the first attempt",
-			setup: func(cache *mockrepository.MockContentCache, content *mockrepository.MockPackageContent) {
+			setup: func(cache *mockrepository.MockPackageContentAccess, content *mockrepository.MockPackageContent) {
 				forAnyContext(cache).Return(content, nil).Once()
 				content.EXPECT().GetResourceContents(mock.Anything).Return(map[string]string{"Kptfile": "x"}, nil).Once()
 			},
@@ -863,7 +863,7 @@ func TestVerifyResourcesAvailable_RecordsOutcome(t *testing.T) {
 		{
 			// The failed first attempt must not leave its error behind once a retry succeeds.
 			name: "success after a failed attempt",
-			setup: func(cache *mockrepository.MockContentCache, content *mockrepository.MockPackageContent) {
+			setup: func(cache *mockrepository.MockPackageContentAccess, content *mockrepository.MockPackageContent) {
 				forAnyContext(cache).Return(nil, errors.New("cache miss")).Once()
 				forAnyContext(cache).Return(content, nil).Once()
 				content.EXPECT().GetResourceContents(mock.Anything).Return(map[string]string{"Kptfile": "x"}, nil).Once()
@@ -872,7 +872,7 @@ func TestVerifyResourcesAvailable_RecordsOutcome(t *testing.T) {
 		{
 			name:    "package not accessible on any attempt",
 			wantErr: true,
-			setup: func(cache *mockrepository.MockContentCache, _ *mockrepository.MockPackageContent) {
+			setup: func(cache *mockrepository.MockPackageContentAccess, _ *mockrepository.MockPackageContent) {
 				forAnyContext(cache).Return(nil, errors.New("cache unavailable")).Times(3)
 			},
 		},
@@ -880,7 +880,7 @@ func TestVerifyResourcesAvailable_RecordsOutcome(t *testing.T) {
 			// Regression: err was shadowed in the loop body, so this was recorded as a success.
 			name:    "resources cannot be read",
 			wantErr: true,
-			setup: func(cache *mockrepository.MockContentCache, content *mockrepository.MockPackageContent) {
+			setup: func(cache *mockrepository.MockPackageContentAccess, content *mockrepository.MockPackageContent) {
 				forAnyContext(cache).Return(content, nil).Once()
 				content.EXPECT().GetResourceContents(mock.Anything).Return(nil, errors.New("failed to read resources")).Once()
 			},
@@ -890,7 +890,7 @@ func TestVerifyResourcesAvailable_RecordsOutcome(t *testing.T) {
 			// recorded as a success.
 			name:    "package has no resources",
 			wantErr: true,
-			setup: func(cache *mockrepository.MockContentCache, content *mockrepository.MockPackageContent) {
+			setup: func(cache *mockrepository.MockPackageContentAccess, content *mockrepository.MockPackageContent) {
 				forAnyContext(cache).Return(content, nil).Once()
 				content.EXPECT().GetResourceContents(mock.Anything).Return(map[string]string{}, nil).Once()
 			},
@@ -900,7 +900,7 @@ func TestVerifyResourcesAvailable_RecordsOutcome(t *testing.T) {
 			name:      "context cancelled while waiting to retry",
 			cancelled: true,
 			wantErr:   true,
-			setup: func(cache *mockrepository.MockContentCache, _ *mockrepository.MockPackageContent) {
+			setup: func(cache *mockrepository.MockPackageContentAccess, _ *mockrepository.MockPackageContent) {
 				forAnyContext(cache).Return(nil, errors.New("cache miss")).Once()
 			},
 		},
@@ -910,7 +910,7 @@ func TestVerifyResourcesAvailable_RecordsOutcome(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			reader := setupMetricsReader(t)
 
-			cache := mockrepository.NewMockContentCache(t)
+			cache := mockrepository.NewMockPackageContentAccess(t)
 			content := mockrepository.NewMockPackageContent(t)
 			tt.setup(cache, content)
 
@@ -921,7 +921,7 @@ func TestVerifyResourcesAvailable_RecordsOutcome(t *testing.T) {
 				cancel()
 			}
 
-			r := &PackageRevisionReconciler{ContentCache: cache}
+			r := &PackageRevisionReconciler{ContentAccess: cache}
 			pr := &porchv1alpha2.PackageRevision{
 				Spec: porchv1alpha2.PackageRevisionSpec{PackageName: "test-pkg", WorkspaceName: "v1"},
 			}
