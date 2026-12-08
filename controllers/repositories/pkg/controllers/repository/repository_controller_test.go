@@ -17,6 +17,7 @@ package repository
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -32,6 +33,7 @@ import (
 
 	api "github.com/kptdev/porch/api/porchconfig/v1alpha1"
 	configtypes "github.com/kptdev/porch/config/types"
+	"github.com/kptdev/porch/controllers/sharding"
 	mockclient "github.com/kptdev/porch/test/mockery/mocks/external/sigs.k8s.io/controller-runtime/pkg/client"
 	cachetypes "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/cache/types"
 	mockrepo "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/repository"
@@ -67,6 +69,7 @@ func newTestReconciler(mockClient *mockclient.MockClient, mockCache *cachetypes.
 	r := &RepositoryReconciler{
 		Client: mockClient,
 		Cache:  mockCache,
+		Shard:  sharding.NewSharding(0, 1), // Start with sharding disabled
 		Cfg: configtypes.RepositoryController{
 			HealthCheckFrequency: configtypes.DurationFrom(5 * time.Minute),
 			FullSyncFrequency:    configtypes.DurationFrom(1 * time.Hour),
@@ -301,6 +304,7 @@ func TestReconcileDecisionBranches(t *testing.T) {
 			r := &RepositoryReconciler{
 				Client: mockClient,
 				Cache:  mockCache,
+				Shard:  sharding.NewSharding(0, 1), // Start with sharding disabled
 			}
 
 			result, err := r.Reconcile(ctx, req)
@@ -562,4 +566,76 @@ func TestReconcileSyncInProgress(t *testing.T) {
 	assert.NoError(t, err)
 	assert.True(t, result.Requeue)
 	assert.Equal(t, time.Duration(0), result.RequeueAfter)
+}
+
+func shardTestRepos(n int) []api.Repository {
+	repos := make([]api.Repository, n)
+	for i := range repos {
+		repos[i] = api.Repository{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: fmt.Sprintf("repo-%d", i)}}
+	}
+	return repos
+}
+
+// Only repositories whose owner changed for this shard are re-queued; the rest are untouched.
+func TestMovedRepositories(t *testing.T) {
+	shard := sharding.NewSharding(1, 2)
+	repos := shardTestRepos(200)
+
+	moved := movedRepositories(shard, repos, 2, 3)
+
+	assert.NotEmpty(t, moved)
+	assert.Less(t, len(moved), len(repos))
+	for _, repo := range moved {
+		assert.NotEqual(t, shard.OwnedAt(repo.Namespace, repo.Name, 2), shard.OwnedAt(repo.Namespace, repo.Name, 3), repo.Name)
+	}
+	assert.Empty(t, movedRepositories(shard, repos, 3, 3))
+}
+
+func TestMovedRepositoryRequestsReturnsEachMovedRepository(t *testing.T) {
+	repos := shardTestRepos(100)
+	mockClient := mockclient.NewMockClient(t)
+	mockClient.EXPECT().List(mock.Anything, mock.AnythingOfType("*v1alpha1.RepositoryList")).
+		Run(func(_ context.Context, list client.ObjectList, _ ...client.ListOption) {
+			list.(*api.RepositoryList).Items = repos
+		}).Return(nil)
+	r := &RepositoryReconciler{Client: mockClient, Shard: sharding.NewSharding(0, 3)}
+
+	var got []string
+	for _, req := range r.movedRepositoryRequests(context.Background(), 2, 3) {
+		got = append(got, req.Name)
+	}
+	var want []string
+	for _, repo := range movedRepositories(r.Shard, repos, 2, 3) {
+		want = append(want, repo.Name)
+	}
+	assert.Equal(t, want, got)
+}
+
+// A lost repository is evicted (handle only, stored data kept) and becomes a cold start if regained.
+func TestReleaseRepositoryEvictsHandleAndResetsColdStart(t *testing.T) {
+	repo := &api.Repository{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "repo"}}
+	mockCache := cachetypes.NewMockCache(t) // no CloseRepository expectation: stored data must not be deleted
+	mockCache.EXPECT().EvictCachedRepository(mock.Anything, "ns", "repo").Return(nil)
+	r := &RepositoryReconciler{Cache: mockCache, Shard: sharding.NewSharding(0, 2)}
+	r.coldStartRepos.Store("ns/repo", true)
+
+	r.releaseRepository(context.Background(), repo)
+
+	_, seen := r.coldStartRepos.Load("ns/repo")
+	assert.False(t, seen)
+}
+
+func TestColdOpenLimiterIsOffByDefault(t *testing.T) {
+	r := &RepositoryReconciler{Cfg: configtypes.RepositoryController{MaxConcurrentSyncs: 10}}
+	r.InitializeSyncLimiter()
+	assert.Nil(t, r.coldOpenLimiter)
+
+	r = &RepositoryReconciler{Cfg: configtypes.RepositoryController{MaxConcurrentSyncs: 10, MaxConcurrentColdOpens: 3}}
+	r.InitializeSyncLimiter()
+	assert.Equal(t, 3, cap(r.coldOpenLimiter))
+	for i := 0; i < 50; i++ {
+		d := coldOpenRetryAfter()
+		assert.GreaterOrEqual(t, d, 2*time.Second)
+		assert.Less(t, d, 5*time.Second)
+	}
 }
