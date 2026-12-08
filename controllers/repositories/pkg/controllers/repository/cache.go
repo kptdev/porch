@@ -17,7 +17,6 @@ package repository
 import (
 	"context"
 	"fmt"
-	"net"
 	"os"
 	"strings"
 	"time"
@@ -166,63 +165,10 @@ func (r *RepositoryReconciler) buildCacheOptions(
 
 func (r *RepositoryReconciler) setupDBCacheOptionsFromEnv() (cachetypes.DBCacheOptions, error) {
 	log := ctrl.Log.WithName(r.Name())
-	dbDriver := os.Getenv("DB_DRIVER")
-	dbHost := os.Getenv("DB_HOST")
-	dbPort := os.Getenv("DB_PORT")
-	dbName := os.Getenv("DB_NAME")
-	dbUser := os.Getenv("DB_USER")
-	dbUserPass := os.Getenv("DB_PASSWORD")
-	dbSSLMode := strings.ToLower(os.Getenv("DB_SSL_MODE"))
-
-	if dbDriver == "" {
-		dbDriver = "pgx"
-		log.Info("DB_DRIVER not provided, using default", "dbDriver", dbDriver)
+	if os.Getenv("DB_DRIVER") == "" {
+		log.Info("DB_DRIVER not provided, using default", "dbDriver", cachetypes.DefaultDBCacheDriver)
 	}
-
-	missingVars := []string{}
-	if dbHost == "" {
-		missingVars = append(missingVars, "DB_HOST")
-	}
-	if dbPort == "" {
-		missingVars = append(missingVars, "DB_PORT")
-	}
-	if dbName == "" {
-		missingVars = append(missingVars, "DB_NAME")
-	}
-	if dbUser == "" {
-		missingVars = append(missingVars, "DB_USER")
-	}
-	if dbSSLMode == "" || dbSSLMode == "disable" {
-		if dbUserPass == "" {
-			missingVars = append(missingVars, "DB_PASSWORD")
-		}
-	}
-
-	if len(missingVars) > 0 {
-		return cachetypes.DBCacheOptions{}, fmt.Errorf("missing required environment variables: %v", missingVars)
-	}
-
-	// Build connection string
-	var connStr string
-	switch dbDriver {
-	case "pgx":
-		if dbSSLMode == "" || dbSSLMode == "disable" {
-			connStr = fmt.Sprintf("postgres://%s:%s@%s/%s?sslmode=disable", dbUser, dbUserPass, net.JoinHostPort(dbHost, dbPort), dbName)
-		} else if dbUserPass != "" {
-			connStr = fmt.Sprintf("postgres://%s:%s@%s/%s?sslmode=%s", dbUser, dbUserPass, net.JoinHostPort(dbHost, dbPort), dbName, dbSSLMode)
-		} else {
-			connStr = fmt.Sprintf("postgres://%s@%s/%s?sslmode=%s", dbUser, net.JoinHostPort(dbHost, dbPort), dbName, dbSSLMode)
-		}
-	case "mysql":
-		connStr = fmt.Sprintf("%s:%s@tcp(%s:%s)/%s", dbUser, dbUserPass, dbHost, dbPort, dbName)
-	default:
-		return cachetypes.DBCacheOptions{}, fmt.Errorf("unsupported DB driver: %s", dbDriver)
-	}
-
-	return cachetypes.DBCacheOptions{
-		Driver:     dbDriver,
-		DataSource: connStr,
-	}, nil
+	return cachetypes.DBCacheOptionsFromEnv()
 }
 
 // simpleUserInfoProvider provides default user info for git commits

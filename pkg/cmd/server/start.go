@@ -250,66 +250,17 @@ func (o *PorchServerOptions) Complete() error {
 }
 
 func (o *PorchServerOptions) setupDBCacheConn() error {
-	dbDriver := os.Getenv("DB_DRIVER")
-	dbHost := os.Getenv("DB_HOST")
-	dbPort := os.Getenv("DB_PORT")
-	dbName := os.Getenv("DB_NAME")
-	dbUser := os.Getenv("DB_USER")
-	dbUserPass := os.Getenv("DB_PASSWORD")
-	// DB_SSL_MODE is optional - Default is "disable"
-	dbSSLMode := os.Getenv("DB_SSL_MODE")
-	dbSSLMode = strings.ToLower(dbSSLMode)
-
-	missingVars := []string{}
-	if dbDriver == "" {
-		dbDriver = "pgx"
-		klog.Infof("DB_DRIVER not provided, defaulting to use db driver: %v", dbDriver)
-	}
-	if dbHost == "" {
-		missingVars = append(missingVars, "DB_HOST")
-	}
-	if dbPort == "" {
-		missingVars = append(missingVars, "DB_PORT")
-	}
-	if dbName == "" {
-		missingVars = append(missingVars, "DB_NAME")
-	}
-	if dbUser == "" {
-		missingVars = append(missingVars, "DB_USER")
+	if os.Getenv("DB_DRIVER") == "" {
+		klog.Infof("DB_DRIVER not provided, defaulting to use db driver: %v", cachetypes.DefaultDBCacheDriver)
 	}
 
-	if dbSSLMode == "" || dbSSLMode == "disable" {
-		if dbUserPass == "" {
-			missingVars = append(missingVars, "DB_PASSWORD")
-		}
+	opts, err := cachetypes.DBCacheOptionsFromEnv()
+	if err != nil {
+		return err
 	}
 
-	if len(missingVars) > 0 {
-		return fmt.Errorf("missing required environment variables: %v", missingVars)
-	}
-
-	// Build connection string based on the DB type
-	var connStr string
-	switch dbDriver {
-	case "pgx":
-		if dbSSLMode == "" || dbSSLMode == "disable" {
-			connStr = fmt.Sprintf("postgres://%s:%s@%s/%s?sslmode=disable", dbUser, dbUserPass, net.JoinHostPort(dbHost, dbPort), dbName)
-		} else if dbUserPass != "" {
-			connStr = fmt.Sprintf("postgres://%s:%s@%s/%s?sslmode=%s", dbUser, dbUserPass, net.JoinHostPort(dbHost, dbPort), dbName, dbSSLMode)
-		} else {
-			connStr = fmt.Sprintf("postgres://%s@%s/%s?sslmode=%s", dbUser, net.JoinHostPort(dbHost, dbPort), dbName, dbSSLMode)
-		}
-
-	case "mysql":
-		connStr = fmt.Sprintf("%s:%s@tcp(%s:%s)/%s", dbUser, dbUserPass, dbHost, dbPort, dbName)
-	default:
-		return fmt.Errorf("unsupported DB driver: %s", dbDriver)
-	}
-
-	// Set the DB cache options
-	o.DbCacheDriver = dbDriver
-	o.DbCacheDataSource = connStr
-
+	o.DbCacheDriver = opts.Driver
+	o.DbCacheDataSource = opts.DataSource
 	return nil
 }
 
