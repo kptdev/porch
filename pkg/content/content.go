@@ -16,6 +16,7 @@ package content
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/kptdev/porch/api/porch/key"
@@ -25,6 +26,7 @@ import (
 	"github.com/kptdev/porch/pkg/externalrepo"
 	"github.com/kptdev/porch/pkg/prrstore"
 	"github.com/kptdev/porch/pkg/repository"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 var _ repository.PackageContentAccess = &accessor{}
@@ -38,6 +40,23 @@ type accessor struct {
 	prrStore prrstore.PRRReader
 	// deleter removes a revision's store row. It is set when prrStore can delete.
 	deleter storeDeleter
+	// prReader, when set, serves reads of published revisions from repositories this process has not opened
+	// (see getUnownedContent).
+	prReader client.Reader
+	// ownsRepo reports whether this process owns a repository. Owned repositories are never read through
+	// prReader, so a process still opening its own repositories does not read each revision through it.
+	ownsRepo func(namespace, name string) bool
+}
+
+// Option configures the accessor.
+type Option func(*accessor)
+
+// WithUnownedReads lets reads of published revisions fall back to the PRRStore and PackageRevision for
+// repositories this process does not own (owns returns false), as when another controller shard owns them.
+// Writes still need the repository open. A cached reader keeps these reads off the API server; once caches
+// are filtered per shard, r must be the API reader.
+func WithUnownedReads(r client.Reader, owns func(namespace, name string) bool) Option {
+	return func(a *accessor) { a.prReader, a.ownsRepo = r, owns }
 }
 
 // storeDeleter is the part of the PRRStore needed to remove a revision's content.
@@ -55,16 +74,23 @@ type draftSeeder interface {
 // NewAccessor creates a PackageContentAccess backed by the given Cache. prrStore is
 // the authoritative content store and is required for v1alpha2 (CRD) repositories;
 // pass nil only in v1alpha1 / CR-cache mode, where content is read from git instead.
-func NewAccessor(cache cachetypes.Cache, prrStore prrstore.PRRReader) repository.PackageContentAccess {
+func NewAccessor(cache cachetypes.Cache, prrStore prrstore.PRRReader, opts ...Option) repository.PackageContentAccess {
 	a := &accessor{cache: cache, prrStore: prrStore}
 	if d, ok := prrStore.(storeDeleter); ok {
 		a.deleter = d
+	}
+	for _, opt := range opts {
+		opt(a)
 	}
 	return a
 }
 
 func (c *accessor) GetPackageContent(ctx context.Context, repoKey key.RepositoryKey, pkg, workspace string) (repository.PackageContent, error) {
 	pkgRev, err := c.findPackageRevision(ctx, repoKey, pkg, workspace)
+	if errors.Is(err, repository.ErrRepositoryNotFound) && c.prReader != nil && c.prrStore != nil &&
+		(c.ownsRepo == nil || !c.ownsRepo(repoKey.Namespace, repoKey.Name)) {
+		return c.getUnownedContent(ctx, repoKey, pkg, workspace, err)
+	}
 	if err != nil {
 		return nil, err
 	}
