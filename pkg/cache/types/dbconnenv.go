@@ -17,6 +17,7 @@ package cachetypes
 import (
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"strings"
 )
@@ -84,12 +85,24 @@ func dbCacheDataSource(driver, user, password, host, port, name, sslMode string)
 }
 
 func pgxDBCacheDataSource(user, password, host, port, name, sslMode string) string {
-	addr := net.JoinHostPort(host, port)
-	if sslMode == "" || sslMode == "disable" {
-		return fmt.Sprintf("postgres://%s:%s@%s/%s?sslmode=disable", user, password, addr, name)
+	if sslMode == "" {
+		sslMode = "disable"
 	}
+
+	u := &url.URL{
+		Scheme: "postgres",
+		Host:   net.JoinHostPort(host, port),
+		Path:   "/" + name,
+	}
+	query := url.Values{}
+	query.Set("sslmode", sslMode)
+	u.RawQuery = query.Encode()
+
 	if password != "" {
-		return fmt.Sprintf("postgres://%s:%s@%s/%s?sslmode=%s", user, password, addr, name, sslMode)
+		u.User = url.UserPassword(user, password)
+	} else {
+		u.User = url.User(user)
 	}
-	return fmt.Sprintf("postgres://%s@%s/%s?sslmode=%s", user, addr, name, sslMode)
+
+	return u.String()
 }

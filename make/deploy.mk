@@ -156,11 +156,10 @@ deploy-current-config:## Deploy the configuration that is currently in $(DEPLOYP
 	./scripts/util/run-with-timeout.sh 300 kpt live apply --inventory-policy=adopt --server-side --force-conflicts $(DEPLOYPORCHCONFIGDIR)
 	kubectl rollout status deployment function-runner --namespace porch-system --timeout=180s
 	@if [ "$(PORCH_CACHE_TYPE)" = "DB" ]; then \
-		if [ "$(PORCH_POSTGRES_BACKEND)" = "cnpg" ]; then \
-			kubectl wait --for=condition=Ready cluster/porch-postgresql -n porch-system --timeout=300s; \
-		else \
-			kubectl rollout status statefulset porch-postgresql --namespace porch-system --timeout=180s; \
-		fi; \
+		case "$(PORCH_POSTGRES_BACKEND)" in \
+ 			[cC][nN][pP][gG]) kubectl wait --for=condition=Ready cluster/porch-postgresql -n porch-system --timeout=300s ;; \
+ 			*) kubectl rollout status statefulset porch-postgresql --namespace porch-system --timeout=180s ;; \
+ 		esac; \
 	fi
 	@if [ "$(SKIP_PORCHSERVER_BUILD)" != "true" ]; then \
 		kubectl rollout status deployment porch-server --namespace porch-system --timeout=180s; \

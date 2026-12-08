@@ -15,6 +15,7 @@
 package cachetypes
 
 import (
+	"net/url"
 	"os"
 	"testing"
 
@@ -71,6 +72,47 @@ func TestDBCacheOptionsFromEnv(t *testing.T) {
 		opts, err := DBCacheOptionsFromEnv()
 		require.NoError(t, err)
 		assert.Equal(t, "postgres://db-user@db-host:5432/db-name?sslmode=require", opts.DataSource)
+	})
+
+	t.Run("pgx password with reserved URL characters", func(t *testing.T) {
+		clearDBEnv()
+		const password = "p@ss:w/rd#99%"
+		os.Setenv("DB_HOST", "db-host")
+		os.Setenv("DB_PORT", "5432")
+		os.Setenv("DB_NAME", "db-name")
+		os.Setenv("DB_USER", "db-user")
+		os.Setenv("DB_PASSWORD", password)
+		os.Setenv("DB_SSL_MODE", "require")
+
+		opts, err := DBCacheOptionsFromEnv()
+		require.NoError(t, err)
+
+		parsed, err := url.Parse(opts.DataSource)
+		require.NoError(t, err)
+		gotPassword, ok := parsed.User.Password()
+		require.True(t, ok)
+		assert.Equal(t, password, gotPassword)
+		assert.Equal(t, "require", parsed.Query().Get("sslmode"))
+	})
+
+	t.Run("pgx disable ssl password with reserved URL characters", func(t *testing.T) {
+		clearDBEnv()
+		const password = "100%#broken"
+		os.Setenv("DB_HOST", "127.0.0.1")
+		os.Setenv("DB_PORT", "5432")
+		os.Setenv("DB_NAME", "porch")
+		os.Setenv("DB_USER", "porch")
+		os.Setenv("DB_PASSWORD", password)
+
+		opts, err := DBCacheOptionsFromEnv()
+		require.NoError(t, err)
+
+		parsed, err := url.Parse(opts.DataSource)
+		require.NoError(t, err)
+		gotPassword, ok := parsed.User.Password()
+		require.True(t, ok)
+		assert.Equal(t, password, gotPassword)
+		assert.Equal(t, "disable", parsed.Query().Get("sslmode"))
 	})
 
 	t.Run("missing DB_PASSWORD without SSL", func(t *testing.T) {

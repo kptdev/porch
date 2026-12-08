@@ -15,7 +15,7 @@ StatefulSet in `deployments/porch/3-porch-postgres-bundle.yaml`.
 1. **Operator** (once per cluster):
 
    ```bash
-   ./deployments/cnpg/install-cnpg.sh
+   ./scripts/deploy/install-cnpg.sh
    ```
 
    Or: `make install-cnpg`
@@ -33,7 +33,7 @@ StatefulSet in `deployments/porch/3-porch-postgres-bundle.yaml`.
 3. **Apply** (operator CRDs must exist before the `Cluster` is applied):
 
    ```bash
-   make deploy-current-config
+   make deploy-current-config PORCH_CACHE_TYPE=DB PORCH_POSTGRES_BACKEND=cnpg
    ```
 
    For Kind development in one step:
