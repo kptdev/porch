@@ -27,7 +27,7 @@ require (
 	github.com/kptdev/krm-functions-catalog/functions/go/apply-setters v0.3.1
 	github.com/kptdev/krm-functions-catalog/functions/go/set-namespace v0.4.7
 	github.com/kptdev/krm-functions-catalog/functions/go/starlark v0.5.7
-	github.com/kptdev/krm-functions-sdk/go/fn v1.2.0
+	github.com/kptdev/krm-functions-sdk/go/fn v1.2.1
 	github.com/kptdev/porch/api v1.0.4-pre.4.0.20261112082836-d748222d3e60
 	github.com/onsi/ginkgo/v2 v2.35.0
 	github.com/onsi/gomega v1.44.0

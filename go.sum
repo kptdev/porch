@@ -253,8 +253,8 @@ github.com/kptdev/krm-functions-catalog/functions/go/set-namespace v0.4.7 h1:O/8
 github.com/kptdev/krm-functions-catalog/functions/go/set-namespace v0.4.7/go.mod h1:z8e9vTDJQCF9aQR7T/wHbglmMN0eIJAGMI3OHYcjNBc=
 github.com/kptdev/krm-functions-catalog/functions/go/starlark v0.5.7 h1:BeehfiruH2K+CL2xJvLquqPbMQcxcGKAdCx2Dar7o1A=
 github.com/kptdev/krm-functions-catalog/functions/go/starlark v0.5.7/go.mod h1:hww6W5y9lZsFO1CtBbMK7+OVe2ZQUVcX6OaXMTqvbm8=
-github.com/kptdev/krm-functions-sdk/go/fn v1.2.0 h1:qQZ51JCrmdbmSPPnD9kSlxuh5ldolctzE02WPT6MjH0=
-github.com/kptdev/krm-functions-sdk/go/fn v1.2.0/go.mod h1:ldo19vsUwyxSmksf7kSZNMefYSgmz42OCG/ytApxJRc=
+github.com/kptdev/krm-functions-sdk/go/fn v1.2.1 h1:BHn2fJtS4GsYyHEZmLLhWGRqJq1WlK7RdkxL3/giA8w=
+github.com/kptdev/krm-functions-sdk/go/fn v1.2.1/go.mod h1:PSLb9w2vyqIXvMlV4q1a5mOx5eCswdu0V6KR+M9vg9M=
 github.com/kr/pretty v0.1.0/go.mod h1:dAy3ld7l9f0ibDNOQOHHMYYIIbhfbHSm3C4ZsoJORNo=
 github.com/kr/pretty v0.3.1 h1:flRD4NNwYAUpkphVc1HcthR4KEIFJ65n8Mw5qdRn3LE=
 github.com/kr/pretty v0.3.1/go.mod h1:hoEshYVHaxMs3cyo3Yncou5ZscifuDolrwPKZanG3xk=
