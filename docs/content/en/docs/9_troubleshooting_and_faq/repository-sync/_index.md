@@ -141,6 +141,27 @@ kubectl patch repository <repo-name> -n <namespace> --type merge \
 
 The spec change triggers an immediate re-sync, so recovery does not wait for the error-retry backoff. Once the configured branch's history contains the recorded commit again, the condition returns to `Ready=True`.
 
+### Some PackageRevisions Missing for a v1alpha2 Repository
+
+**Problem**: The repository is `Ready=True`, but some of its packages have no v1alpha2 PackageRevision resource
+
+**Diagnostic steps**:
+```bash
+# Check the PackageRevisionSyncComplete condition
+kubectl get repository <repo-name> -n <namespace> \
+  -o jsonpath='{.status.conditions[?(@.type=="PackageRevisionSyncComplete")]}'
+
+# Check the controller logs for the failed PackageRevisions
+kubectl logs -n porch-system deployment/porch-controllers | grep "Failed to apply PackageRevision\|Failed to seed PackageRevision\|Failed to delete stale PackageRevision"
+```
+
+**Solutions** (by condition reason):
+- `PartialSyncFailure`: the condition message lists the first few failed PackageRevisions with their errors, and the controller logs list all of them. Fix the cause reported for each one.
+- `SyncFailed`: the PackageRevision sync could not run. Check the message and the controller logs.
+- `V1Alpha2SyncDisabled`: start the controller with `--repositories.create-v1alpha2-rpkg=true`, or remove the `porch.kpt.dev/v1alpha2-migration` annotation if the repository should not use v1alpha2.
+
+The condition reflects the last full sync, so after fixing the cause it stays `False` until the next one. Full syncs run every `--repositories.full-sync-frequency` (default 1 hour), or on the repository's `spec.sync.schedule`. After `PartialSyncFailure` or `SyncFailed`, the controller retries the full sync sooner, starting after 5 minutes and backing off to at most 30 minutes. To run one sooner, use `porchctl repo sync <repo-name> -n <namespace>`. It schedules a one-time full sync, by default one minute from now; use `--run-once` to choose a different time.
+
 ### One-time Sync Not Triggering
 
 **Problem**: `porchctl repo sync` command succeeds but sync does not happen

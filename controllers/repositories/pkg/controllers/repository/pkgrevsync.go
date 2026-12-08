@@ -25,6 +25,7 @@ import (
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
 	"github.com/kptdev/porch/pkg/repository"
 	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -36,26 +37,48 @@ const (
 	RepositoryLabel                = porchv1alpha2.RepositoryLabelKey
 )
 
+// packageRevisionSyncFailure records a single PackageRevision that could not be synced.
+type packageRevisionSyncFailure struct {
+	Name string
+	Err  error
+}
+
+// packageRevisionSyncResult summarises one pass of syncPackageRevisions.
+type packageRevisionSyncResult struct {
+	// Total is the number of PackageRevisions this controller created, updated, or tried to delete.
+	Total int
+	// Skipped is the number of user-created PackageRevisions (spec.source set) left alone.
+	Skipped int
+	// Failures lists the PackageRevisions that could not be applied or deleted,
+	// one entry per name.
+	Failures []packageRevisionSyncFailure
+}
+
 // syncPackageRevisions creates, updates, or deletes PackageRevision resources
 // to match the packages discovered by ListPackageRevisions.
 //
-// Individual apply/delete failures are logged but do not fail the sync.
-// The repo is considered healthy if git is reachable — etcd plumbing errors
-// (conflicts, quota, etc.) are transient and resolve on the next sync.
-//
-// TODO: When the system is fully async (PR controller active), introduce a
-// degraded condition on the Repository CR (e.g. PackageRevisionSyncComplete=False)
-// to surface partial sync failures to users without marking the repo as unhealthy.
-func (r *RepositoryReconciler) syncPackageRevisions(ctx context.Context, repo *configapi.Repository, pkgRevs []repository.PackageRevision) error {
+// Individual apply/delete failures do not fail the sync: the remaining
+// PackageRevisions are still synced, and the failures are returned in the result
+// so they can be surfaced via the PackageRevisionSyncComplete condition. The repo
+// stays Ready as long as git is reachable. An error is returned only when the sync
+// could not run at all (e.g. listing the existing PackageRevisions failed).
+func (r *RepositoryReconciler) syncPackageRevisions(ctx context.Context, repo *configapi.Repository, pkgRevs []repository.PackageRevision) (packageRevisionSyncResult, error) {
 	existingByName, err := r.listExistingPackageRevisions(ctx, repo)
 	if err != nil {
-		return err
+		return packageRevisionSyncResult{}, err
 	}
 
-	desiredNames := r.applyDesiredPackageRevisions(ctx, repo, pkgRevs, existingByName)
-	r.deleteStalePackageRevisions(ctx, existingByName, desiredNames)
+	desiredNames, managed, applyFailures := r.applyDesiredPackageRevisions(ctx, repo, pkgRevs, existingByName)
+	deleted, deleteFailures := r.deleteStalePackageRevisions(ctx, existingByName, desiredNames)
 
-	return nil
+	// desiredNames holds every discovered package revision, managed or skipped.
+	// Apply failures are always desired and delete failures never are, so the
+	// two lists cannot share a name.
+	return packageRevisionSyncResult{
+		Total:    managed + deleted,
+		Skipped:  len(desiredNames) - managed,
+		Failures: append(applyFailures, deleteFailures...),
+	}, nil
 }
 
 func (r *RepositoryReconciler) listExistingPackageRevisions(ctx context.Context, repo *configapi.Repository) (map[string]*porchv1alpha2.PackageRevision, error) {
@@ -73,9 +96,13 @@ func (r *RepositoryReconciler) listExistingPackageRevisions(ctx context.Context,
 	return result, nil
 }
 
-func (r *RepositoryReconciler) applyDesiredPackageRevisions(ctx context.Context, repo *configapi.Repository, pkgRevs []repository.PackageRevision, existingByName map[string]*porchv1alpha2.PackageRevision) map[string]bool {
+// applyDesiredPackageRevisions returns the names of all discovered package revisions,
+// how many it managed (excluding user-created ones), and the apply failures.
+func (r *RepositoryReconciler) applyDesiredPackageRevisions(ctx context.Context, repo *configapi.Repository, pkgRevs []repository.PackageRevision, existingByName map[string]*porchv1alpha2.PackageRevision) (map[string]bool, int, []packageRevisionSyncFailure) {
 	log := log.FromContext(ctx)
 	desiredNames := make(map[string]bool, len(pkgRevs))
+	managed := 0
+	var failures []packageRevisionSyncFailure
 	latestByName := computeLatestRevisions(ctx, pkgRevs)
 
 	for _, pkgRev := range pkgRevs {
@@ -92,24 +119,25 @@ func (r *RepositoryReconciler) applyDesiredPackageRevisions(ctx context.Context,
 		}
 
 		isLatest := latestByName[name]
-		desired, err := buildPackageRevision(ctx, repo, pkgRev, isLatest)
-		if err != nil {
-			log.Error(err, "Failed to build PackageRevision", "key", pkgRev.Key())
-			continue
-		}
+		desired := buildPackageRevision(ctx, repo, pkgRev, isLatest)
 		desiredNames[desired.Name] = true
+		managed++
 
 		// Apply repo-owned fields only when they changed, to avoid patch churn.
 		repoFieldsUpToDate := isUpdate && packageRevisionUpToDate(ex, desired)
 		if !repoFieldsUpToDate {
 			if err := r.applyPackageRevision(ctx, desired); err != nil {
+				failures = append(failures, packageRevisionSyncFailure{Name: desired.Name, Err: err})
 				continue // apply failed; retry on next sync
 			}
 		}
 
 		// applySeedFields reads the Kptfile from git, so skip it when already seeded.
 		if !repoFieldsUpToDate || !isSeeded(ex) {
-			r.applySeedFields(ctx, pkgRev, desired)
+			if err := r.applySeedFields(ctx, pkgRev, desired); err != nil {
+				failures = append(failures, packageRevisionSyncFailure{Name: desired.Name, Err: err})
+				continue // seeding failed; retry on next sync
+			}
 		}
 
 		switch {
@@ -122,11 +150,15 @@ func (r *RepositoryReconciler) applyDesiredPackageRevisions(ctx context.Context,
 		}
 	}
 
-	return desiredNames
+	return desiredNames, managed, failures
 }
 
-func (r *RepositoryReconciler) deleteStalePackageRevisions(ctx context.Context, existingByName map[string]*porchv1alpha2.PackageRevision, desiredNames map[string]bool) {
+// deleteStalePackageRevisions deletes repo-managed PackageRevisions that are no
+// longer desired. It returns how many it attempted to delete and the failures.
+func (r *RepositoryReconciler) deleteStalePackageRevisions(ctx context.Context, existingByName map[string]*porchv1alpha2.PackageRevision, desiredNames map[string]bool) (int, []packageRevisionSyncFailure) {
 	log := log.FromContext(ctx)
+	attempted := 0
+	var failures []packageRevisionSyncFailure
 	for name, ex := range existingByName {
 		if desiredNames[name] {
 			continue
@@ -138,10 +170,13 @@ func (r *RepositoryReconciler) deleteStalePackageRevisions(ctx context.Context, 
 			log.V(5).Info("skipping deletion of user-created PackageRevision", "name", name)
 			continue
 		}
-		if err := r.Delete(ctx, ex); err != nil {
+		attempted++
+		if err := r.Delete(ctx, ex); client.IgnoreNotFound(err) != nil {
 			log.Error(err, "Failed to delete stale PackageRevision", "name", name)
+			failures = append(failures, packageRevisionSyncFailure{Name: name, Err: err})
 		}
 	}
+	return attempted, failures
 }
 
 // applyPackageRevision applies repo-controller-owned spec and status fields
@@ -175,7 +210,8 @@ func (r *RepositoryReconciler) applyPackageRevision(ctx context.Context, pr *por
 // applySeedFields seeds Kptfile-derived fields (packageMetadata, readinessGates, labels,
 // annotations, publish metadata) via a dedicated field manager. Idempotent: the spec/status
 // appliers skip their patch when the fields already match.
-func (r *RepositoryReconciler) applySeedFields(ctx context.Context, pkgRev repository.PackageRevision, crd *porchv1alpha2.PackageRevision) {
+// The status is seeded only after the spec, as status.revision marks the package as seeded.
+func (r *RepositoryReconciler) applySeedFields(ctx context.Context, pkgRev repository.PackageRevision, crd *porchv1alpha2.PackageRevision) error {
 	log := log.FromContext(ctx)
 
 	lifecycle := porchv1alpha2.PackageRevisionLifecycle(pkgRev.Lifecycle(ctx))
@@ -189,19 +225,22 @@ func (r *RepositoryReconciler) applySeedFields(ctx context.Context, pkgRev repos
 	desiredPackageMetadata := porchv1alpha2.KptfileToPackageMetadata(kf)
 	desiredSourceLabels, desiredSourceAnnotations := sourceMetadata(pkgRev)
 
-	r.applySeedSpec(ctx, crd, desiredReadinessGates, desiredPackageMetadata, desiredSourceLabels, desiredSourceAnnotations)
-	r.applySeedStatus(ctx, crd, lifecycle, pkgRev, kf)
+	if err := r.applySeedSpec(ctx, crd, desiredReadinessGates, desiredPackageMetadata, desiredSourceLabels, desiredSourceAnnotations); err != nil {
+		return err
+	}
+	return r.applySeedStatus(ctx, crd, lifecycle, pkgRev, kf)
 }
 
 // applySeedSpec applies seed spec fields via SSA, skipping the patch when already up-to-date.
+// A Conflict (fields owned by the PackageRevision controller) is not an error.
 func (r *RepositoryReconciler) applySeedSpec(ctx context.Context, crd *porchv1alpha2.PackageRevision,
 	desiredReadinessGates []porchv1alpha2.ReadinessGate, desiredPackageMetadata *porchv1alpha2.PackageMetadata,
-	desiredSourceLabels, desiredSourceAnnotations map[string]string) {
+	desiredSourceLabels, desiredSourceAnnotations map[string]string) error {
 	log := log.FromContext(ctx)
 
 	if specFieldsUpToDate(crd, desiredReadinessGates, desiredPackageMetadata, desiredSourceLabels, desiredSourceAnnotations) {
 		log.V(5).Info("Seed spec fields unchanged, skipping spec patch", "name", crd.Name)
-		return
+		return nil
 	}
 
 	seedObjMeta := metav1.ObjectMeta{Name: crd.Name, Namespace: crd.Namespace}
@@ -222,8 +261,16 @@ func (r *RepositoryReconciler) applySeedSpec(ctx context.Context, crd *porchv1al
 			PackageMetadata: desiredPackageMetadata,
 		},
 	}
-	if err := r.Patch(ctx, seedSpec, client.Apply, client.FieldOwner(fieldManagerRepoControllerSeed)); err != nil {
-		log.Info("Seed spec apply failed", "name", crd.Name, "err", err)
+	err := r.Patch(ctx, seedSpec, client.Apply, client.FieldOwner(fieldManagerRepoControllerSeed))
+	switch {
+	case err == nil:
+		return nil
+	case apierrors.IsConflict(err):
+		log.V(3).Info("Seed spec apply skipped (fields owned by PR controller)", "name", crd.Name, "err", err)
+		return nil
+	default:
+		log.Error(err, "Failed to seed PackageRevision spec", "name", crd.Name)
+		return fmt.Errorf("failed to seed spec: %w", err)
 	}
 }
 
@@ -232,9 +279,7 @@ func (r *RepositoryReconciler) applySeedSpec(ctx context.Context, crd *porchv1al
 // matching the PR controller's post-render behavior for immediate kubectl -l queryability.
 func (r *RepositoryReconciler) buildSeedObjectLabels(desiredSourceLabels map[string]string, desiredPackageMetadata *porchv1alpha2.PackageMetadata) map[string]string {
 	objMetaLabels := make(map[string]string)
-	for k, v := range desiredSourceLabels {
-		objMetaLabels[k] = v
-	}
+	maps.Copy(objMetaLabels, desiredSourceLabels)
 	if desiredPackageMetadata != nil && len(desiredPackageMetadata.Labels) > 0 {
 		for k, v := range desiredPackageMetadata.Labels {
 			// Escape "/" as "__" to fit Kubernetes label key constraints.
@@ -247,8 +292,9 @@ func (r *RepositoryReconciler) buildSeedObjectLabels(desiredSourceLabels map[str
 
 // applySeedStatus applies seed status fields via SSA with a dedicated field manager.
 // Skips the patch if fields already match the desired state (optimization).
+// A Conflict (fields owned by the PackageRevision controller) is not an error.
 func (r *RepositoryReconciler) applySeedStatus(ctx context.Context, crd *porchv1alpha2.PackageRevision, lifecycle porchv1alpha2.PackageRevisionLifecycle,
-	pkgRev repository.PackageRevision, kf kptfilev1.KptFile) {
+	pkgRev repository.PackageRevision, kf kptfilev1.KptFile) error {
 	log := log.FromContext(ctx)
 
 	desiredPackageConditions := porchv1alpha2.KptfileToPackageConditions(kf)
@@ -256,7 +302,7 @@ func (r *RepositoryReconciler) applySeedStatus(ctx context.Context, crd *porchv1
 
 	if statusFieldsUpToDate(crd, desiredPackageConditions, desiredRevision, desiredPublishedBy, desiredPublishedAt) {
 		log.V(5).Info("Seed status fields unchanged, skipping status patch", "name", crd.Name)
-		return
+		return nil
 	}
 
 	seedStatus := porchv1alpha2.PackageRevisionStatus{
@@ -270,8 +316,16 @@ func (r *RepositoryReconciler) applySeedStatus(ctx context.Context, crd *porchv1
 		ObjectMeta: metav1.ObjectMeta{Name: crd.Name, Namespace: crd.Namespace},
 		Status:     seedStatus,
 	}
-	if err := r.Status().Patch(ctx, statusObj, client.Apply, client.FieldOwner(fieldManagerRepoControllerSeed)); err != nil {
-		log.V(3).Info("Seed status apply skipped (fields likely owned by PR controller)", "name", crd.Name, "err", err)
+	err := r.Status().Patch(ctx, statusObj, client.Apply, client.FieldOwner(fieldManagerRepoControllerSeed))
+	switch {
+	case err == nil:
+		return nil
+	case apierrors.IsConflict(err):
+		log.V(3).Info("Seed status apply skipped (fields owned by PR controller)", "name", crd.Name, "err", err)
+		return nil
+	default:
+		log.Error(err, "Failed to seed PackageRevision status", "name", crd.Name)
+		return fmt.Errorf("failed to seed status: %w", err)
 	}
 }
 
@@ -421,7 +475,7 @@ func resourcesSizeBytesUpToDate(existing, desired int64) bool {
 // Lifecycle is determined from git state for discovered packages.
 // Other seed fields (ReadinessGates, PackageMetadata, publish metadata) are applied
 // separately via applySeedFields on create.
-func buildPackageRevision(ctx context.Context, repo *configapi.Repository, pkgRev repository.PackageRevision, isLatest bool) (*porchv1alpha2.PackageRevision, error) {
+func buildPackageRevision(ctx context.Context, repo *configapi.Repository, pkgRev repository.PackageRevision, isLatest bool) *porchv1alpha2.PackageRevision {
 	key := pkgRev.Key()
 	_, upstreamLock, _ := pkgRev.GetUpstreamLock(ctx)
 	_, selfLock, _ := pkgRev.GetLock(ctx)
@@ -468,7 +522,7 @@ func buildPackageRevision(ctx context.Context, repo *configapi.Repository, pkgRe
 		Status: status,
 	}
 
-	return crd, nil
+	return crd
 }
 
 // computeLatestRevisions determines which revision is the latest (highest

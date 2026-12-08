@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -28,6 +29,12 @@ import (
 	api "github.com/kptdev/porch/api/porchconfig/v1alpha1"
 	"github.com/kptdev/porch/pkg/repository"
 	"github.com/robfig/cron/v3"
+)
+
+// Bounds of the delay before a full sync is retried after PackageRevisions failed to sync.
+const (
+	pkgRevSyncRetryMin = 5 * time.Minute
+	pkgRevSyncRetryMax = 30 * time.Minute
 )
 
 // OperationType defines the type of operation
@@ -52,6 +59,10 @@ type SyncResult struct {
 	Status       RepositoryStatus
 	Error        error
 	NextSyncTime *time.Time
+	// PkgRevSync says what to do with the PackageRevisionSyncComplete condition.
+	// The zero value leaves it unchanged (e.g. when the sync failed before the
+	// PackageRevision sync step).
+	PkgRevSync pkgRevSyncConditionUpdate
 }
 
 // Sync handles repository synchronization operations
@@ -63,7 +74,7 @@ type Sync struct {
 func (s *Sync) HandleSync(ctx context.Context, repo *api.Repository) SyncResult {
 	log := log.FromContext(ctx)
 
-	packageCount, commitHash, err := s.reconciler.syncRepository(ctx, repo)
+	packageCount, commitHash, pkgRevSync, err := s.reconciler.syncRepository(ctx, repo)
 
 	if err != nil {
 		repoURL, _, _ := getRepoFields(repo)
@@ -99,9 +110,12 @@ func (s *Sync) HandleSync(ctx context.Context, repo *api.Repository) SyncResult 
 	repo.Status.GitCommitHash = commitHash
 
 	next := s.reconciler.calculateNextFullSyncTime(repo)
+	if retry, ok := pkgRevSyncRetryTime(pkgRevSync.resolve(repo.Status.Conditions), now.Time); ok && retry.Before(next) {
+		next = retry
+	}
 	repo.Status.NextFullSyncTime = &metav1.Time{Time: next}
 
-	return SyncResult{Status: RepositoryStatusReady, Error: nil, NextSyncTime: &next}
+	return SyncResult{Status: RepositoryStatusReady, Error: nil, NextSyncTime: &next, PkgRevSync: pkgRevSync}
 }
 
 // PerformAsyncSync performs repository sync in background goroutine
@@ -110,7 +124,7 @@ func (s *Sync) PerformAsyncSync(ctx context.Context, repo *api.Repository) {
 
 	result := s.HandleSync(ctx, repo)
 
-	if statusErr := s.reconciler.updateRepoStatusWithBackoff(ctx, repo, result.Status, result.Error, result.NextSyncTime); statusErr != nil {
+	if statusErr := s.reconciler.updateRepoStatusWithPkgRevSync(ctx, repo, result.Status, result.Error, result.NextSyncTime, result.PkgRevSync); statusErr != nil {
 		if client.IgnoreNotFound(statusErr) == nil {
 			log.V(1).Info("Repository deleted during sync")
 			return
@@ -126,14 +140,18 @@ func (s *Sync) PerformAsyncSync(ctx context.Context, repo *api.Repository) {
 	}
 }
 
-// syncRepository performs repository synchronization and returns sync metadata
-func (r *RepositoryReconciler) syncRepository(ctx context.Context, repo *api.Repository) (packageCount int, commitHash string, err error) {
+// syncRepository performs repository synchronization and returns sync metadata.
+//
+// pkgRevSync describes the PackageRevisionSyncComplete condition outcome. It is
+// left as the zero value (keep unchanged) when the sync fails before reaching the
+// PackageRevision sync step, because Ready=False already reports those failures.
+func (r *RepositoryReconciler) syncRepository(ctx context.Context, repo *api.Repository) (packageCount int, commitHash string, pkgRevSync pkgRevSyncConditionUpdate, err error) {
 	log := log.FromContext(ctx)
 
 	if err := r.Cache.CheckRepositoryConnectivity(ctx, repo); err != nil {
 		repoURL, _, _ := getRepoFields(repo)
 		log.Error(err, "Repository connectivity check failed", "repo", repo.Name, "repoURL", repoURL)
-		return 0, "", err
+		return 0, "", pkgRevSyncConditionUpdate{}, err
 	}
 
 	// Reject an incompatible rehome before opening: with createBranch=true, open
@@ -142,20 +160,20 @@ func (r *RepositoryReconciler) syncRepository(ctx context.Context, repo *api.Rep
 	if err := r.Cache.ValidateRepositoryHistory(ctx, repo); err != nil {
 		repoURL, _, _ := getRepoFields(repo)
 		log.Error(err, "Repository history validation failed", "repo", repo.Name, "repoURL", repoURL)
-		return 0, "", err
+		return 0, "", pkgRevSyncConditionUpdate{}, err
 	}
 
 	repoHandle, err := r.Cache.OpenRepository(ctx, repo)
 	if err != nil {
 		repoURL, _, _ := getRepoFields(repo)
 		log.Error(err, "Failed to open repository for sync", "repo", repo.Name, "repoURL", repoURL)
-		return 0, "", err
+		return 0, "", pkgRevSyncConditionUpdate{}, err
 	}
 
 	if err := repoHandle.Refresh(ctx); err != nil {
 		repoURL, branch, _ := getRepoFields(repo)
 		log.Error(err, "Repository refresh failed", "repo", repo.Name, "repoURL", repoURL, "branch", branch)
-		return 0, "", err
+		return 0, "", pkgRevSyncConditionUpdate{}, err
 	}
 
 	// For normal sync, discover all packages (git-backed; DB-backed if pushDraftsToGit=true)
@@ -163,18 +181,26 @@ func (r *RepositoryReconciler) syncRepository(ctx context.Context, repo *api.Rep
 	if err != nil {
 		repoURL, _, directory := getRepoFields(repo)
 		log.Error(err, "Repository package listing failed", "repo", repo.Name, "repoURL", repoURL, "directory", directory)
-		return 0, "", err
+		return 0, "", pkgRevSyncConditionUpdate{}, err
 	}
 
 	// For v1alpha2 migration, discover DB-only packages (Draft & Proposed) separately
-	if r.CreateV1Alpha2Rpkg && repo.Annotations[api.AnnotationKeyV1Alpha2Migration] == api.AnnotationValueMigrationEnabled {
-		r.syncV1Alpha2Migration(ctx, repo, repoHandle, allPkgRevs)
+	switch {
+	case repo.Annotations[api.AnnotationKeyV1Alpha2Migration] != api.AnnotationValueMigrationEnabled:
+		// Not a v1alpha2 repo: no PackageRevisions are synced, so the condition does not apply.
+		pkgRevSync = removePkgRevSyncCondition()
+	case !r.CreateV1Alpha2Rpkg:
+		log.Info("Repository is annotated for v1alpha2 but v1alpha2 PackageRevision creation is disabled; PackageRevisions are not being synced",
+			"repo", repo.Name)
+		pkgRevSync = setPkgRevSyncCondition(pkgRevSyncDisabledCondition(repo))
+	default:
+		pkgRevSync = setPkgRevSyncCondition(r.syncV1Alpha2Migration(ctx, repo, repoHandle, allPkgRevs))
 	}
 
 	// Get commit hash (best effort - don't fail sync if this fails)
 	commitHash, _ = repoHandle.BranchCommitHash(ctx)
 
-	return len(allPkgRevs), commitHash, nil
+	return len(allPkgRevs), commitHash, pkgRevSync, nil
 }
 
 // determineSyncDecision decides what operation is needed and when to requeue
@@ -305,6 +331,11 @@ func (r *RepositoryReconciler) isFullSyncDue(repo *api.Repository) bool {
 	lastFullSync := r.getLastFullSyncTime(repo)
 	if lastFullSync.IsZero() {
 		log.FromContext(context.Background()).Info("Full sync due: no previous sync")
+		return true
+	}
+
+	if retry, ok := pkgRevSyncRetryTime(findPkgRevSyncCondition(repo), lastFullSync); ok && !time.Now().Before(retry) {
+		log.FromContext(context.Background()).Info("Full sync due: retrying after PackageRevision sync failure", "lastFullSync", lastFullSync.Format(time.RFC3339))
 		return true
 	}
 
@@ -439,6 +470,12 @@ func (r *RepositoryReconciler) calculateNextSyncInterval(repo *api.Repository) t
 		}
 	}
 
+	if retry, ok := pkgRevSyncRetryTime(findPkgRevSyncCondition(repo), lastFullSync); ok {
+		if untilRetry := time.Until(retry); untilRetry > 0 && untilRetry < nextFullSync {
+			nextFullSync = untilRetry
+		}
+	}
+
 	// Return the minimum of health check and full sync intervals
 	if nextHealthCheck < nextFullSync {
 		return nextHealthCheck
@@ -493,6 +530,27 @@ func (r *RepositoryReconciler) calculateNextFullSyncTime(repo *api.Repository) t
 		}
 	}
 	return time.Now().Add(r.FullSyncFrequency)
+}
+
+// pkgRevSyncRetryTime returns when to retry the full sync that ended at lastFullSync
+// with condition PackageRevisionSyncComplete=False (PartialSyncFailure or SyncFailed).
+// ok is false when no retry is needed.
+//
+// The delay is how long the condition has been False, kept between pkgRevSyncRetryMin
+// and pkgRevSyncRetryMax, so it about doubles with each failed retry. LastTransitionTime
+// only moves when the status changes, so a clean sync resets the backoff and no attempt
+// count has to be stored.
+func pkgRevSyncRetryTime(condition *metav1.Condition, lastFullSync time.Time) (time.Time, bool) {
+	if condition == nil || condition.Status != metav1.ConditionFalse || lastFullSync.IsZero() ||
+		(condition.Reason != api.ReasonPartialSyncFailure && condition.Reason != api.ReasonSyncFailed) {
+		return time.Time{}, false
+	}
+	delay := min(max(lastFullSync.Sub(condition.LastTransitionTime.Time), pkgRevSyncRetryMin), pkgRevSyncRetryMax)
+	return lastFullSync.Add(delay), true
+}
+
+func findPkgRevSyncCondition(repo *api.Repository) *metav1.Condition {
+	return meta.FindStatusCondition(repo.Status.Conditions, api.RepositoryPackageRevisionSyncComplete)
 }
 
 // getRunOnceAt safely extracts runOnceAt from repository spec
