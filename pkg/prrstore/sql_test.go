@@ -1306,3 +1306,32 @@ func (s *PRRStoreTestSuite) TestConcurrentSweepNeverRemovesContentAWriteUses() {
 		s.Equal(content, got["a.yaml"])
 	}
 }
+
+// A writer may wait on the revision lock long after its transaction began, so blob times must come from the
+// upsert itself; the transaction start would leave a refreshed blob already old to the sweep.
+func (s *PRRStoreTestSuite) TestBlobUpsertIsStampedAtTheStatement() {
+	const reused, fresh = "prr-stamp reused", "prr-stamp fresh"
+	_, err := s.pool.Exec(s.ctx, `INSERT INTO resource_blobs (content_hash, value, created) VALUES ($1, $2, now() - interval '1 hour')`,
+		resourceblobs.Hash(reused), reused)
+	s.Require().NoError(err)
+
+	tx, err := s.pool.Begin(s.ctx)
+	s.Require().NoError(err)
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	var txStart time.Time
+	s.Require().NoError(tx.QueryRow(s.ctx, `SELECT now()::timestamp`).Scan(&txStart))
+	_, err = tx.Exec(s.ctx, `SELECT pg_sleep(0.3)`)
+	s.Require().NoError(err)
+
+	blobs := map[string]string{string(resourceblobs.Hash(reused)): reused, string(resourceblobs.Hash(fresh)): fresh}
+	for _, stmt := range resourceblobs.UpsertStatements(blobs, time.Minute) {
+		_, err := tx.Exec(s.ctx, stmt.SQL, stmt.Args...)
+		s.Require().NoError(err)
+	}
+	for _, content := range []string{reused, fresh} {
+		var created time.Time
+		s.Require().NoError(tx.QueryRow(s.ctx, `SELECT created FROM resource_blobs WHERE content_hash = $1`,
+			resourceblobs.Hash(content)).Scan(&created))
+		s.Greater(created.Sub(txStart), 200*time.Millisecond, "%q is stamped after the wait, not at transaction start", content)
+	}
+}

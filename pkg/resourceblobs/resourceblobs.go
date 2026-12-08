@@ -157,10 +157,12 @@ type Statement struct {
 	Args []any
 }
 
-const upsertSQL = `INSERT INTO resource_blobs (content_hash, value)
-				SELECT h, v FROM unnest($1::bytea[], $2::text[]) AS t(h, v)
-				ON CONFLICT (content_hash) DO UPDATE SET created = now()
-				WHERE resource_blobs.created < now() - make_interval(secs => $3::double precision)`
+// upsertSQL stamps blobs with statement_timestamp(), not now(): now() is the transaction start, which can be long
+// before the upsert when the caller waited for a lock, and would leave a refreshed blob already old to the sweep.
+const upsertSQL = `INSERT INTO resource_blobs (content_hash, value, created)
+				SELECT h, v, statement_timestamp() FROM unnest($1::bytea[], $2::text[]) AS t(h, v)
+				ON CONFLICT (content_hash) DO UPDATE SET created = statement_timestamp()
+				WHERE resource_blobs.created < statement_timestamp() - make_interval(secs => $3::double precision)`
 
 // UpsertStatements stores blobs, keyed by string(hash). A blob that already exists is left alone unless it is older
 // than touchAfter, in which case its created time is refreshed so the sweep cannot remove it before the caller
