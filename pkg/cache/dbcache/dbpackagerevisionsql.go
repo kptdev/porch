@@ -432,6 +432,14 @@ func pkgRevUpdateDB(ctx context.Context, pr *dbPackageRevision, updateResources 
 	`
 	}
 
+	// Draft/Proposed rows use updated/updatedBy as last-modification (ResourceVersion).
+	// After publish those same columns are status.publishedAt/publishedBy, so they
+	// must not be reset by label, finalizer, or other metadata-only writes.
+	if !porchapi.LifecycleIsPublished(pr.lifecycle) {
+		pr.updated = time.Now()
+		pr.updatedBy = getCurrentUser()
+	}
+
 	klog.V(6).Infof("pkgRevUpdateDB: running query %q on package revision %+v", sqlStatement, pr)
 
 	lastPushedDbUpdated := lastPushedDbUpdatedAsNullTime(pr)
@@ -562,9 +570,10 @@ func backfillKptfileMeta(ctx context.Context) error {
 	type row struct{ ns, name, specJSON, kfYAML string }
 
 	sqlSelect := `
-		SELECT pr.k8s_name_space, pr.k8s_name, pr.spec, r.resource_value
+		SELECT pr.k8s_name_space, pr.k8s_name, pr.spec, b.value
 		FROM package_revisions pr
 		JOIN resources r ON pr.k8s_name_space = r.k8s_name_space AND pr.k8s_name = r.k8s_name
+		JOIN ` + resourceBlobJoinOn + `
 		WHERE pr.kptfile_status = '{}' AND r.resource_key = 'Kptfile'
 		ORDER BY pr.k8s_name_space, pr.k8s_name
 		LIMIT $1

@@ -213,8 +213,14 @@ func (v *PackageRevisionValidator) validateRepositoryAnnotation(ctx context.Cont
 // Filters by spec.repositoryName (present at creation) rather than the repository label
 // (applied async by the PR controller) to avoid a race on concurrent CREATEs.
 func (v *PackageRevisionValidator) validateWorkspaceUniqueness(ctx context.Context, pr *v1alpha2.PackageRevision) error {
+	// Indexed by repository/package/workspace in the cache, so only the matching
+	// candidates are copied instead of every PackageRevision in the namespace.
+	// The exact comparison below stays, so the index key only has to narrow the set.
 	prList := &v1alpha2.PackageRevisionList{}
-	if err := v.client.List(ctx, prList, client.InNamespace(pr.Namespace)); err != nil {
+	if err := v.client.List(ctx, prList,
+		client.InNamespace(pr.Namespace),
+		client.MatchingFields{WorkspaceKeyIndex: WorkspaceKey(pr.Spec.RepositoryName, pr.Spec.PackageName, pr.Spec.WorkspaceName)},
+	); err != nil {
 		return fmt.Errorf("failed to list PackageRevisions for workspace uniqueness check: %w", err)
 	}
 
@@ -342,7 +348,8 @@ func upgradeEqual(u1, u2 *v1alpha2.PackageUpgradeSpec) bool {
 	return u1.OldUpstream.Name == u2.OldUpstream.Name &&
 		u1.NewUpstream.Name == u2.NewUpstream.Name &&
 		u1.CurrentPackage.Name == u2.CurrentPackage.Name &&
-		u1.Strategy == u2.Strategy
+		u1.Strategy == u2.Strategy &&
+		u1.ForceUpgrade == u2.ForceUpgrade
 }
 
 // subpackageOperationChanged returns true if the SubpackageOperation has been set or changed.
@@ -538,3 +545,13 @@ func (v *PackageRevisionValidator) unmarshalInto(raw []byte, target any, fieldNa
 // PackageRevisions each package references as an upstream. The controller
 // registers it, and the deletion guard queries it. It is not a spec or status field.
 const UpstreamNameIndex = "index.upstreamNames"
+
+// WorkspaceKeyIndex is the controller cache index over the repository, package
+// and workspace of each PackageRevision. The controller registers it, and the
+// workspace uniqueness check queries it. It is not a spec or status field.
+const WorkspaceKeyIndex = "index.workspaceKey"
+
+// WorkspaceKey builds the WorkspaceKeyIndex value for a repository, package and workspace.
+func WorkspaceKey(repositoryName, packageName, workspaceName string) string {
+	return repositoryName + "/" + packageName + "/" + workspaceName
+}

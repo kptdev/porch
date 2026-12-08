@@ -1,5 +1,5 @@
 /*
-Copyright 2024-2025 The kpt Authors
+Copyright 2024-2026 The kpt Authors
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -13,7 +13,12 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 */
+DROP TABLE IF EXISTS package_revision_resources;
+DROP TABLE IF EXISTS prr_resource_versions;
+
 DROP TABLE IF EXISTS resources;
+
+DROP TABLE IF EXISTS resource_blobs;
 
 DROP TABLE IF EXISTS package_revisions;
 DROP FUNCTION IF EXISTS check_package_revisions_columns;

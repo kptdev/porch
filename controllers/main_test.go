@@ -162,6 +162,31 @@ func TestCertDir(t *testing.T) {
 	}
 }
 
+// --- log-verbosity flag ---
+
+func parseLogVerbosity(args []string) int {
+	logVerbosity = 0
+	parseFlags(flag.NewFlagSet("test", flag.ContinueOnError), args)
+	return logVerbosity
+}
+
+func TestLogVerbosity(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want int
+	}{
+		{"default keeps the previous verbosity", nil, 2},
+		{"override", []string{"--log-verbosity=3"}, 3},
+		{"zero", []string{"--log-verbosity=0"}, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, parseLogVerbosity(tt.args))
+		})
+	}
+}
+
 // --- prePopulateFunctionConfigStore ---
 
 func TestPrePopulateFunctionConfigStore_Success(t *testing.T) {

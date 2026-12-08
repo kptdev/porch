@@ -1,4 +1,4 @@
-// Copyright 2022 The kpt Authors
+// Copyright 2022, 2026 The kpt Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -121,6 +121,23 @@ func TestGetResources(t *testing.T) {
 	assert.NotNil(t, result)
 	assert.IsType(t, &porchapi.PackageRevisionResources{}, result)
 
+	// Get clears DisableRender so a later update must set it explicitly.
+	mockPkgRev := mockrepo.NewMockPackageRevision(t)
+	returned := &porchapi.PackageRevisionResources{
+		Spec: porchapi.PackageRevisionResourcesSpec{DisableRender: true},
+	}
+	mockEngine.On("ListPackageRevisions", mock.Anything, mock.Anything).Return([]repository.PackageRevision{
+		mockPkgRev,
+	}, nil).Once()
+	mockPkgRev.On("KubeObjectName").Return(pkgRevName)
+	mockPkgRev.On("GetFilteredResources", mock.Anything, mock.Anything).Return(returned, nil)
+	mockPkgRev.On("Lifecycle", mock.Anything).Return(porchapi.PackageRevisionLifecycle("Draft"))
+	result, err = packagerevisionresources.Get(ctx, pkgRevName, nil)
+	require.NoError(t, err)
+	got, ok := result.(*porchapi.PackageRevisionResources)
+	require.True(t, ok)
+	assert.False(t, got.Spec.DisableRender)
+
 	//=========================================================================================
 
 	// PRR Not found case
@@ -133,12 +150,13 @@ func TestGetResources(t *testing.T) {
 	//=========================================================================================
 
 	// Error from GetFilteredResources
-	mockPkgRev := mockrepo.NewMockPackageRevision(t)
+	mockPkgRev = mockrepo.NewMockPackageRevision(t)
 	mockEngine.On("ListPackageRevisions", mock.Anything, mock.Anything).Return([]repository.PackageRevision{
 		mockPkgRev,
 	}, nil).Once()
 	mockPkgRev.On("KubeObjectName").Return(pkgRevName)
 	mockPkgRev.On("GetFilteredResources", mock.Anything, mock.Anything).Return(nil, errors.New("error getting resources")).Once()
+	mockPkgRev.On("Lifecycle", mock.Anything).Return(porchapi.PackageRevisionLifecycle("Draft"))
 
 	result, err = packagerevisionresources.Get(ctx, pkgRevName, nil)
 	assert.Error(t, err)
@@ -184,7 +202,7 @@ func TestGetResources(t *testing.T) {
 func TestUpdatePartialResultUsesSubmittedFiles(t *testing.T) {
 	// given
 	mockClient, mockEngine := setupResourcesTest(t)
-	mockClient.On("Get", mock.Anything, mock.Anything, mock.AnythingOfType("*v1alpha1.Repository"), mock.Anything).Return(nil)
+	stubRepositoryGet(mockClient, nil) // v1alpha1 repository
 	mockPkgRev := mockrepo.NewMockPackageRevision(t)
 	pkgRevName := "repo.1234567890.ws"
 	oldKptfile := "old-kptfile"
@@ -204,6 +222,7 @@ func TestUpdatePartialResultUsesSubmittedFiles(t *testing.T) {
 		mockPkgRev,
 	}, nil)
 	mockPkgRev.On("KubeObjectName").Return(pkgRevName)
+	mockPkgRev.On("Lifecycle", mock.Anything).Return(porchapi.PackageRevisionLifecycleDraft, nil).Once()
 	mockPkgRev.On("GetResources", mock.Anything).Return(oldResources, nil)
 	mockEngine.On("UpdatePackageResources", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, selector.Partial).
 		Run(func(args mock.Arguments) {
@@ -214,7 +233,7 @@ func TestUpdatePartialResultUsesSubmittedFiles(t *testing.T) {
 				"deploy.yaml":         "changed-by-render",
 			}
 		}).
-		Return(mockPkgRev, (*porchapi.RenderStatus)(nil), nil)
+		Return(mockPkgRev, (*kptfilev1.RenderStatus)(nil), nil)
 	mockPkgRev.On("GetFilteredResources", mock.Anything, matchPRRGetFiles(kptfilev1.KptFileName)).
 		Return(&porchapi.PackageRevisionResources{
 			Spec: porchapi.PackageRevisionResourcesSpec{

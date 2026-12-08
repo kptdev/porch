@@ -20,6 +20,7 @@ import (
 
 	"github.com/kptdev/porch/pkg/cache/repomap"
 	cachetypes "github.com/kptdev/porch/pkg/cache/types"
+	"github.com/kptdev/porch/pkg/renderscheduler"
 )
 
 var _ cachetypes.CacheFactory = &DBCacheFactory{}
@@ -27,7 +28,7 @@ var _ cachetypes.CacheFactory = &DBCacheFactory{}
 type DBCacheFactory struct {
 }
 
-func (f *DBCacheFactory) NewCache(ctx context.Context, options cachetypes.CacheOptions) (cachetypes.Cache, error) {
+func (f *DBCacheFactory) NewCache(ctx context.Context, options cachetypes.CacheOptions, renderScheduler *renderscheduler.RenderScheduler) (cachetypes.Cache, error) {
 	_, span := tracer.Start(ctx, "DbCacheFactory::NewCache")
 	defer span.End()
 
@@ -43,8 +44,13 @@ func (f *DBCacheFactory) NewCache(ctx context.Context, options cachetypes.CacheO
 		return nil, fmt.Errorf("upstream_ref_name backfill failed: %w", err)
 	}
 
+	// Package revision deletes remove file mappings only; this frees the file contents nothing references any more.
+	// The caller's context may belong to a single request or reconcile, so the sweeper must outlive it.
+	resourceBlobTimings = resourceBlobSweepTimingsFromEnv()
+	go runResourceBlobSweeper(context.WithoutCancel(ctx), resourceBlobTimings.interval)
 	return &dbCache{
-		repositories: repomap.SafeRepoMap{},
-		options:      options,
+		repositories:    repomap.SafeRepoMap{},
+		options:         options,
+		renderScheduler: renderScheduler,
 	}, nil
 }
