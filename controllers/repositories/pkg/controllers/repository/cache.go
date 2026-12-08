@@ -208,6 +208,8 @@ func (r *RepositoryReconciler) setupDBCacheOptionsFromEnv() (cachetypes.DBCacheO
 	case "pgx":
 		if dbSSLMode == "" || dbSSLMode == "disable" {
 			connStr = fmt.Sprintf("postgres://%s:%s@%s/%s?sslmode=disable", dbUser, dbUserPass, net.JoinHostPort(dbHost, dbPort), dbName)
+		} else if dbUserPass != "" {
+			connStr = fmt.Sprintf("postgres://%s:%s@%s/%s?sslmode=%s", dbUser, dbUserPass, net.JoinHostPort(dbHost, dbPort), dbName, dbSSLMode)
 		} else {
 			connStr = fmt.Sprintf("postgres://%s@%s/%s?sslmode=%s", dbUser, net.JoinHostPort(dbHost, dbPort), dbName, dbSSLMode)
 		}

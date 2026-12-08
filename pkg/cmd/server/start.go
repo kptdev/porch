@@ -277,7 +277,7 @@ func (o *PorchServerOptions) setupDBCacheConn() error {
 	if dbUser == "" {
 		missingVars = append(missingVars, "DB_USER")
 	}
-	// DB_PASSWORD is not needed if SSL mode is set.
+
 	if dbSSLMode == "" || dbSSLMode == "disable" {
 		if dbUserPass == "" {
 			missingVars = append(missingVars, "DB_PASSWORD")
@@ -294,6 +294,8 @@ func (o *PorchServerOptions) setupDBCacheConn() error {
 	case "pgx":
 		if dbSSLMode == "" || dbSSLMode == "disable" {
 			connStr = fmt.Sprintf("postgres://%s:%s@%s/%s?sslmode=disable", dbUser, dbUserPass, net.JoinHostPort(dbHost, dbPort), dbName)
+		} else if dbUserPass != "" {
+			connStr = fmt.Sprintf("postgres://%s:%s@%s/%s?sslmode=%s", dbUser, dbUserPass, net.JoinHostPort(dbHost, dbPort), dbName, dbSSLMode)
 		} else {
 			connStr = fmt.Sprintf("postgres://%s@%s/%s?sslmode=%s", dbUser, net.JoinHostPort(dbHost, dbPort), dbName, dbSSLMode)
 		}

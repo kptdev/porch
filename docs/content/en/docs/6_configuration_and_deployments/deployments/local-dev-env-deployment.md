@@ -39,10 +39,17 @@ Choose your cache backend:
 make run-in-kind
 ```
 
-**Option B: Database Cache**
+**Option B: Database Cache (Bitnami PostgreSQL)**
 ```bash
 make run-in-kind-db-cache
 ```
+
+**Option C: Database Cache (CloudNativePG)**
+```bash
+make run-in-kind-db-cache-cnpg
+```
+
+Requires Helm for the CNPG operator install. See [deployments/cnpg/README.md](https://github.com/kptdev/porch/blob/main/deployments/cnpg/README.md).
 
 ## Verification
 

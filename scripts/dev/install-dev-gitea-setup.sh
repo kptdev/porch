@@ -139,9 +139,9 @@ fi
 kpt live init || true
 kpt live apply --inventory-policy=adopt
 echo "Waiting for gitea deployment to become ready..."
-kubectl wait deployment gitea --for=condition=Available --namespace=gitea --timeout=120s
+kubectl wait deployment gitea --for=condition=Available --namespace=gitea --timeout=500s
 echo "Waiting for gitea pod to become ready..."
-kubectl wait pod -l app=gitea --for=condition=Ready --namespace=gitea --timeout=90s
+kubectl wait pod -l app=gitea --for=condition=Ready --namespace=gitea --timeout=500s
  
 ###############################################################
  

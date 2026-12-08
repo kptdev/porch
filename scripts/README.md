@@ -16,7 +16,7 @@ Reusable functions and utilities sourced by other scripts.
 Scripts for building, configuring, and deploying Porch to kind clusters.
 
 - `create-deployment-config.sh` - Main entry point for deployment configuration
-- `create-deployment-blueprint.sh` - Generates the complete deployment package with kpt
+- `create-deployment-blueprint.sh` - Generates the complete deployment package with kpt (`PORCH_POSTGRES_BACKEND` for Bitnami vs CNPG)
 - `load-images-to-kind.sh` - Builds and loads Docker images into kind cluster
 - `reload-component.sh` - Rebuilds and reloads a single component (server, controllers, function-runner)
 - `remove-porch-server-from-deployment-config.sh` - Removes porch-server, routes to local instance
