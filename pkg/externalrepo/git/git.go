@@ -411,7 +411,7 @@ func (r *gitRepository) listPackageRevisions(ctx context.Context, filter reposit
 			return nil, err
 		}
 	case filter.Fresh:
-		if err := r.fetchIfStale(ctx); err != nil {
+		if err := r.fetchIfStale(ctx, freshFetchMaxAge); err != nil {
 			return nil, err
 		}
 	}
@@ -1225,18 +1225,18 @@ func (r *gitRepository) fetchRemoteRepository(ctx context.Context) error {
 	return fmt.Errorf("cannot fetch repository %s: %w", r.Key(), err)
 }
 
-// freshFetchMaxAge: Fresh listings reuse a fetch younger than this. A var so tests can widen it.
-var freshFetchMaxAge = time.Second
+// freshFetchMaxAge: Fresh listings reuse a fetch younger than this.
+const freshFetchMaxAge = time.Second
 
-// fetchIfStale fetches the remote unless the shared clone was fetched within freshFetchMaxAge.
-func (r *gitRepository) fetchIfStale(ctx context.Context) error {
-	if r.sharedDir.fetchedWithin(freshFetchMaxAge) {
+// fetchIfStale fetches the remote unless the shared clone was fetched within maxAge.
+func (r *gitRepository) fetchIfStale(ctx context.Context, maxAge time.Duration) error {
+	if r.sharedDir.fetchedWithin(maxAge) {
 		return nil
 	}
 	r.sharedDir.freshFetch.Lock()
 	defer r.sharedDir.freshFetch.Unlock()
 	// Recheck: a fetch may have completed while waiting.
-	if r.sharedDir.fetchedWithin(freshFetchMaxAge) {
+	if r.sharedDir.fetchedWithin(maxAge) {
 		return nil
 	}
 	return r.fetchRemoteRepositoryWithRetry(ctx)

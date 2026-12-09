@@ -124,25 +124,18 @@ func TestSkipReadFetchSeesOwnPushWithoutFetch(t *testing.T) {
 }
 
 func TestFreshListingIsCoalesced(t *testing.T) {
-	// Widen the window so a slow publish cannot outlast it.
-	defer func(prev time.Duration) { freshFetchMaxAge = prev }(freshFetchMaxAge)
-	freshFetchMaxAge = time.Hour
-
 	f := newReadFetchFixture(t)
 	reader := f.open(t, "reader", true, false)
 	writer := f.open(t, "writer", false, false)
 
-	reader.sharedDir.lastFetch.Store(0)
-	require.False(t, hasPackage(t, reader, "late", true))
 	publish(t, writer, "late")
+	// A fetch that just completed, before the publish reached the reader's clone.
+	reader.sharedDir.markFetched(time.Now())
 
 	assert.False(t, hasPackage(t, reader, "late", true), "a Fresh listing within the window reuses the last fetch")
 }
 
 func TestConcurrentFreshListingsShareOneFetch(t *testing.T) {
-	defer func(prev time.Duration) { freshFetchMaxAge = prev }(freshFetchMaxAge)
-	freshFetchMaxAge = time.Hour
-
 	f := newReadFetchFixture(t)
 	// Count fetches: each one starts with an upload-pack ref advertisement.
 	target, err := url.Parse(f.address)
@@ -164,13 +157,13 @@ func TestConcurrentFreshListingsShareOneFetch(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 10 {
 		wg.Go(func() {
-			_, err := repo.ListPackageRevisions(context.Background(), repository.ListPackageRevisionFilter{Fresh: true})
-			assert.NoError(t, err)
+			// A wide window, so a slow fetch cannot outlast it.
+			assert.NoError(t, repo.fetchIfStale(context.Background(), time.Hour))
 		})
 	}
 	wg.Wait()
 
-	assert.Equal(t, int32(1), fetches.Load(), "concurrent Fresh listings share one fetch")
+	assert.Equal(t, int32(1), fetches.Load(), "concurrent Fresh fetches share one")
 }
 
 func TestDefaultHandleFetchesOnEveryListing(t *testing.T) {
