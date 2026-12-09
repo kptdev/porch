@@ -185,6 +185,10 @@ type RepositoryStatus struct {
 	// NextFullSyncTime is the timestamp when the next full sync is scheduled to occur.
 	// +optional
 	NextFullSyncTime *metav1.Time `json:"nextFullSyncTime,omitempty"`
+	// ObservedV1Alpha2Migration is whether the v1alpha2 migration annotation was set at the last full sync.
+	// A change of the annotation triggers a full sync. Unset until the first full sync records it.
+	// +optional
+	ObservedV1Alpha2Migration *bool `json:"observedV1Alpha2Migration,omitempty"`
 }
 
 //+kubebuilder:object:root=true

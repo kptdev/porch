@@ -92,7 +92,7 @@ spec:
 ```
 
 Once annotated:
-- The repository controller discovers packages and creates v1alpha2 PackageRevision CRDs for them
+- The repository controller starts a full sync straight away (no `runOnceAt` needed), discovers packages and creates v1alpha2 PackageRevision CRDs for them. `status.observedV1Alpha2Migration` becomes `true` when that sync finishes
 - The API server rejects v1alpha1 PackageRevision operations on this repository (returning "use the v1alpha2 API")
 - PRR updates use the async render path (patching the render-request annotation instead of rendering synchronously)
 
@@ -170,6 +170,10 @@ Or via kubectl patch:
 ```bash
 kubectl patch repository my-repo --type merge -p '{"metadata":{"annotations":{"porch.kpt.dev/v1alpha2-migration":null}}}'
 ```
+
+Removing the annotation also starts a full sync straight away; `status.observedV1Alpha2Migration` becomes `false` when it finishes.
+
+A Repository last synced by a controller without this field has no `status.observedV1Alpha2Migration` yet. An annotation change on it waits for its next scheduled full sync; set `spec.sync.runOnceAt` to sync it now.
 
 Orphaned v1alpha2 CRDs remain in etcd and can be cleaned up by deleting the repository (via ownerReference cascading).
 

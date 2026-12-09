@@ -129,16 +129,15 @@ func (r *RepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	// If status was modified (e.g., ObservedRunOnceAt), persist it using SSA
 	if !decision.SyncNecessary {
+		// A sync is running: leave its Reconciling status alone, or the next reconcile would start another.
+		if decision.UseExponentialBackoff {
+			log.V(3).Info("Sync in progress, requeuing with backoff")
+			return ctrl.Result{Requeue: true}, nil
+		}
 		// Update status if it changed (e.g., ObservedRunOnceAt was set)
 		if err := r.updateRepoStatusWithBackoff(ctx, repo, RepositoryStatusReady, nil, nil); err != nil {
 			log.Error(err, "Failed to update repository status")
 			return ctrl.Result{}, err
-		}
-
-		// Use exponential backoff if requested (e.g., waiting for sync to complete)
-		if decision.UseExponentialBackoff {
-			log.V(3).Info("Using exponential backoff for requeue")
-			return ctrl.Result{Requeue: true}, nil
 		}
 
 		// Ensure we never return 0 or negative requeue interval
@@ -410,7 +409,7 @@ func (r *RepositoryReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				// Only trigger on user-initiated spec changes (Generation increment)
 				// Status-only updates are filtered out to prevent reconciliation loops
 				// Health checks and periodic syncs are triggered via RequeueAfter, not watch events
-				return e.ObjectNew.GetGeneration() != e.ObjectOld.GetGeneration()
+				return e.ObjectNew.GetGeneration() != e.ObjectOld.GetGeneration() || migrationAnnotationChanged(e)
 			},
 			CreateFunc: func(e event.CreateEvent) bool {
 				return true

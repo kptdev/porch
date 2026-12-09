@@ -53,6 +53,8 @@ type SyncResult struct {
 	Status       RepositoryStatus
 	Error        error
 	NextSyncTime *time.Time
+	// RunOnceObserved is true when this sync satisfied a due spec.sync.runOnceAt.
+	RunOnceObserved bool
 }
 
 // Sync handles repository synchronization operations
@@ -64,6 +66,10 @@ type Sync struct {
 func (s *Sync) HandleSync(ctx context.Context, repo *api.Repository) SyncResult {
 	log := log.FromContext(ctx)
 
+	// Decided before the sync: a runOnceAt that falls due mid-sync is not satisfied by it.
+	runOnceAt := getRunOnceAt(repo)
+	runOnceDue := runOnceAt != nil && !time.Now().Before(runOnceAt.Time)
+
 	packageCount, commitHash, err := s.reconciler.syncRepository(ctx, repo)
 
 	if err != nil {
@@ -74,9 +80,9 @@ func (s *Sync) HandleSync(ctx context.Context, repo *api.Repository) SyncResult 
 		return SyncResult{Status: RepositoryStatusError, Error: err, NextSyncTime: &next}
 	}
 
-	// Sync succeeded
+	// Sync succeeded. A runOnceAt still in the future stays pending (e.g. a migration-triggered sync ran first).
 	syncReason := "scheduled"
-	if repo.Spec.Sync != nil && repo.Spec.Sync.RunOnceAt != nil {
+	if runOnceDue {
 		syncReason = "runOnceAt"
 	} else if repo.Spec.Sync != nil && repo.Spec.Sync.Schedule != "" {
 		syncReason = "cron:" + repo.Spec.Sync.Schedule
@@ -91,18 +97,20 @@ func (s *Sync) HandleSync(ctx context.Context, repo *api.Repository) SyncResult 
 	now := metav1.Now()
 	repo.Status.LastFullSyncTime = &now
 	repo.Status.ObservedGeneration = repo.Generation
-	if repo.Spec.Sync != nil && repo.Spec.Sync.RunOnceAt != nil {
-		repo.Status.ObservedRunOnceAt = repo.Spec.Sync.RunOnceAt
-	} else if repo.Status.ObservedRunOnceAt != nil {
+	if runOnceDue {
+		repo.Status.ObservedRunOnceAt = runOnceAt
+	} else if runOnceAt == nil && repo.Status.ObservedRunOnceAt != nil {
 		repo.Status.ObservedRunOnceAt = nil
 	}
 	repo.Status.PackageCount = packageCount
 	repo.Status.GitCommitHash = commitHash
+	migrating := isMigrating(repo)
+	repo.Status.ObservedV1Alpha2Migration = &migrating
 
 	next := s.reconciler.calculateNextFullSyncTime(repo)
 	repo.Status.NextFullSyncTime = &metav1.Time{Time: next}
 
-	return SyncResult{Status: RepositoryStatusReady, Error: nil, NextSyncTime: &next}
+	return SyncResult{Status: RepositoryStatusReady, Error: nil, NextSyncTime: &next, RunOnceObserved: runOnceDue}
 }
 
 // PerformAsyncSync performs repository sync in background goroutine
@@ -120,7 +128,7 @@ func (s *Sync) PerformAsyncSync(ctx context.Context, repo *api.Repository) {
 		return
 	}
 
-	if result.Error == nil && repo.Spec.Sync != nil && repo.Spec.Sync.RunOnceAt != nil {
+	if result.Error == nil && result.RunOnceObserved {
 		if clearErr := s.reconciler.clearOneTimeSyncFlag(ctx, repo); clearErr != nil && client.IgnoreNotFound(clearErr) != nil {
 			log.Error(clearErr, "Failed to clear one-time sync flag (non-critical)")
 		}
@@ -174,7 +182,9 @@ func (r *RepositoryReconciler) syncRepository(ctx context.Context, repo *api.Rep
 
 	// For v1alpha2 migration, discover DB-only packages (Draft & Proposed) separately
 	if r.CreateV1Alpha2Rpkg && repo.Annotations[api.AnnotationKeyV1Alpha2Migration] == api.AnnotationValueMigrationEnabled {
-		r.syncV1Alpha2Migration(ctx, repo, allPkgRevs)
+		if err := r.syncV1Alpha2Migration(ctx, repo, allPkgRevs); err != nil {
+			return 0, "", fmt.Errorf("v1alpha2 migration: %w", err)
+		}
 	}
 
 	// Get commit hash (best effort - don't fail sync if this fails)
@@ -207,7 +217,8 @@ func (r *RepositoryReconciler) determineSyncDecision(ctx context.Context, repo *
 	if _, seen := r.coldStartRepos.Load(repoKey); !seen &&
 		repo.Status.LastFullSyncTime != nil &&
 		!r.hasSpecChanged(repo) &&
-		!r.isOneTimeSyncDue(repo) {
+		!r.isOneTimeSyncDue(repo) &&
+		!migrationSyncDue(repo) {
 		log.FromContext(ctx).V(4).Info("Cold start: opening repository in the cache without a git sync")
 		return SyncDecision{Type: OperationOpenOnly, SyncNecessary: true, DelayBeforeNextSync: 0}
 	}
@@ -216,6 +227,10 @@ func (r *RepositoryReconciler) determineSyncDecision(ctx context.Context, repo *
 	case r.isOneTimeSyncDue(repo):
 		// 1. One-time sync due → Full sync
 		log.FromContext(ctx).Info("RunOnceAt sync triggered", "scheduledTime", repo.Spec.Sync.RunOnceAt.Format(time.RFC3339))
+		return SyncDecision{Type: OperationFullSync, SyncNecessary: true, DelayBeforeNextSync: 0}
+
+	case migrationSyncDue(repo):
+		log.FromContext(ctx).Info("v1alpha2 migration annotation changed, full sync", "migrating", isMigrating(repo))
 		return SyncDecision{Type: OperationFullSync, SyncNecessary: true, DelayBeforeNextSync: 0}
 
 	case r.hasSpecChanged(repo):
