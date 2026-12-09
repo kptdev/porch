@@ -599,7 +599,7 @@ func TestSyncPackageRevisions(t *testing.T) {
 			tt.setupMocks(t, mockClient)
 
 			r := &RepositoryReconciler{Client: mockClient}
-			err := r.syncPackageRevisions(ctx, repo, tt.pkgRevs)
+			err := r.syncPackageRevisions(ctx, repo, tt.pkgRevs, nil)
 
 			if tt.expectError != "" {
 				assert.ErrorContains(t, err, tt.expectError)
@@ -764,7 +764,7 @@ func TestSyncUpdatePathSkipsSeedFields(t *testing.T) {
 	sw.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
 
 	r := &RepositoryReconciler{Client: mockClient}
-	err := r.syncPackageRevisions(ctx, repo, []repository.PackageRevision{pkgRev})
+	err := r.syncPackageRevisions(ctx, repo, []repository.PackageRevision{pkgRev}, nil)
 	assert.NoError(t, err)
 }
 
@@ -881,7 +881,7 @@ func TestApplySeedFieldsWithSourceMetadata(t *testing.T) {
 		sw.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything).Return(nil).Once()
 
 		r := &RepositoryReconciler{Client: mockClient}
-		r.applySeedFields(ctx, repo, pkgRev, crd)
+		r.applySeedFields(ctx, pkgRev, crd, metav1.ObjectMeta{})
 
 		// Verify source labels (excluding system) are in the seed apply ObjectMeta
 		require.NotNil(t, seedSpecObj)
@@ -909,7 +909,7 @@ func TestApplySeedFieldsWithSourceMetadata(t *testing.T) {
 		// Result: No patches expected because fields are already up-to-date.
 
 		r := &RepositoryReconciler{Client: mockClient}
-		r.applySeedFields(ctx, repo, pkgRev, crd)
+		r.applySeedFields(ctx, pkgRev, crd, metav1.ObjectMeta{})
 
 		// No patches should occur with the optimization. Test passes if no mock violations.
 	})
@@ -1374,196 +1374,65 @@ func TestMergeMetadata(t *testing.T) {
 	})
 }
 
-// --- Tests: enrichMetadataFromV1Alpha1 ---
+// --- Tests: v1alpha1 metadata carry-over ---
 
-func TestEnrichMetadataFromV1Alpha1(t *testing.T) {
-	ctx := context.Background()
-
-	t.Run("returns empty when not migrating", func(t *testing.T) {
-		repo := &configapi.Repository{}
-		mockClient := mockclient.NewMockClient(t)
-		r := &RepositoryReconciler{Client: mockClient}
-		labels, annos := r.enrichMetadataFromV1Alpha1(ctx, repo, "test-pkg")
+func TestV1alpha1UserMetadata(t *testing.T) {
+	t.Run("empty metadata", func(t *testing.T) {
+		labels, annos := v1alpha1UserMetadata(metav1.ObjectMeta{})
 		assert.Nil(t, labels)
 		assert.Nil(t, annos)
 	})
 
-	t.Run("returns empty when v1 PR not found", func(t *testing.T) {
-		repo := &configapi.Repository{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: "default",
-				Annotations: map[string]string{
-					configapi.AnnotationKeyV1Alpha2Migration: configapi.AnnotationValueMigrationEnabled,
-				},
+	t.Run("excludes system labels and porch annotations", func(t *testing.T) {
+		labels, annos := v1alpha1UserMetadata(metav1.ObjectMeta{
+			Labels: map[string]string{
+				porchv1alpha2.RepositoryLabelKey:       "my-repo",
+				porchv1alpha2.LatestPackageRevisionKey: "true",
+				"team":                                 "networking",
+				"env":                                  "staging",
 			},
-		}
-		mockClient := mockclient.NewMockClient(t)
-		mockClient.EXPECT().Get(mock.Anything, mock.Anything, mock.AnythingOfType("*v1alpha1.PackageRevision"), mock.Anything).
-			Return(fmt.Errorf("not found"))
-		r := &RepositoryReconciler{Client: mockClient}
-		labels, annos := r.enrichMetadataFromV1Alpha1(ctx, repo, "test-pkg")
-		assert.Nil(t, labels)
-		assert.Nil(t, annos)
-	})
-
-	t.Run("enriches with v1 PR metadata excluding system labels", func(t *testing.T) {
-		repo := &configapi.Repository{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: "default",
-				Annotations: map[string]string{
-					configapi.AnnotationKeyV1Alpha2Migration: configapi.AnnotationValueMigrationEnabled,
-				},
+			Annotations: map[string]string{
+				"porch.kpt.dev/render-request": "123",
+				"contact":                      "team-net@example.com",
 			},
-		}
-		v1PR := &porchv1alpha1.PackageRevision{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: "my-pr",
-				Labels: map[string]string{
-					porchv1alpha2.RepositoryLabelKey:       "my-repo", // should be excluded
-					porchv1alpha2.LatestPackageRevisionKey: "true",    // should be excluded
-					"team":                                 "networking",
-					"env":                                  "staging",
-				},
-				Annotations: map[string]string{
-					"porch.kpt.dev/render-request": "123", // should be excluded
-					"contact":                      "team-net@example.com",
-				},
-			},
-		}
-		mockClient := mockclient.NewMockClient(t)
-		mockClient.EXPECT().Get(mock.Anything, mock.Anything, mock.AnythingOfType("*v1alpha1.PackageRevision"), mock.Anything).
-			Run(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) {
-				pr := obj.(*porchv1alpha1.PackageRevision)
-				*pr = *v1PR
-			}).Return(nil)
-		r := &RepositoryReconciler{Client: mockClient}
-		labels, annos := r.enrichMetadataFromV1Alpha1(ctx, repo, "my-pr")
+		})
 		assert.Equal(t, map[string]string{"team": "networking", "env": "staging"}, labels)
 		assert.Equal(t, map[string]string{"contact": "team-net@example.com"}, annos)
 	})
 }
 
-// Test migration enrichment integration: verifies isMigrating + enrichMetadataFromV1Alpha1 + mergeMetadata work together
-func TestMigrationEnrichmentIntegration(t *testing.T) {
-	repo := &configapi.Repository{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "my-repo",
-			Namespace: "default",
-			Annotations: map[string]string{
-				configapi.AnnotationKeyV1Alpha2Migration: configapi.AnnotationValueMigrationEnabled,
-			},
-		},
-	}
-
-	// Verify isMigrating detects the annotation
-	assert.True(t, isMigrating(repo), "repo should be in migration mode")
-}
-
-func TestMigrationEnrichmentWithNoV1PR(t *testing.T) {
+// TestApplySeedFieldsCarriesV1Alpha1Metadata checks v1alpha1 user metadata reaches the seed spec apply, with
+// git metadata winning on conflicts.
+func TestApplySeedFieldsCarriesV1Alpha1Metadata(t *testing.T) {
 	ctx := context.Background()
-	repo := &configapi.Repository{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "my-repo",
-			Namespace: "default",
-			Annotations: map[string]string{
-				configapi.AnnotationKeyV1Alpha2Migration: configapi.AnnotationValueMigrationEnabled,
-			},
-		},
-	}
+	repo := newTestRepo()
+	pkgRev := newFakePkgRev("migrated-pkg", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
+	pkgRev.key.Revision = 1
+	pkgRev.meta = metav1.ObjectMeta{Labels: map[string]string{"shared": "git-value"}}
+	crd, err := buildPackageRevision(ctx, repo, pkgRev, true)
+	require.NoError(t, err)
 
 	mockClient := mockclient.NewMockClient(t)
-	mockClient.EXPECT().Get(mock.Anything, mock.Anything, mock.AnythingOfType("*v1alpha1.PackageRevision"), mock.Anything).
-		Return(fmt.Errorf("not found"))
+	var seedSpecObj *porchv1alpha2.PackageRevision
+	mockClient.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything).
+		Run(func(_ context.Context, obj client.Object, _ client.Patch, _ ...client.PatchOption) {
+			seedSpecObj = obj.(*porchv1alpha2.PackageRevision)
+		}).Return(nil).Once()
+	sw := mockclient.NewMockSubResourceWriter(t)
+	mockClient.EXPECT().Status().Return(sw)
+	sw.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything).Return(nil).Once()
+
 	r := &RepositoryReconciler{Client: mockClient}
+	r.applySeedFields(ctx, pkgRev, crd, metav1.ObjectMeta{
+		Labels:      map[string]string{"team": "networking", "shared": "v1-value", porchv1alpha2.RepositoryLabelKey: "x"},
+		Annotations: map[string]string{"contact": "team-net@example.com", "porch.kpt.dev/render-request": "1"},
+	})
 
-	labels, annos := r.enrichMetadataFromV1Alpha1(ctx, repo, "my-pr")
-	// Should return nil when v1 PR not found
-	assert.Nil(t, labels)
-	assert.Nil(t, annos)
-}
-
-func TestMigrationEnrichmentMergesMetadata(t *testing.T) {
-	ctx := context.Background()
-	repo := &configapi.Repository{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "my-repo",
-			Namespace: "default",
-			Annotations: map[string]string{
-				configapi.AnnotationKeyV1Alpha2Migration: configapi.AnnotationValueMigrationEnabled,
-			},
-		},
-	}
-
-	// Create mock v1 PR with labels/annotations
-	v1PR := &porchv1alpha1.PackageRevision{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "my-pr",
-			Namespace: "default",
-			Labels: map[string]string{
-				"v1-label": "from-v1",
-				"shared":   "v1-value",
-			},
-			Annotations: map[string]string{
-				"v1-anno": "from-v1",
-				"shared":  "v1-anno",
-			},
-		},
-	}
-
-	mockClient := mockclient.NewMockClient(t)
-	mockClient.EXPECT().Get(mock.Anything, mock.Anything, mock.AnythingOfType("*v1alpha1.PackageRevision"), mock.Anything).
-		Run(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) {
-			pr := obj.(*porchv1alpha1.PackageRevision)
-			*pr = *v1PR
-		}).Return(nil)
-	r := &RepositoryReconciler{Client: mockClient}
-
-	v1Labels, v1Annos := r.enrichMetadataFromV1Alpha1(ctx, repo, "my-pr")
-
-	// Now test the merge operation (from pkgrevsync.go)
-	gitLabels := map[string]string{
-		"git-label": "from-git",
-		"shared":    "git-value",
-	}
-	gitAnnos := map[string]string{
-		"git-anno": "from-git",
-		"shared":   "git-anno",
-	}
-
-	mergedLabels := mergeMetadata(gitLabels, v1Labels)
-	mergedAnnos := mergeMetadata(gitAnnos, v1Annos)
-
-	// Git should win on conflicts
-	assert.Equal(t, "from-git", mergedLabels["git-label"])
-	assert.Equal(t, "from-v1", mergedLabels["v1-label"])
-	assert.Equal(t, "git-value", mergedLabels["shared"]) // git wins
-
-	assert.Equal(t, "from-git", mergedAnnos["git-anno"])
-	assert.Equal(t, "from-v1", mergedAnnos["v1-anno"])
-	assert.Equal(t, "git-anno", mergedAnnos["shared"]) // git wins
-}
-
-func TestMigrationNotEnabledSkipsEnrichment(t *testing.T) {
-	ctx := context.Background()
-	repo := &configapi.Repository{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "my-repo",
-			Namespace: "default",
-			// No migration annotation
-		},
-	}
-
-	// Verify isMigrating returns false
-	assert.False(t, isMigrating(repo), "repo should not be in migration mode")
-
-	// enrichMetadataFromV1Alpha1 should return nil without calling Get
-	mockClient := mockclient.NewMockClient(t)
-	// Don't expect any Get calls
-	r := &RepositoryReconciler{Client: mockClient}
-
-	labels, annos := r.enrichMetadataFromV1Alpha1(ctx, repo, "my-pr")
-	assert.Nil(t, labels)
-	assert.Nil(t, annos)
+	require.NotNil(t, seedSpecObj)
+	assert.Equal(t, "networking", seedSpecObj.Labels["team"])
+	assert.Equal(t, "git-value", seedSpecObj.Labels["shared"])
+	assert.NotEqual(t, "x", seedSpecObj.Labels[porchv1alpha2.RepositoryLabelKey])
+	assert.Equal(t, map[string]string{"contact": "team-net@example.com"}, seedSpecObj.Annotations)
 }
 
 func TestKeepPublishedLifecycle(t *testing.T) {
@@ -1619,7 +1488,7 @@ func TestSyncUpdateKeepsDeletionProposed(t *testing.T) {
 	sw.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
 
 	r := &RepositoryReconciler{Client: mockClient}
-	require.NoError(t, r.syncPackageRevisions(ctx, repo, []repository.PackageRevision{pkgRev}))
+	require.NoError(t, r.syncPackageRevisions(ctx, repo, []repository.PackageRevision{pkgRev}, nil))
 
 	require.NotNil(t, specPatchObj)
 	assert.Equal(t, porchv1alpha2.PackageRevisionLifecycleDeletionProposed, specPatchObj.Spec.Lifecycle)

@@ -31,6 +31,7 @@ import (
 
 	"github.com/kptdev/porch/api/porch/key"
 	porchapi "github.com/kptdev/porch/api/porch/v1alpha1"
+	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
 	"github.com/kptdev/porch/pkg/prrstore"
 	"github.com/kptdev/porch/pkg/repository"
@@ -690,7 +691,7 @@ func TestCombinePackagesDetectsDuplicatesWhenPushDraftsToGitEnabled(t *testing.T
 	gitBackedDraft := repositorymocks.NewMockPackageRevision(t)
 	gitBackedDraft.On("Key").Return(draftKey)
 
-	// Mock: DB-only draft (from discoverDBOnlyPackages - queries DB for all Draft/Proposed)
+	// Mock: DB-only draft (from discoverV1Alpha1Revisions)
 	dbOnlyDraft := repositorymocks.NewMockPackageRevision(t)
 	dbOnlyDraft.On("Key").Return(draftKey)
 
@@ -720,39 +721,50 @@ func migrationTestRepo() *configapi.Repository {
 	}
 }
 
-// TestDiscoverDBOnlyPackagesSuccess tests successful DB discovery
-func TestDiscoverDBOnlyPackagesSuccess(t *testing.T) {
+// TestDiscoverV1Alpha1Revisions checks one DB query yields the DB-only revisions and every revision's metadata.
+func TestDiscoverV1Alpha1Revisions(t *testing.T) {
 	ctx := context.Background()
 
+	rev := func(ws string, lc porchapi.PackageRevisionLifecycle, labels map[string]string) *fakePackageRevision {
+		pr := newFakePkgRev("pkg", ws, porchv1alpha2.PackageRevisionLifecycle(lc))
+		pr.meta = metav1.ObjectMeta{Labels: labels}
+		return pr
+	}
+	published := rev("v1", porchapi.PackageRevisionLifecyclePublished, map[string]string{"team": "net"})
+	revs := []repository.PackageRevision{
+		published,
+		rev("v2", porchapi.PackageRevisionLifecycleDraft, nil),
+		rev("v3", porchapi.PackageRevisionLifecycleProposed, nil),
+		rev("v4", porchapi.PackageRevisionLifecycleDeletionProposed, nil),
+	}
+
 	mockCache := cachetypes.NewMockCache(t)
-	expectedPackages := make([]repository.PackageRevision, 2)
 	mockCache.On("ListPackageRevisions", ctx, mock.MatchedBy(func(f repository.ListPackageRevisionFilter) bool {
-		return len(f.Lifecycles) == 3 &&
-			f.Lifecycles[0] == porchapi.PackageRevisionLifecycleDraft &&
-			f.Lifecycles[1] == porchapi.PackageRevisionLifecycleProposed &&
-			f.Lifecycles[2] == porchapi.PackageRevisionLifecycleDeletionProposed &&
-			f.Key.RKey().Name == "repo" && f.Key.RKey().Namespace == "ns"
-	})).Return(expectedPackages, nil)
+		return len(f.Lifecycles) == 0 && f.Key.RKey().Name == "repo" && f.Key.RKey().Namespace == "ns"
+	})).Return(revs, nil).Once()
 
 	r := &RepositoryReconciler{Cache: mockCache}
-	result, err := r.discoverDBOnlyPackages(ctx, migrationTestRepo())
+	result, err := r.discoverV1Alpha1Revisions(ctx, migrationTestRepo())
 
-	assert.NoError(t, err)
-	assert.Equal(t, 2, len(result), "should return 2 packages")
+	require.NoError(t, err)
+	assert.Len(t, result.DBOnly, 3, "Draft, Proposed and DeletionProposed are DB-only")
+	assert.Len(t, result.Meta, 4, "metadata of every revision")
+	assert.Equal(t, "net", result.Meta[published.KubeObjectName()].Labels["team"])
 }
 
-// TestDiscoverDBOnlyPackagesError tests error handling
-func TestDiscoverDBOnlyPackagesError(t *testing.T) {
+// TestDiscoverV1Alpha1RevisionsError tests error handling
+func TestDiscoverV1Alpha1RevisionsError(t *testing.T) {
 	ctx := context.Background()
 
 	mockCache := cachetypes.NewMockCache(t)
 	mockCache.On("ListPackageRevisions", ctx, mock.Anything).Return(nil, fmt.Errorf("db error"))
 
 	r := &RepositoryReconciler{Cache: mockCache}
-	result, err := r.discoverDBOnlyPackages(ctx, migrationTestRepo())
+	result, err := r.discoverV1Alpha1Revisions(ctx, migrationTestRepo())
 
 	assert.Error(t, err)
-	assert.Nil(t, result, "should return nil on error")
+	assert.Nil(t, result.DBOnly)
+	assert.Nil(t, result.Meta)
 }
 
 // TestOrchestrateMigrationFiltersDiscoveredPackages tests that discovered packages are also filtered
@@ -892,6 +904,8 @@ func dbOnlyRevision(t *testing.T, pkg string, lifecycle porchapi.PackageRevision
 	}
 	pr := repositorymocks.NewMockPackageRevision(t)
 	pr.EXPECT().Key().Return(prKey).Maybe()
+	pr.EXPECT().KubeObjectName().Return(key.ComposePkgRevObjName(prKey)).Maybe()
+	pr.EXPECT().GetMeta().Return(metav1.ObjectMeta{}).Maybe()
 	pr.EXPECT().Lifecycle(mock.Anything).Return(lifecycle)
 	if resources != nil {
 		pr.EXPECT().GetResources(mock.Anything).Return(&porchapi.PackageRevisionResources{

@@ -28,8 +28,8 @@ import (
 	"github.com/kptdev/porch/pkg/externalrepo"
 	"github.com/kptdev/porch/pkg/prrstore"
 	"github.com/kptdev/porch/pkg/repository"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -39,23 +39,41 @@ func isValidWorkspaceName(name string) bool {
 	return len(validation.IsDNS1123Label(name)) == 0
 }
 
-// discoverDBOnlyPackages reads the revisions whose state only the v1alpha1 DB holds:
-// Draft/Proposed content, and DeletionProposed, which is never written to git. A migration
-// repo's prrbackend handle lists only git and PRRStore content.
-func (r *RepositoryReconciler) discoverDBOnlyPackages(ctx context.Context, repo *configapi.Repository) ([]repository.PackageRevision, error) {
+// v1alpha1Revisions holds what only the v1alpha1 DB knows about a repository being migrated.
+type v1alpha1Revisions struct {
+	// DBOnly are Draft/Proposed revisions (content not in git) and DeletionProposed ones
+	// (never written to git). A migration repo's prrbackend handle lists only git and PRRStore content.
+	DBOnly []repository.PackageRevision
+	// Meta is the object metadata of every v1alpha1 revision, by object name. It holds the user
+	// labels and annotations, which git does not store.
+	Meta map[string]metav1.ObjectMeta
+}
+
+// discoverV1Alpha1Revisions reads the repository's v1alpha1 revisions from the DB in one query.
+// The DB is read directly because the aggregated API stops serving a repository once it is annotated.
+func (r *RepositoryReconciler) discoverV1Alpha1Revisions(ctx context.Context, repo *configapi.Repository) (v1alpha1Revisions, error) {
 	repoKey, err := externalrepo.RepositoryKey(repo)
 	if err != nil {
-		return nil, err
+		return v1alpha1Revisions{}, err
 	}
 	filter := repository.ListPackageRevisionFilter{
 		Key: key.PackageRevisionKey{PkgKey: key.PackageKey{RepoKey: repoKey}},
-		Lifecycles: []porchapi.PackageRevisionLifecycle{
-			porchapi.PackageRevisionLifecycleDraft,
-			porchapi.PackageRevisionLifecycleProposed,
-			porchapi.PackageRevisionLifecycleDeletionProposed,
-		},
 	}
-	return r.Cache.ListPackageRevisions(ctx, filter)
+	revs, err := r.Cache.ListPackageRevisions(ctx, filter)
+	if err != nil {
+		return v1alpha1Revisions{}, err
+	}
+	result := v1alpha1Revisions{Meta: make(map[string]metav1.ObjectMeta, len(revs))}
+	for _, pr := range revs {
+		result.Meta[pr.KubeObjectName()] = pr.GetMeta()
+		switch pr.Lifecycle(ctx) {
+		case porchapi.PackageRevisionLifecycleDraft,
+			porchapi.PackageRevisionLifecycleProposed,
+			porchapi.PackageRevisionLifecycleDeletionProposed:
+			result.DBOnly = append(result.DBOnly, pr)
+		}
+	}
+	return result, nil
 }
 
 // withLifecycle overrides the lifecycle of a revision; everything else comes from the wrapped one.
@@ -176,7 +194,8 @@ func filterValidDraftsLogic(drafts []repository.PackageRevision) []repository.Pa
 func (r *RepositoryReconciler) syncV1Alpha2Migration(ctx context.Context, repo *configapi.Repository, discoveredPkgRevs []repository.PackageRevision) {
 	log := log.FromContext(ctx)
 
-	dbOnlyPkgRevs, err := r.discoverDBOnlyPackages(ctx, repo)
+	v1Revs, err := r.discoverV1Alpha1Revisions(ctx, repo)
+	dbOnlyPkgRevs := v1Revs.DBOnly
 	if err == nil {
 		discoveredPkgRevs, dbOnlyPkgRevs = applyDeletionProposed(ctx, discoveredPkgRevs, dbOnlyPkgRevs)
 	}
@@ -199,7 +218,7 @@ func (r *RepositoryReconciler) syncV1Alpha2Migration(ctx context.Context, repo *
 		return
 	}
 
-	if err := r.syncPackageRevisions(ctx, repo, result.AllPackageRevisions); err != nil {
+	if err := r.syncPackageRevisions(ctx, repo, result.AllPackageRevisions, v1Revs.Meta); err != nil {
 		log.Error(err, "Failed to sync v1alpha2 PackageRevisions during migration", "repo", repo.Name)
 	}
 }
@@ -283,52 +302,28 @@ func (r *RepositoryReconciler) v1alpha2Unavailable(repo *configapi.Repository) e
 	return nil
 }
 
-// enrichMetadataFromV1Alpha1 queries v1alpha1 PackageRevision metadata to preserve user-defined labels/annotations.
-func (r *RepositoryReconciler) enrichMetadataFromV1Alpha1(ctx context.Context, repo *configapi.Repository, gitPackageName string) (map[string]string, map[string]string) {
-	log := log.FromContext(ctx)
-
-	// Only enrich during active migration
-	if !isMigrating(repo) {
-		return nil, nil
-	}
-
-	// Query v1alpha1 PackageRevision from aggregated API.
-	var v1Pr porchapi.PackageRevision
-	prName := gitPackageName // repo controller uses same name for git packages and v1 PRs
-
-	err := r.Get(ctx, client.ObjectKey{
-		Namespace: repo.Namespace,
-		Name:      prName,
-	}, &v1Pr)
-
-	if err != nil {
-		if client.IgnoreNotFound(err) != nil {
-			log.V(3).Info("Failed to query v1alpha1 PR for metadata enrichment",
-				"pr", prName, "repo", repo.Name, "err", err)
+// v1alpha1UserMetadata returns the user labels and annotations to carry over from a v1alpha1
+// revision's metadata, without system labels and porch.kpt.dev/ annotations.
+func v1alpha1UserMetadata(meta metav1.ObjectMeta) (map[string]string, map[string]string) {
+	var labels, annotations map[string]string
+	for k, v := range meta.Labels {
+		if systemLabels[k] {
+			continue
 		}
-		// Not found is OK; package may not have a v1 counterpart yet
-		return nil, nil
-	}
-
-	log.V(5).Info("Enriching git package with v1alpha1 PR metadata",
-		"pr", prName, "labels", len(v1Pr.Labels), "annotations", len(v1Pr.Annotations))
-
-	// Extract non-system labels and all annotations
-	labels := make(map[string]string)
-	for k, v := range v1Pr.Labels {
-		if !systemLabels[k] {
-			labels[k] = v
+		if labels == nil {
+			labels = make(map[string]string)
 		}
+		labels[k] = v
 	}
-
-	annotations := make(map[string]string)
-	for k, v := range v1Pr.Annotations {
-		// Exclude internal porch annotations like render requests
-		if !strings.HasPrefix(k, "porch.kpt.dev/") {
-			annotations[k] = v
+	for k, v := range meta.Annotations {
+		if strings.HasPrefix(k, "porch.kpt.dev/") {
+			continue
 		}
+		if annotations == nil {
+			annotations = make(map[string]string)
+		}
+		annotations[k] = v
 	}
-
 	return labels, annotations
 }
 
