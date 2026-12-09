@@ -123,5 +123,7 @@ func (c *dbCache) openPRRRepository(ctx context.Context, key key.RepositoryKey, 
 	// in the PRRStore. Set on a copy: the v1alpha1 dbRepository shares these options.
 	extOpts := c.options.ExternalRepoOptions
 	extOpts.SkipDraftPush = !c.options.DbPushDraftsToGit
+	// Read from the local clone, like v1alpha1 reads from the database.
+	extOpts.SkipReadFetch = true
 	return prrbackend.NewRepository(ctx, key, repositorySpec, c.prrStore, extOpts)
 }
