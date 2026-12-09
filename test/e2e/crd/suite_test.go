@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -31,6 +32,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	aggregatorv1 "k8s.io/kube-aggregator/pkg/apis/apiregistration/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -47,7 +49,9 @@ const (
 var (
 	cfg       *rest.Config
 	k8sClient client.Client
-	scheme    *runtime.Scheme
+	// Strongly-typed client handy for reading e.g. pod logs
+	kubeClient kubernetes.Interface
+	scheme     *runtime.Scheme
 
 	// shared namespace and context for all tests
 	sharedNamespace string
@@ -58,6 +62,9 @@ var (
 	// one component is running locally and gitea must be reached via
 	// LoadBalancer IP rather than cluster-internal DNS.
 	allInCluster bool
+
+	// Whether Porch was installed with PORCH_API_OPERATIONS_DETAILED set
+	apiOpsDetailed bool
 )
 
 func TestCRD(t *testing.T) {
@@ -86,6 +93,8 @@ var _ = BeforeSuite(func() {
 	cfg.UserAgent = "porch-crd-e2e"
 
 	k8sClient, err = client.New(cfg, client.Options{Scheme: scheme})
+	Expect(err).NotTo(HaveOccurred())
+	kubeClient, err = kubernetes.NewForConfig(cfg)
 	Expect(err).NotTo(HaveOccurred())
 
 	allInCluster = detectAllInCluster()
@@ -121,6 +130,11 @@ var _ = BeforeSuite(func() {
 		}
 	}
 
+	apiOpsDetailed = detectDetailedHighCardinalityMetrics(sharedCtx)
+	if !apiOpsDetailed {
+		GinkgoWriter.Println("PORCH_API_OPERATIONS_DETAILED is disabled on porch-controllers: per-package-revision and lifecycle_after checks are skipped")
+	}
+
 	sharedNamespace = fmt.Sprintf("crd-e2e-%d", time.Now().UnixMicro())
 
 	By("creating shared namespace " + sharedNamespace)
@@ -128,8 +142,10 @@ var _ = BeforeSuite(func() {
 		ObjectMeta: metav1.ObjectMeta{Name: sharedNamespace},
 	})).To(Succeed())
 
-	By("ensuring porch-test gitea repo exists")
-	createGiteaRepo(porchTestRepo)
+	By("recreating porch-test gitea repo for a clean slate")
+	// Recreate, not ensure-exists: porch-test git refs survive namespace
+	// deletion, so a prior run's published packages would be re-discovered.
+	recreateGiteaRepo(porchTestRepo)
 
 	By("registering porch-test")
 	registerV1Alpha2Repo(sharedCtx, sharedNamespace, porchTestRepo)
@@ -195,4 +211,20 @@ func detectAllInCluster() bool {
 		return false
 	}
 	return deploy.Spec.Replicas != nil && *deploy.Spec.Replicas > 0
+}
+
+// detectDetailedHighCardinalityMetrics reports whether porch-controllers was deployed with
+// PORCH_API_OPERATIONS_DETAILED enabled. Only a literal env value is read.
+func detectDetailedHighCardinalityMetrics(ctx context.Context) bool {
+	dep, err := kubeClient.AppsV1().Deployments("porch-system").Get(ctx, "porch-controllers", metav1.GetOptions{})
+	Expect(err).NotTo(HaveOccurred(), "failed to get porch-controllers deployment")
+	for _, c := range dep.Spec.Template.Spec.Containers {
+		for _, e := range c.Env {
+			if e.Name == "PORCH_API_OPERATIONS_DETAILED" {
+				v, _ := strconv.ParseBool(e.Value)
+				return v
+			}
+		}
+	}
+	return false
 }

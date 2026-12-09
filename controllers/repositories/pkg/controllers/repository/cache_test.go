@@ -277,3 +277,94 @@ func TestCreateCredentialResolvers(t *testing.T) {
 	assert.NotNil(t, credResolver)
 	assert.NotNil(t, caResolver)
 }
+
+func TestDetermineCacheDirectory_WithFlagSet(t *testing.T) {
+	r := &RepositoryReconciler{Cfg: configtypes.RepositoryController{CacheDirectory: "/flag/cache/dir"}}
+	result := r.determineCacheDirectory()
+	assert.Equal(t, "/flag/cache/dir", result)
+}
+
+func TestDetermineCacheDirectory_FallbackIncludesControllerName(t *testing.T) {
+	r := &RepositoryReconciler{}
+	result := r.determineCacheDirectory()
+
+	// Should include the porch-repo-controller suffix
+	assert.NotEmpty(t, result)
+	assert.Contains(t, result, "porch-repo-controller")
+}
+
+// Test initPRRStore - basic validation
+func TestInitPRRStore_WithNonDBCache(t *testing.T) {
+	r := &RepositoryReconciler{
+		Cfg: configtypes.RepositoryController{CacheType: "CR"},
+		CacheOptions: cachetypes.CacheOptions{
+			CacheType: cachetypes.CRCacheType,
+		},
+	}
+
+	err := r.initPRRStore(context.Background())
+	// Should return nil for non-DB cache types
+	assert.NoError(t, err)
+}
+
+func TestInitPRRStore_WithEmptyDataSource(t *testing.T) {
+	r := &RepositoryReconciler{
+		Cfg: configtypes.RepositoryController{CacheType: "DB"},
+		CacheOptions: cachetypes.CacheOptions{
+			CacheType: cachetypes.DBCacheType,
+			DBCacheOptions: configtypes.DBCacheOptions{
+				DataSource: "",
+			},
+		},
+	}
+
+	err := r.initPRRStore(context.Background())
+	// Should return nil when DataSource is empty (DB not configured)
+	assert.NoError(t, err)
+}
+
+func TestInitPRRStore_WithInvalidConnectionString(t *testing.T) {
+	r := &RepositoryReconciler{
+		Cfg: configtypes.RepositoryController{CacheType: "DB"},
+		CacheOptions: cachetypes.CacheOptions{
+			CacheType: cachetypes.DBCacheType,
+			DBCacheOptions: configtypes.DBCacheOptions{
+				DataSource: "invalid-connection-string",
+			},
+		},
+	}
+
+	err := r.initPRRStore(context.Background())
+	// Should error on invalid connection string
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to parse DB connection string")
+}
+
+// Test createCacheFromEnv - basic validation without full K8s setup
+func TestCreateCacheFromEnv_ValidateCacheTypeCheck(t *testing.T) {
+	r := &RepositoryReconciler{
+		Cfg: configtypes.RepositoryController{CacheType: "INVALID"},
+	}
+
+	err := r.validateCacheType()
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid cache type")
+}
+
+func TestCreateCacheFromEnv_ValidateDBCacheType(t *testing.T) {
+	r := &RepositoryReconciler{
+		Cfg: configtypes.RepositoryController{CacheType: "DB"},
+	}
+
+	err := r.validateCacheType()
+	assert.NoError(t, err)
+}
+
+func TestCreateCacheFromEnv_ValidateCRCacheType(t *testing.T) {
+	r := &RepositoryReconciler{
+		Cfg: configtypes.RepositoryController{CacheType: "CR"},
+	}
+
+	err := r.validateCacheType()
+	assert.NoError(t, err)
+}

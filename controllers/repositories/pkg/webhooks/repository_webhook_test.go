@@ -30,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
 
@@ -89,7 +90,7 @@ func TestHandleDelete(t *testing.T) {
 		},
 	}
 
-	resp := validator.Handle(context.Background(), req)
+	resp := validator.Handle(t.Context(), req)
 	assert.True(t, resp.Allowed)
 }
 
@@ -105,7 +106,7 @@ func TestHandleCreateEmptyObject(t *testing.T) {
 		},
 	}
 
-	resp := validator.Handle(context.Background(), req)
+	resp := validator.Handle(t.Context(), req)
 	assert.False(t, resp.Allowed)
 }
 
@@ -121,7 +122,7 @@ func TestHandleCreateMalformedJSON(t *testing.T) {
 		},
 	}
 
-	resp := validator.Handle(context.Background(), req)
+	resp := validator.Handle(t.Context(), req)
 	assert.False(t, resp.Allowed)
 }
 
@@ -136,7 +137,7 @@ func TestHandleUnknownOperation(t *testing.T) {
 		},
 	}
 
-	resp := validator.Handle(context.Background(), req)
+	resp := validator.Handle(t.Context(), req)
 	assert.True(t, resp.Allowed)
 }
 
@@ -153,7 +154,7 @@ func TestHandleCreateNoConflict(t *testing.T) {
 		},
 	}
 
-	resp := validator.Handle(context.Background(), req)
+	resp := validator.Handle(t.Context(), req)
 	assert.True(t, resp.Allowed)
 	assert.Contains(t, resp.Result.Message, "validated successfully")
 }
@@ -172,7 +173,7 @@ func TestHandleCreateWithConflict(t *testing.T) {
 		},
 	}
 
-	resp := validator.Handle(context.Background(), req)
+	resp := validator.Handle(t.Context(), req)
 	assert.False(t, resp.Allowed)
 	assert.Contains(t, resp.Result.Message, "conflict")
 }
@@ -199,27 +200,90 @@ func TestHandleUpdateWithConflict(t *testing.T) {
 		},
 	}
 
-	resp := validator.Handle(context.Background(), req)
+	resp := validator.Handle(t.Context(), req)
 	assert.False(t, resp.Allowed)
 	assert.Contains(t, resp.Result.Message, "conflict")
 }
 
-// TestNormalizeURL tests URL normalization.
-func TestNormalizeURL(t *testing.T) {
-	tests := []struct {
-		input    string
-		expected string
-	}{
-		{"http://172.18.255.200:3000/porch/myrepo.git", "http---172.18.255.200-3000-porch-myrepo.git"},
-		{"https://github.com/org/repo.git", "https---github.com-org-repo.git"},
-		{"ssh://git@host.com:2222/repo.git", "ssh---git@host.com-2222-repo.git"},
+func createRequest(t *testing.T, op admissionv1.Operation, repo *configapi.Repository) admission.Request {
+	t.Helper()
+	return admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: op,
+			Object:    runtime.RawExtension{Raw: marshalRepo(t, repo)},
+			OldObject: runtime.RawExtension{Raw: marshalRepo(t, repo)},
+			Namespace: repo.Namespace,
+			Name:      repo.Name,
+		},
 	}
+}
 
-	for _, tc := range tests {
-		t.Run(tc.input, func(t *testing.T) {
-			assert.Equal(t, tc.expected, NormalizeURL(tc.input))
-		})
+// A failing create check refuses the CREATE before any other work is done.
+func TestHandleCreateRefusedByCreateCheck(t *testing.T) {
+	mockReader := mockclient.NewMockReader(t) // no List expected: the check runs first
+	repo := makeRepo("new-repo", "ns1", "http://gitea.local/org/repo.git", "", "main")
+	validator := NewRepositoryValidator(mockReader, WithCreateCheck(func(*configapi.Repository) error {
+		return fmt.Errorf("not configured for this")
+	}))
+
+	resp := validator.Handle(t.Context(), createRequest(t, admissionv1.Create, repo))
+
+	assert.False(t, resp.Allowed)
+	assert.Contains(t, resp.Result.Message, "not configured for this")
+}
+
+func TestHandleCreatePassedByCreateCheckStillChecksConflicts(t *testing.T) {
+	existing := makeRepo("existing-repo", "ns1", "http://gitea.local/org/repo.git", "dir1", "main")
+	repo := makeRepo("new-repo", "ns1", "http://gitea.local/org/repo.git", "dir1", "main")
+	validator := NewRepositoryValidator(setupMockReaderWithRepos(t, *existing), WithCreateCheck(func(*configapi.Repository) error {
+		return nil
+	}))
+
+	resp := validator.Handle(t.Context(), createRequest(t, admissionv1.Create, repo))
+
+	assert.False(t, resp.Allowed)
+	assert.Contains(t, resp.Result.Message, "conflict")
+}
+
+func TestHandleCreatePassedByCreateCheckIsAllowed(t *testing.T) {
+	repo := makeRepo("new-repo", "ns1", "http://gitea.local/org/repo.git", "", "main")
+	validator := NewRepositoryValidator(setupMockReaderWithRepos(t), WithCreateCheck(func(*configapi.Repository) error {
+		return nil
+	}))
+
+	resp := validator.Handle(t.Context(), createRequest(t, admissionv1.Create, repo))
+
+	assert.True(t, resp.Allowed)
+}
+
+// UPDATE is never refused by the check: the controller updates Repository specs itself.
+func TestHandleUpdateIgnoresCreateCheck(t *testing.T) {
+	repo := makeRepo("existing-repo", "ns1", "http://gitea.local/org/repo.git", "", "main")
+	called := false
+	validator := NewRepositoryValidator(setupMockReaderWithRepos(t), WithCreateCheck(func(*configapi.Repository) error {
+		called = true
+		return fmt.Errorf("would refuse")
+	}))
+
+	resp := validator.Handle(t.Context(), createRequest(t, admissionv1.Update, repo))
+
+	assert.True(t, resp.Allowed)
+	assert.False(t, called, "the check must not run on UPDATE")
+}
+
+// The check also applies to OCI repositories, which skip the conflict check.
+func TestHandleCreateCheckAppliesToOCIRepositories(t *testing.T) {
+	repo := &configapi.Repository{
+		ObjectMeta: metav1.ObjectMeta{Name: "oci-repo", Namespace: "ns1"},
+		Spec:       configapi.RepositorySpec{Type: configapi.RepositoryTypeOCI},
 	}
+	validator := NewRepositoryValidator(mockclient.NewMockReader(t), WithCreateCheck(func(*configapi.Repository) error {
+		return fmt.Errorf("refused")
+	}))
+
+	resp := validator.Handle(t.Context(), createRequest(t, admissionv1.Create, repo))
+
+	assert.False(t, resp.Allowed)
 }
 
 // TestIsNestedConflict tests nested directory detection.
@@ -396,7 +460,7 @@ func TestHandleConflictScenarios(t *testing.T) {
 				req.OldObject = runtime.RawExtension{Raw: marshalRepo(t, tc.attempted)}
 			}
 
-			resp := validator.Handle(context.Background(), req)
+			resp := validator.Handle(t.Context(), req)
 			if tc.expectPass {
 				assert.True(t, resp.Allowed, "expected allowed but got: %s", resp.Result.Message)
 			} else {
@@ -426,7 +490,7 @@ func TestNamespaceScopedConflictDetection(t *testing.T) {
 		},
 	}
 
-	resp := validator.Handle(context.Background(), req)
+	resp := validator.Handle(t.Context(), req)
 	assert.True(t, resp.Allowed, "same git location should be allowed in different namespace")
 }
 
@@ -484,7 +548,7 @@ func TestCrossNamespaceConflictingDirectories(t *testing.T) {
 				},
 			}
 
-			resp := validator.Handle(context.Background(), req)
+			resp := validator.Handle(t.Context(), req)
 			if tc.expectPass {
 				assert.True(t, resp.Allowed, "%s: %s", tc.name, tc.desc)
 			} else {
@@ -535,7 +599,7 @@ func TestRootDirectoryConflictDetection(t *testing.T) {
 				},
 			}
 
-			resp := validator.Handle(context.Background(), req)
+			resp := validator.Handle(t.Context(), req)
 			if tc.expectPass {
 				assert.True(t, resp.Allowed, "expected allowed: %s", resp.Result.Message)
 			} else {
@@ -593,7 +657,7 @@ func TestNestedDirectoryConflictDetection(t *testing.T) {
 				},
 			}
 
-			resp := validator.Handle(context.Background(), req)
+			resp := validator.Handle(t.Context(), req)
 			if tc.expectPass {
 				assert.True(t, resp.Allowed, "expected allowed: %s", resp.Result.Message)
 			} else {
@@ -617,31 +681,9 @@ func TestDeleteOperation(t *testing.T) {
 		},
 	}
 
-	resp := validator.Handle(context.Background(), req)
+	resp := validator.Handle(t.Context(), req)
 	assert.True(t, resp.Allowed)
 	assert.Contains(t, resp.Result.Message, "validated successfully")
-}
-
-// TestNormalizeURLVariants tests URL normalization with various formats
-func TestNormalizeURLVariants(t *testing.T) {
-	tests := []struct {
-		input    string
-		expected string
-	}{
-		{"http://example.com/repo.git", "http---example.com-repo.git"},
-		{"https://github.com:443/org/repo.git", "https---github.com-443-org-repo.git"},
-		{"ssh://git@host.com:2222/repo.git", "ssh---git@host.com-2222-repo.git"},
-		{"git@github.com:org/repo.git", "git@github.com-org-repo.git"},
-		{"http://localhost:8080/path/to/repo.git", "http---localhost-8080-path-to-repo.git"},
-		{"file:///local/path/repo.git", "file----local-path-repo.git"},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.input, func(t *testing.T) {
-			result := NormalizeURL(tc.input)
-			assert.Equal(t, tc.expected, result)
-		})
-	}
 }
 
 // TestBranchHandling tests that different branches don't conflict
@@ -685,7 +727,7 @@ func TestBranchHandling(t *testing.T) {
 				},
 			}
 
-			resp := validator.Handle(context.Background(), req)
+			resp := validator.Handle(t.Context(), req)
 			if tc.expectPass {
 				assert.True(t, resp.Allowed, "expected allowed: %s", resp.Result.Message)
 			} else {
@@ -737,7 +779,7 @@ func TestURLVariations(t *testing.T) {
 				},
 			}
 
-			resp := validator.Handle(context.Background(), req)
+			resp := validator.Handle(t.Context(), req)
 			if tc.expectPass {
 				assert.True(t, resp.Allowed, "expected allowed: %s", resp.Result.Message)
 			} else {
@@ -773,7 +815,7 @@ func TestOCIRepositorySkipsConflictCheck(t *testing.T) {
 		},
 	}
 
-	resp := validator.Handle(context.Background(), req)
+	resp := validator.Handle(t.Context(), req)
 	assert.True(t, resp.Allowed, "OCI repos should be allowed without conflict check")
 	assert.Contains(t, resp.Result.Message, "OCI")
 }
@@ -800,7 +842,7 @@ func TestMultipleRepositoriesWithSameGitLocation(t *testing.T) {
 		},
 	}
 
-	resp := validator.Handle(context.Background(), req)
+	resp := validator.Handle(t.Context(), req)
 	assert.False(t, resp.Allowed, "should conflict with existing repo in same namespace")
 	assert.Contains(t, resp.Result.Message, "conflict")
 }
@@ -828,7 +870,7 @@ func TestRepositoryWithoutGitSpec(t *testing.T) {
 		},
 	}
 
-	resp := validator.Handle(context.Background(), req)
+	resp := validator.Handle(t.Context(), req)
 	// Should skip conflict detection gracefully
 	assert.True(t, resp.Allowed)
 }
@@ -856,7 +898,7 @@ func TestConflictDetectionAcrossManyConcurrentCreates(t *testing.T) {
 		},
 	}
 
-	resp := validator.Handle(context.Background(), req)
+	resp := validator.Handle(t.Context(), req)
 	assert.True(t, resp.Allowed, "should be allowed in different namespace")
 }
 
@@ -926,7 +968,7 @@ func TestEdgeCaseDirectories(t *testing.T) {
 				},
 			}
 
-			resp := validator.Handle(context.Background(), req)
+			resp := validator.Handle(t.Context(), req)
 			if tc.expectPass {
 				assert.True(t, resp.Allowed, "expected allowed: %s", resp.Result.Message)
 			} else {
@@ -956,7 +998,7 @@ func TestListRepositoriesError(t *testing.T) {
 		},
 	}
 
-	resp := validator.Handle(context.Background(), req)
+	resp := validator.Handle(t.Context(), req)
 	assert.False(t, resp.Allowed)
 	assert.Equal(t, int32(http.StatusInternalServerError), resp.Result.Code)
 	assert.Contains(t, resp.Result.Message, "could not list repositories")
@@ -1023,11 +1065,204 @@ func TestFieldIndexFallback(t *testing.T) {
 		},
 	}
 
-	resp := validator.Handle(context.Background(), req)
+	resp := validator.Handle(t.Context(), req)
 	// Should be allowed because existing repos are in different namespaces
 	// This indirectly tests the fallback: if the webhook successfully filters by namespace,
 	// it means it got all the repos (fallback behavior)
 	assert.True(t, resp.Allowed, "expected allowed, got: %s", resp.Result.Message)
+}
+
+// expectList routes both shapes of List call the webhook makes to fn: the field-selector
+// attempt (one option) and the paginated fallback (limit and continue options). The mock
+// matches variadic options by count, so each shape needs its own expectation.
+func expectList(r *mockclient.MockReader, fn func(context.Context, client.ObjectList, ...client.ListOption) error) {
+	r.EXPECT().List(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(fn).Maybe()
+	r.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).RunAndReturn(fn).Maybe()
+}
+
+// TestFieldSelectorFallbackPaginates verifies that when field selectors are rejected the
+// webhook pages through every Repository, so a duplicate beyond the first page (e.g. past
+// a server-side page cap) is still detected.
+func TestFieldSelectorFallbackPaginates(t *testing.T) {
+	tests := []struct {
+		name          string
+		attempted     *configapi.Repository
+		wantAllowed   bool
+		wantListCalls int
+	}{
+		{
+			name:          "duplicate on the last page is denied",
+			attempted:     makeRepo("new", "ns1", "http://gitea/dup.git", "dir1", "main"),
+			wantAllowed:   false,
+			wantListCalls: 3, // selector attempt + page 1 + page 2
+		},
+		{
+			name:          "no duplicate reads every page and is allowed",
+			attempted:     makeRepo("new", "ns1", "http://gitea/unique.git", "dir1", "main"),
+			wantAllowed:   true,
+			wantListCalls: 4, // selector attempt + page 1 + page 2 + page 3
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pages := map[string]struct {
+				items []configapi.Repository
+				next  string
+			}{
+				"":      {items: []configapi.Repository{*makeRepo("a", "ns1", "http://gitea/a.git", "dir1", "main")}, next: "page2"},
+				"page2": {items: []configapi.Repository{*makeRepo("b", "ns1", "http://gitea/dup.git", "dir1", "main")}, next: "page3"},
+				"page3": {items: []configapi.Repository{*makeRepo("c", "ns1", "http://gitea/c.git", "dir1", "main")}},
+			}
+
+			calls := 0
+			mockReader := mockclient.NewMockReader(t)
+			expectList(mockReader,
+				func(_ context.Context, obj client.ObjectList, opts ...client.ListOption) error {
+					calls++
+					listOpts := &client.ListOptions{}
+					listOpts.ApplyOptions(opts)
+
+					if listOpts.FieldSelector != nil {
+						return fmt.Errorf("field label not supported: spec.git.repo")
+					}
+					assert.Equal(t, int64(repositoryListPageSize), listOpts.Limit, "fallback must request bounded pages")
+
+					page, ok := pages[listOpts.Continue]
+					require.True(t, ok, "unexpected continue token %q", listOpts.Continue)
+					list := obj.(*configapi.RepositoryList)
+					list.Items = append([]configapi.Repository{}, page.items...)
+					list.Continue = page.next
+					return nil
+				})
+
+			validator := NewRepositoryValidator(mockReader)
+			req := admission.Request{
+				AdmissionRequest: admissionv1.AdmissionRequest{
+					Operation: admissionv1.Create,
+					Object:    runtime.RawExtension{Raw: marshalRepo(t, tt.attempted)},
+					Namespace: "ns1",
+				},
+			}
+
+			resp := validator.Handle(context.Background(), req)
+			assert.Equal(t, tt.wantAllowed, resp.Allowed)
+			assert.Equal(t, tt.wantListCalls, calls)
+		})
+	}
+}
+
+// TestFieldSelectorFallbackListErrorOnLaterPage verifies a failure on a later page is
+// surfaced as an error instead of being treated as "no conflict".
+func TestFieldSelectorFallbackListErrorOnLaterPage(t *testing.T) {
+	mockReader := mockclient.NewMockReader(t)
+	expectList(mockReader,
+		func(_ context.Context, obj client.ObjectList, opts ...client.ListOption) error {
+			listOpts := &client.ListOptions{}
+			listOpts.ApplyOptions(opts)
+			switch {
+			case listOpts.FieldSelector != nil:
+				return fmt.Errorf("field label not supported")
+			case listOpts.Continue == "":
+				list := obj.(*configapi.RepositoryList)
+				list.Items = []configapi.Repository{*makeRepo("a", "ns1", "http://gitea/a.git", "dir1", "main")}
+				list.Continue = "page2"
+				return nil
+			default:
+				return fmt.Errorf("connection reset")
+			}
+		})
+
+	validator := NewRepositoryValidator(mockReader)
+	repo := makeRepo("new", "ns1", "http://gitea/new.git", "dir1", "main")
+	resp := validator.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Object:    runtime.RawExtension{Raw: marshalRepo(t, repo)},
+			Namespace: "ns1",
+		},
+	})
+
+	assert.False(t, resp.Allowed)
+	assert.Contains(t, resp.Result.Message, "could not list repositories")
+}
+
+// newSelectorClient returns a fake client that applies the spec.git.repo and
+// spec.git.branch field selectors, like an API server serving the Repository CRD's
+// selectableFields. Unlike a mock, it really filters the list by the selector.
+func newSelectorClient(objs ...client.Object) client.Reader {
+	index := func(get func(*configapi.GitRepository) string) client.IndexerFunc {
+		return func(o client.Object) []string {
+			repo := o.(*configapi.Repository)
+			if repo.Spec.Git == nil {
+				return nil
+			}
+			return []string{get(repo.Spec.Git)}
+		}
+	}
+	return fake.NewClientBuilder().
+		WithScheme(newScheme()).
+		WithIndex(&configapi.Repository{}, "spec.git.repo", index(func(g *configapi.GitRepository) string { return g.Repo })).
+		WithIndex(&configapi.Repository{}, "spec.git.branch", index(func(g *configapi.GitRepository) string { return g.Branch })).
+		WithObjects(objs...).
+		Build()
+}
+
+// TestConflictCheckWithFieldSelectors runs the conflict check with the field selectors
+// applied. URLs are compared exactly, so URLs that only look alike are different
+// repositories (each gets its own git cache directory) and do not conflict.
+func TestConflictCheckWithFieldSelectors(t *testing.T) {
+	tests := []struct {
+		name        string
+		existing    *configapi.Repository
+		attempted   *configapi.Repository
+		wantAllowed bool
+	}{
+		{
+			name:        "same URL, branch and directory is denied",
+			existing:    makeRepo("existing", "ns1", "https://git.example/a/b.git", "dir1", "main"),
+			attempted:   makeRepo("new", "ns1", "https://git.example/a/b.git", "dir1", "main"),
+			wantAllowed: false,
+		},
+		{
+			name:        "same URL with a nested directory is denied",
+			existing:    makeRepo("existing", "ns1", "https://git.example/a/b.git", "dir1", "main"),
+			attempted:   makeRepo("new", "ns1", "https://git.example/a/b.git", "dir1/sub", "main"),
+			wantAllowed: false,
+		},
+		{
+			name:        "slash and dash URLs are different repositories",
+			existing:    makeRepo("existing", "ns1", "https://git.example/a-b.git", "dir1", "main"),
+			attempted:   makeRepo("new", "ns1", "https://git.example/a/b.git", "dir1", "main"),
+			wantAllowed: true,
+		},
+		{
+			name:        "port and path segment URLs are different repositories",
+			existing:    makeRepo("existing", "ns1", "http://host:3000/x.git", "dir1", "main"),
+			attempted:   makeRepo("new", "ns1", "http://host/3000/x.git", "dir1", "main"),
+			wantAllowed: true,
+		},
+		{
+			name:        "same URL on another branch is allowed",
+			existing:    makeRepo("existing", "ns1", "https://git.example/a/b.git", "dir1", "dev"),
+			attempted:   makeRepo("new", "ns1", "https://git.example/a/b.git", "dir1", "main"),
+			wantAllowed: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			validator := NewRepositoryValidator(newSelectorClient(tt.existing))
+			resp := validator.Handle(context.Background(), admission.Request{
+				AdmissionRequest: admissionv1.AdmissionRequest{
+					Operation: admissionv1.Create,
+					Object:    runtime.RawExtension{Raw: marshalRepo(t, tt.attempted)},
+					Namespace: tt.attempted.Namespace,
+				},
+			})
+			assert.Equal(t, tt.wantAllowed, resp.Allowed, "response: %v", resp.Result)
+		})
+	}
 }
 
 // TestMatchConditionsOnCreateOperation verifies webhook validates on CREATE operations
@@ -1048,7 +1283,7 @@ func TestMatchConditionsOnCreateOperation(t *testing.T) {
 		},
 	}
 
-	resp := validator.Handle(context.Background(), req)
+	resp := validator.Handle(t.Context(), req)
 	// CREATE should trigger validation (matchCondition matches), and conflict should be detected
 	assert.False(t, resp.Allowed, "CREATE with conflict should be rejected")
 	assert.Contains(t, resp.Result.Message, "conflict")
@@ -1069,7 +1304,7 @@ func TestMatchConditionsOnDeleteOperation(t *testing.T) {
 		},
 	}
 
-	resp := validator.Handle(context.Background(), req)
+	resp := validator.Handle(t.Context(), req)
 	// DELETE always allowed, but webhook receives it due to matchCondition
 	assert.True(t, resp.Allowed)
 	assert.Contains(t, resp.Result.Message, "validated successfully")
@@ -1105,7 +1340,7 @@ func TestMatchConditionsGenerationChangeDetection(t *testing.T) {
 		},
 	}
 
-	resp := validator.Handle(context.Background(), req)
+	resp := validator.Handle(t.Context(), req)
 	// UPDATE with spec change (generation changed) should trigger validation
 	// Note: The validator doesn't check generation directly, it validates all UPDATEs
 	assert.False(t, resp.Allowed, "UPDATE with conflicting change should be rejected")
@@ -1136,7 +1371,7 @@ func TestMatchConditionsSkipsStatusOnlyUpdates(t *testing.T) {
 		},
 	}
 
-	resp := validator.Handle(context.Background(), req)
+	resp := validator.Handle(t.Context(), req)
 	// With the same generation in old and new, matchCondition would filter this out
 	// However, the validator still runs and should allow it since there's no conflict
 	assert.True(t, resp.Allowed, "status-only update should be allowed when no conflict exists")
@@ -1175,7 +1410,7 @@ func TestMatchConditionsUpdateWithoutSpecChange(t *testing.T) {
 		},
 	}
 
-	resp := validator.Handle(context.Background(), req)
+	resp := validator.Handle(t.Context(), req)
 	// Metadata-only change (generation unchanged) would be filtered by matchCondition
 	// The validator still processes this and allows it
 	assert.True(t, resp.Allowed, "metadata-only update should be allowed")
@@ -1212,7 +1447,7 @@ func TestMatchConditionsCreateVsUpdateBehavior(t *testing.T) {
 				req.OldObject = runtime.RawExtension{Raw: data}
 			}
 
-			resp := validator.Handle(context.Background(), req)
+			resp := validator.Handle(t.Context(), req)
 			// Both CREATE and UPDATE should detect the conflict
 			assert.False(t, resp.Allowed, "%s should detect conflict", tc.name)
 			assert.Contains(t, resp.Result.Message, "conflict")
@@ -1260,7 +1495,7 @@ func TestMatchConditionsExpressionLogic(t *testing.T) {
 				req.OldObject = runtime.RawExtension{Raw: data}
 			}
 
-			resp := validator.Handle(context.Background(), req)
+			resp := validator.Handle(t.Context(), req)
 
 			if tc.operation == admissionv1.Connect {
 				// CONNECT doesn't match, so webhook doesn't fire, operation allowed
@@ -1337,7 +1572,7 @@ func TestMatchConditionsWithConflictScenarios(t *testing.T) {
 				req.OldObject = runtime.RawExtension{Raw: data}
 			}
 
-			resp := validator.Handle(context.Background(), req)
+			resp := validator.Handle(t.Context(), req)
 
 			if tc.expectConflict {
 				assert.False(t, resp.Allowed, "%s: should be rejected", tc.name)
@@ -1422,7 +1657,7 @@ func TestMatchConditionsSkipNonSpecUpdatesDescription(t *testing.T) {
 				},
 			}
 
-			resp := validator.Handle(context.Background(), req)
+			resp := validator.Handle(t.Context(), req)
 
 			if tc.wouldMatchCondition {
 				// Webhook fires, validates (no conflict expected with empty list)

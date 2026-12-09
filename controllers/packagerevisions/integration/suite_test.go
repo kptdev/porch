@@ -91,8 +91,8 @@ func createTestPackageRevision(name, namespace string) *porchv1alpha2.PackageRev
 	}
 }
 
-func createReconcilerWithMockCache() (*packagerevision.PackageRevisionReconciler, *mockrepository.MockContentCache) {
-	mockCache := mockrepository.NewMockContentCache(GinkgoT())
+func createReconcilerWithMockCache() (*packagerevision.PackageRevisionReconciler, *mockrepository.MockPackageContentAccess) {
+	mockCache := mockrepository.NewMockPackageContentAccess(GinkgoT())
 
 	prCfg := configtypes.PackageRevisionController{}
 	gCfg := configtypes.Global{}
@@ -101,11 +101,11 @@ func createReconcilerWithMockCache() (*packagerevision.PackageRevisionReconciler
 	prCfg.MaxConcurrentReconciles = 1
 
 	reconciler := &packagerevision.PackageRevisionReconciler{
-		Client:       k8sClient,
-		Scheme:       k8sClient.Scheme(),
-		ContentCache: mockCache,
-		Cfg:          prCfg,
-		GCfg:         gCfg,
+		Client:        k8sClient,
+		Scheme:        k8sClient.Scheme(),
+		ContentAccess: mockCache,
+		Cfg:           prCfg,
+		GCfg:          gCfg,
 	}
 
 	return reconciler, mockCache

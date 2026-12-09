@@ -51,6 +51,11 @@ type RepositoryReconciler struct {
 
 	Cfg configtypes.RepositoryController
 
+	PRRStore cachetypes.PRRStore // v1alpha2 package revision resources cache (optional)
+
+	// CacheOptions built during initialization (used by PR controller for PRRStore)
+	CacheOptions cachetypes.CacheOptions
+
 	// Private implementation details
 	syncLimiter    chan struct{} // Semaphore for sync concurrency
 	coldStartRepos sync.Map      // Tracks repos that have synced since startup

@@ -712,6 +712,12 @@ func TestUpgradeEqual(t *testing.T) {
 			},
 			equal: true,
 		},
+		{
+			name:  "force upgrade differs",
+			u1:    &v1alpha2.PackageUpgradeSpec{OldUpstream: v1alpha2.PackageRevisionRef{Name: "old"}},
+			u2:    &v1alpha2.PackageUpgradeSpec{OldUpstream: v1alpha2.PackageRevisionRef{Name: "old"}, ForceUpgrade: true},
+			equal: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -1231,6 +1237,33 @@ func TestValidateWorkspaceUniqueness(t *testing.T) {
 	err := validator.validateWorkspaceUniqueness(context.Background(), newPR)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "workspace")
+}
+
+// TestValidateWorkspaceUniquenessIgnoresOtherKeys verifies that PackageRevisions that
+// differ in repository, package or workspace, or live in another namespace, do not
+// trip the indexed uniqueness check.
+func TestValidateWorkspaceUniquenessIgnoresOtherKeys(t *testing.T) {
+	mk := func(name, ns, repo, pkg, ws string) *v1alpha2.PackageRevision {
+		return &v1alpha2.PackageRevision{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+			Spec:       v1alpha2.PackageRevisionSpec{RepositoryName: repo, PackageName: pkg, WorkspaceName: ws},
+		}
+	}
+
+	c := newFakeClientBuilder().WithObjects(
+		mk("other-repo", "default", "repo-b", "pkg", "ws"),
+		mk("other-pkg", "default", "repo-a", "pkg2", "ws"),
+		mk("other-ws", "default", "repo-a", "pkg", "ws2"),
+		mk("other-ns", "other", "repo-a", "pkg", "ws"),
+	).Build()
+	validator := NewPackageRevisionValidator(c, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
+
+	assert.NoError(t, validator.validateWorkspaceUniqueness(context.Background(), mk("new", "default", "repo-a", "pkg", "ws")))
+
+	// The same key in the same namespace is still rejected, but the object itself is skipped.
+	require.NoError(t, c.Create(context.Background(), mk("dup", "default", "repo-a", "pkg", "ws")))
+	assert.Error(t, validator.validateWorkspaceUniqueness(context.Background(), mk("new", "default", "repo-a", "pkg", "ws")))
+	assert.NoError(t, validator.validateWorkspaceUniqueness(context.Background(), mk("dup", "default", "repo-a", "pkg", "ws")))
 }
 
 // TestUnmarshalInto tests the unmarshalInto helper method.
@@ -1878,6 +1911,11 @@ func newFakeClientBuilder() *fake.ClientBuilder {
 	_ = v1alpha2.AddToScheme(clientgoscheme.Scheme)
 	// Mirrors the controller's index: names of clone and upgrade upstreams only.
 	return fake.NewClientBuilder().WithIndex(&v1alpha2.PackageRevision{},
+		WorkspaceKeyIndex,
+		func(o client.Object) []string {
+			pr := o.(*v1alpha2.PackageRevision)
+			return []string{WorkspaceKey(pr.Spec.RepositoryName, pr.Spec.PackageName, pr.Spec.WorkspaceName)}
+		}).WithIndex(&v1alpha2.PackageRevision{},
 		UpstreamNameIndex,
 		func(o client.Object) []string {
 			pr := o.(*v1alpha2.PackageRevision)
@@ -2099,4 +2137,24 @@ func TestFormatBlockersCapsList(t *testing.T) {
 	assert.Contains(t, got, "... (5 more)")
 
 	assert.Equal(t, "ns/a, ns/b", formatBlockers([]string{"ns/a", "ns/b"}))
+}
+
+// TestSubpackageOperationChangedForceUpgrade checks that flipping forceUpgrade
+// on a subpackage upgrade counts as a change, so the operation runs again.
+func TestSubpackageOperationChangedForceUpgrade(t *testing.T) {
+	op := func(force bool) *v1alpha2.SubpackageOperation {
+		return &v1alpha2.SubpackageOperation{
+			SubpackageDir: "sub",
+			Upgrade: &v1alpha2.PackageUpgradeSpec{
+				OldUpstream:    v1alpha2.PackageRevisionRef{Name: "old"},
+				NewUpstream:    v1alpha2.PackageRevisionRef{Name: "new"},
+				CurrentPackage: v1alpha2.PackageRevisionRef{Name: "current"},
+				ForceUpgrade:   force,
+			},
+		}
+	}
+
+	assert.False(t, subpackageOperationChanged(op(false), op(false)))
+	assert.True(t, subpackageOperationChanged(op(false), op(true)))
+	assert.True(t, subpackageOperationChanged(op(true), op(false)))
 }

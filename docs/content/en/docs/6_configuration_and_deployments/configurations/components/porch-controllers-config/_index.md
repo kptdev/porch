@@ -14,6 +14,7 @@ These flags apply to the controllers binary, independent of which reconcilers ar
 |  Parameter   |       Default        | Description |
 |--------------|----------------------|-------------|
 | `--cert-dir` | `/etc/webhook/certs` | Directory containing `tls.crt` and `tls.key` for the webhook server. In-cluster deployments mount these from a Secret; override for local development. |
+| `--log-verbosity` | `2` | Verbosity of the controller-runtime logger, which the webhooks and reconcilers log through. Set to `3` or higher to see `V(3)` and above log lines. This is separate from klog's `-v`, which does not affect these lines. |
 
 ## Enabling Controllers
 

@@ -19,6 +19,9 @@ package types
 type Controllers struct {
 	// CertDir is the --cert-dir flag.
 	CertDir string `default:"/etc/webhook/certs" usage:"directory containing TLS certs for the webhook server"`
+	// LogVerbosity is the controller-runtime logger verbosity (the V-level of log.FromContext
+	// and ctrl.Log calls). It is separate from klog's -v, which only affects klog callers.
+	LogVerbosity int `default:"2" usage:"verbosity of the controller-runtime logger (webhooks and reconcilers); higher values log more. Does not affect klog, which is set by -v"`
 	// Reconcilers is the --reconcilers flag: a comma-separated list of names, or "*".
 	Reconcilers string `usage:"reconcilers that should be enabled; use * to mean 'enable all'"`
 	// EnableRepositories is ENABLE_REPOSITORIES.

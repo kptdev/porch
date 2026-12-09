@@ -54,6 +54,22 @@ import (
 
 var tracer = otel.Tracer("git")
 
+// cacheDirHashLength is the number of hex characters of the URL hash kept in a cache
+// directory name (64 bits), enough to make collisions between URLs negligible.
+const cacheDirHashLength = 16
+
+// cacheDirName returns the cache directory name for a git repository URL.
+//
+// The readable part replaces "/" and ":" with "-". That alone is lossy: different
+// URLs such as https://host/a/b.git and https://host/a-b.git give the same name and
+// would share one clone. A hash of the exact URL is appended so every URL gets its
+// own directory, while Porch repositories that use the same URL still share one.
+func cacheDirName(repoURL string) string {
+	readable := strings.NewReplacer("/", "-", ":", "-").Replace(repoURL)
+	sum := sha256.Sum256([]byte(repoURL))
+	return readable + "-" + hex.EncodeToString(sum[:])[:cacheDirHashLength]
+}
+
 const (
 	defaultMainReferenceName plumbing.ReferenceName = "refs/heads/main"
 	originName               string                 = "origin"
@@ -157,8 +173,7 @@ func OpenRepository(ctx context.Context, name, namespace string, spec *configapi
 	start := time.Now()
 	defer func() { klog.V(4).Infof("git.go::OpenRepository (%s) took %s", spec.Repo, time.Since(start)) }()
 
-	replace := strings.NewReplacer("/", "-", ":", "-")
-	repoPath := replace.Replace(spec.Repo)
+	repoPath := cacheDirName(spec.Repo)
 	// Sanitize path to prevent traversal attacks
 	repoPath = filepath.Clean(repoPath)
 	if strings.Contains(repoPath, "..") {
@@ -208,6 +223,7 @@ func OpenRepository(ctx context.Context, name, namespace string, spec *configapi
 		cacheDir:                   dir,
 		deployment:                 deployment,
 		repoOperationRetryAttempts: opts.RepoOperationRetryAttempts,
+		skipDraftPush:              opts.SkipDraftPush,
 		sharedDir:                  sharedDir,
 	}
 
@@ -264,6 +280,8 @@ type gitRepository struct {
 	// Folder used for the local git cache.
 	cacheDir                   string
 	repoOperationRetryAttempts int
+	// skipDraftPush suppresses the remote push of Draft/Proposed branches on close.
+	skipDraftPush bool
 
 	// deployment holds spec.deployment
 	// TODO: Better caching here, support repository spec changes
@@ -1936,32 +1954,37 @@ func (r *gitRepository) ClosePackageRevisionDraft(ctx context.Context, prd repos
 		newRef = nil
 
 	case porchapi.PackageRevisionLifecycleProposed:
-		// Push the package revision into a proposed branch.
-		refSpecs.addRefToPush(d.commit, proposedBranch.refInLocal())
+		// Push to the proposed branch unless draft pushes are skipped.
+		if !r.skipDraftPush {
+			refSpecs.addRefToPush(d.commit, proposedBranch.refInLocal())
+
+			// Delete base branch (if one exists and should be deleted)
+			switch base := d.base; {
+			case base == nil: // no branch to delete
+			case base.Name() != proposedBranch.refInLocal():
+				refSpecs.addRefToDelete(base)
+			}
+		}
 		// Set the target to the proposed branch.
 		targetBranch = string(proposedBranch)
-
-		// Delete base branch (if one exists and should be deleted)
-		switch base := d.base; {
-		case base == nil: // no branch to delete
-		case base.Name() != proposedBranch.refInLocal():
-			refSpecs.addRefToDelete(base)
-		}
 
 		// Update package reference (commit and tree hash stay the same)
 		newRef = plumbing.NewHashReference(proposedBranch.refInLocal(), d.commit)
 
 	case porchapi.PackageRevisionLifecycleDraft:
-		// Push the package revision into a draft branch.
-		refSpecs.addRefToPush(d.commit, draftBranch.refInLocal())
+		// Push to the draft branch unless draft pushes are skipped.
+		if !r.skipDraftPush {
+			refSpecs.addRefToPush(d.commit, draftBranch.refInLocal())
+
+			// Delete base branch (if one exists and should be deleted)
+			switch base := d.base; {
+			case base == nil: // no branch to delete
+			case base.Name() != draftBranch.refInLocal():
+				refSpecs.addRefToDelete(base)
+			}
+		}
 		// Set the target to the draft branch.
 		targetBranch = string(draftBranch)
-		// Delete base branch (if one exists and should be deleted)
-		switch base := d.base; {
-		case base == nil: // no branch to delete
-		case base.Name() != draftBranch.refInLocal():
-			refSpecs.addRefToDelete(base)
-		}
 
 		// Update package reference (commit and tree hash stay the same)
 		newRef = plumbing.NewHashReference(draftBranch.refInLocal(), d.commit)

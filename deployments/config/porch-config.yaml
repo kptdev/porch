@@ -73,6 +73,10 @@ spec:
       createV1Alpha2Rpkg: false # kpt-set: ${createV1Alpha2Rpkg}
       db:
         driver: pgx
+        # A bounded pool: unbounded, clone latency under load rose sharply from connection contention.
+        maxConnections: 50
+        maxIdleConnections: 10
+        maxConnLifetime: 5m
       database:
         host: porch-postgresql
         port: "5432"

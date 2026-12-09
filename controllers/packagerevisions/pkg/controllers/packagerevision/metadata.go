@@ -79,13 +79,12 @@ func (r *PackageRevisionReconciler) reconcilePackageMetadata(ctx context.Context
 func (r *PackageRevisionReconciler) readAndParseKptfile(ctx context.Context, repoKey key.RepositoryKey, pr *porchv1alpha2.PackageRevision) (map[string]string, kptfilev1.KptFile, error) {
 	log := log.FromContext(ctx)
 
-	content, err := r.ContentCache.GetPackageContent(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
-	if err != nil {
-		log.Error(err, "failed to get package content")
-		return nil, kptfilev1.KptFile{}, err
-	}
+	// Read via the content facade (PRRStore-backed), so metadata sync sees the
+	// latest pushed/rendered content.
+	var err error
+	defer measurePkgRevResourcesGet(ctx, pr)(&err)
 
-	resources, err := content.GetResourceContents(ctx)
+	resources, err := r.readPackageResources(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
 	if err != nil {
 		log.Error(err, "failed to read resources")
 		return nil, kptfilev1.KptFile{}, err
@@ -116,8 +115,10 @@ func (r *PackageRevisionReconciler) applyAndWriteMetadata(ctx context.Context, r
 		return false, err
 	}
 
+	defer measurePkgRevResourcesUpdate(ctx, pr)(&err)
+
 	// Create draft and write updated resources.
-	draft, err := r.ContentCache.CreateDraftFromExisting(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
+	draft, err := r.ContentAccess.CreateDraftFromExisting(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
 	if err != nil {
 		log.Error(err, "failed to create draft")
 		return false, err
@@ -126,12 +127,12 @@ func (r *PackageRevisionReconciler) applyAndWriteMetadata(ctx context.Context, r
 	// UpdateResources is a full replace — include all files to avoid data loss.
 	resources["Kptfile"] = string(updatedKfBytes)
 	log.Info("metadata sync writing resources", "resourceCount", len(resources))
-	if err := draft.UpdateResources(ctx, resources, "metadata-sync"); err != nil {
+	if err = draft.UpdateResources(ctx, resources, "metadata-sync"); err != nil {
 		log.Error(err, "failed to write resources")
 		return false, err
 	}
 
-	if err := r.ContentCache.CloseDraft(ctx, repoKey, draft, 0); err != nil {
+	if err = r.ContentAccess.CloseDraft(ctx, repoKey, draft, 0); err != nil {
 		log.Error(err, "failed to close draft")
 		return false, err
 	}
@@ -148,7 +149,9 @@ func (r *PackageRevisionReconciler) triggerRenderIfNeeded(ctx context.Context, p
 	// Trigger render based on package state:
 	// - Already-rendered packages: patch annotation to trigger render in next cycle via annotationTrigger
 	// - New packages: skip annotation, rely on sourceTrigger (no requeue needed)
-	if isRenderedTrue(pr) {
+	// - Packages with no source operation (e.g. drafts migrated from v1alpha1): sourceTrigger
+	//   never fires for them, so they must also be rendered via the annotation.
+	if isRenderedTrue(pr) || !sourceRenderPending(pr) {
 		if err := r.setRenderRequestAnnotation(ctx, pr); err != nil {
 			log.Error(err, "failed to set render annotation")
 			return nil, nil
@@ -159,6 +162,13 @@ func (r *PackageRevisionReconciler) triggerRenderIfNeeded(ctx context.Context, p
 
 	log.Info("metadata synced to new package, render will trigger via sourceTrigger")
 	return nil, nil
+}
+
+// sourceRenderPending reports whether a source or subpackage operation exists (or is
+// about to be applied) whose completion will trigger a render via renderTrigger's
+// source path.
+func sourceRenderPending(pr *porchv1alpha2.PackageRevision) bool {
+	return pr.Spec.Source != nil || pr.Status.CreationSource != "" || pr.Status.LastSubpackageOperationHash != ""
 }
 
 // applyPackageMetadataToKptfile applies labels and annotations to the Kptfile.

@@ -23,14 +23,14 @@ require (
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/joho/godotenv v1.5.1
 	github.com/kptdev/kpt v1.0.2-pre.4
-	github.com/kptdev/kpt/api v1.1.1-pre.2
+	github.com/kptdev/kpt/api v1.1.1-pre.3
 	github.com/kptdev/krm-functions-catalog/functions/go/apply-replacements v0.1.7
 	github.com/kptdev/krm-functions-catalog/functions/go/apply-setters v0.3.1
 	github.com/kptdev/krm-functions-catalog/functions/go/set-namespace v0.4.7
 	github.com/kptdev/krm-functions-catalog/functions/go/starlark v0.5.7
-	github.com/kptdev/krm-functions-sdk/go/fn v1.2.0
+	github.com/kptdev/krm-functions-sdk/go/fn v1.2.1
 	github.com/kptdev/porch/api v1.0.4-pre.4.0.20261112082836-d748222d3e60
-	github.com/onsi/ginkgo/v2 v2.34.0
+	github.com/onsi/ginkgo/v2 v2.35.0
 	github.com/onsi/gomega v1.44.0
 	github.com/pkg/errors v0.9.1
 	github.com/prometheus/client_golang v1.25.0
@@ -53,6 +53,7 @@ require (
 	go.opentelemetry.io/otel/trace v1.47.0
 	go.opentelemetry.io/proto/otlp v1.11.1
 	go.uber.org/multierr v1.11.0
+	golang.org/x/text v0.44.0
 	golang.org/x/tools v0.53.0
 	google.golang.org/grpc v1.85.0
 	google.golang.org/protobuf v1.36.12
@@ -211,7 +212,6 @@ require (
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/term v0.48.0 // indirect
-	golang.org/x/text v0.44.0 // indirect
 	golang.org/x/time v0.15.0 // indirect
 	gomodules.xyz/jsonpatch/v2 v2.4.0 // indirect
 	google.golang.org/genproto/googleapis/api v0.0.0-20260928230214-8a89bd6388cc // indirect

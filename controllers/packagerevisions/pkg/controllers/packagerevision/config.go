@@ -22,7 +22,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/kptdev/kpt/api/runneroptions"
 	"github.com/kptdev/porch/controllers/packagerevisions/pkg/webhooks"
-	"github.com/kptdev/porch/pkg/cache/contentcache"
+	"github.com/kptdev/porch/pkg/content"
 	"github.com/kptdev/porch/pkg/engine"
 	"github.com/kptdev/porch/pkg/registry/porch"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -31,7 +31,7 @@ import (
 )
 
 // Init wires runtime dependencies (credential resolvers, renderer)
-// that require the manager. ContentCache must be set before calling Init.
+// that require the manager. ContentAccess must be set before calling Init.
 func (r *PackageRevisionReconciler) Init(mgr ctrl.Manager) error {
 	log := ctrl.Log.WithName(r.Name())
 
@@ -45,7 +45,7 @@ func (r *PackageRevisionReconciler) Init(mgr ctrl.Manager) error {
 	caBundleResolver := porch.NewCredentialResolver(coreClient, []porch.Resolver{
 		porch.NewCaBundleResolver(),
 	})
-	r.ExternalPackageFetcher = contentcache.NewExternalPackageFetcher(
+	r.ExternalPackageFetcher = content.NewExternalPackageFetcher(
 		credResolver, caBundleResolver, r.Cfg.RepoOperationRetryAttempts,
 	)
 

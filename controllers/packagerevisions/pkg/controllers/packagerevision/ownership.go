@@ -17,12 +17,10 @@ package packagerevision
 import (
 	"context"
 	"fmt"
-	"time"
 
 	"github.com/kptdev/porch/api/porch/key"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
-	"github.com/kptdev/porch/internal/telemetry"
 	"github.com/kptdev/porch/pkg/repository"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -69,15 +67,18 @@ func (r *PackageRevisionReconciler) handleDeletion(ctx context.Context, pr *porc
 // shared content cache. "Not found" errors are treated as success — there
 // is nothing to clean up if the package or repo doesn't exist in the cache.
 func (r *PackageRevisionReconciler) deleteFromGit(ctx context.Context, pr *porchv1alpha2.PackageRevision) error {
-	start := time.Now()
-	defer telemetry.RecordControllerOperation(telemetry.ResourcePackageRevision, "DELETE", start)
+	var err error
+	defer measurePkgRevDelete(ctx, pr)(&err)
 
 	repoKey := key.RepositoryKey{
 		Namespace: pr.Namespace,
 		Name:      pr.Spec.RepositoryName,
 	}
-	err := r.ContentCache.DeletePackage(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
+	err = r.ContentAccess.DeletePackage(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
 	if repository.IsNotFoundError(err) {
+		// get rid of err to prevent telemetry recording an expected error as an errored operation
+		err = nil
+
 		log.FromContext(ctx).Info("package not found in git, nothing to clean up")
 		return nil
 	}
@@ -108,10 +109,10 @@ func (r *PackageRevisionReconciler) removeFinalizer(ctx context.Context, pr *por
 	return &ctrl.Result{}, nil
 }
 
-// ensureFinalizerAndOwner adds the finalizer and Repository ownerReference
-// if not already present, in a single patch.
-func (r *PackageRevisionReconciler) ensureFinalizerAndOwner(ctx context.Context, pr *porchv1alpha2.PackageRevision) error {
-	patch := client.MergeFrom(pr.DeepCopy())
+// ensureMetadata adds the finalizer, Repository ownerReference, repository label and
+// latest-revision label default when missing, in a single patch.
+func (r *PackageRevisionReconciler) ensureMetadata(ctx context.Context, pr *porchv1alpha2.PackageRevision) error {
+	original := pr.DeepCopy()
 	needsPatch := controllerutil.AddFinalizer(pr, porchv1alpha2.PackageRevisionFinalizer)
 
 	if !hasOwnerReference(pr, pr.Spec.RepositoryName) {
@@ -122,9 +123,14 @@ func (r *PackageRevisionReconciler) ensureFinalizerAndOwner(ctx context.Context,
 		}
 	}
 
+	needsPatch = setRepositoryLabel(pr) || needsPatch
+	needsPatch = setLatestRevisionLabelDefault(pr) || needsPatch
+
 	if needsPatch {
-		if err := r.Patch(ctx, pr, patch); err != nil {
-			return fmt.Errorf("failed to patch finalizer/ownerReference: %w", err)
+		if err := r.Patch(ctx, pr, client.MergeFrom(original)); err != nil {
+			// Revert in-memory mutations so callers see the persisted state.
+			pr.Finalizers, pr.OwnerReferences, pr.Labels = original.Finalizers, original.OwnerReferences, original.Labels
+			return fmt.Errorf("failed to patch finalizer/ownerReference/labels on PackageRevision %s/%s: %w", pr.Namespace, pr.Name, err)
 		}
 	}
 	return nil

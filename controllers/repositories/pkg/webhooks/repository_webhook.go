@@ -35,12 +35,27 @@ import (
 // - Root directory conflicts with subdirectories
 // - Nested directory conflicts
 type RepositoryValidator struct {
-	client client.Reader
+	client      client.Reader
+	createCheck func(*configapi.Repository) error
+}
+
+// RepositoryValidatorOption configures a RepositoryValidator.
+type RepositoryValidatorOption func(*RepositoryValidator)
+
+// WithCreateCheck makes the validator refuse a Repository CREATE when check returns an
+// error. UPDATE is deliberately not checked: the controller updates Repository specs
+// itself, and refusing those would block maintenance of an existing repository.
+func WithCreateCheck(check func(*configapi.Repository) error) RepositoryValidatorOption {
+	return func(v *RepositoryValidator) { v.createCheck = check }
 }
 
 // NewRepositoryValidator creates a new RepositoryValidator.
-func NewRepositoryValidator(client client.Reader) *RepositoryValidator {
-	return &RepositoryValidator{client: client}
+func NewRepositoryValidator(client client.Reader, opts ...RepositoryValidatorOption) *RepositoryValidator {
+	v := &RepositoryValidator{client: client}
+	for _, opt := range opts {
+		opt(v)
+	}
+	return v
 }
 
 // Handle implements the admission.Handler interface for webhook registration.
@@ -77,6 +92,13 @@ func (v *RepositoryValidator) handleCreateOrUpdate(ctx context.Context, req admi
 			fmt.Errorf("failed to unmarshal repository: %w", err))
 	}
 
+	if req.Operation == admissionv1.Create && v.createCheck != nil {
+		if err := v.createCheck(&attempted); err != nil {
+			logger.Info("repository creation refused", "namespace", attempted.Namespace, "name", attempted.Name, "reason", err.Error())
+			return admission.Denied(err.Error())
+		}
+	}
+
 	// NOTE: Immutability checks (URL, branch, directory) are handled by CEL validation in the CRD.
 	// This webhook only performs complex cross-resource conflict detection that CEL cannot do.
 
@@ -87,45 +109,19 @@ func (v *RepositoryValidator) handleCreateOrUpdate(ctx context.Context, req admi
 		return admission.Allowed("OCI repositories do not require conflict detection")
 	}
 
-	// Query repositories with matching git location (repo + branch).
-	// Field indexes optimize this query when available; without indexes, all repos are listed.
-	var repoList configapi.RepositoryList
-	opts := []client.ListOption{
-		client.MatchingFields{
-			"spec.git.repo":   attempted.Spec.Git.Repo,
-			"spec.git.branch": attempted.Spec.Git.Branch,
-		},
+	conflict, err := v.findConflict(ctx, &attempted)
+	if err != nil {
+		logger.Error(err, "failed to list repositories for conflict check")
+		return admission.Errored(http.StatusInternalServerError,
+			fmt.Errorf("could not list repositories: %w", err))
 	}
-	if err := v.client.List(ctx, &repoList, opts...); err != nil {
-		// If field indexes aren't available, list all and filter in-memory
-		if strings.Contains(err.Error(), "field label not supported") {
-			logger.V(3).Info("field indexes not available, listing all repositories")
-			opts = []client.ListOption{}
-			if err := v.client.List(ctx, &repoList, opts...); err != nil {
-				logger.Error(err, "failed to list repositories for conflict check")
-				return admission.Errored(http.StatusInternalServerError,
-					fmt.Errorf("could not list repositories: %w", err))
-			}
-		} else {
-			logger.Error(err, "failed to list repositories for conflict check")
-			return admission.Errored(http.StatusInternalServerError,
-				fmt.Errorf("could not list repositories: %w", err))
-		}
-	}
-
-	for i := range repoList.Items {
-		existing := &repoList.Items[i]
-		if existing.Name == attempted.Name && existing.Namespace == attempted.Namespace {
-			continue
-		}
-		if IsConflict(existing, &attempted) {
-			logger.Info("repository conflict detected",
-				"attempted", fmt.Sprintf("%s/%s", attempted.Namespace, attempted.Name),
-				"conflictsWith", fmt.Sprintf("%s/%s", existing.Namespace, existing.Name))
-			return admission.Denied(
-				fmt.Sprintf("Repository conflict with existing repository: %s/%s",
-					existing.Namespace, existing.Name))
-		}
+	if conflict != nil {
+		logger.Info("repository conflict detected",
+			"attempted", fmt.Sprintf("%s/%s", attempted.Namespace, attempted.Name),
+			"conflictsWith", fmt.Sprintf("%s/%s", conflict.Namespace, conflict.Name))
+		return admission.Denied(
+			fmt.Sprintf("Repository conflict with existing repository: %s/%s",
+				conflict.Namespace, conflict.Name))
 	}
 
 	logger.V(3).Info("repository validation passed",
@@ -133,11 +129,65 @@ func (v *RepositoryValidator) handleCreateOrUpdate(ctx context.Context, req admi
 	return admission.Allowed("Repository validated successfully")
 }
 
-// NormalizeURL converts a repository URL to a comparable format by replacing
-// protocol separators and path characters with dashes.
-func NormalizeURL(url string) string {
-	replace := strings.NewReplacer("://", "---", ":", "-", "/", "-")
-	return replace.Replace(url)
+// repositoryListPageSize is the page size used when the webhook has to list every
+// Repository. It matches the common server-side default page cap, so a server that
+// truncates unpaginated lists still returns a continue token we can follow.
+const repositoryListPageSize = 500
+
+// findConflict returns the first existing Repository that conflicts with attempted,
+// or nil if there is none.
+//
+// It first asks for repositories matching the git repo and branch through field
+// selectors (served by the Repository CRD's selectableFields). If the server does
+// not support those selectors, it pages through ALL repositories and filters
+// in-memory. Pagination matters here: an unpaginated list can be silently
+// truncated by the server's page cap, which would let a duplicate go unnoticed.
+func (v *RepositoryValidator) findConflict(ctx context.Context, attempted *configapi.Repository) (*configapi.Repository, error) {
+	logger := log.FromContext(ctx)
+
+	var repoList configapi.RepositoryList
+	err := v.client.List(ctx, &repoList, client.MatchingFields{
+		"spec.git.repo":   attempted.Spec.Git.Repo,
+		"spec.git.branch": attempted.Spec.Git.Branch,
+	})
+	if err == nil {
+		return firstConflict(repoList.Items, attempted), nil
+	}
+	if !strings.Contains(err.Error(), "field label not supported") {
+		return nil, err
+	}
+
+	logger.V(3).Info("field selectors not supported, paging through all repositories")
+	continueToken := ""
+	for {
+		var page configapi.RepositoryList
+		if err := v.client.List(ctx, &page,
+			client.Limit(repositoryListPageSize), client.Continue(continueToken)); err != nil {
+			return nil, err
+		}
+		if conflict := firstConflict(page.Items, attempted); conflict != nil {
+			return conflict, nil
+		}
+		continueToken = page.Continue
+		if continueToken == "" {
+			return nil, nil
+		}
+	}
+}
+
+// firstConflict returns the first item in items that conflicts with attempted,
+// skipping attempted itself (same namespace and name).
+func firstConflict(items []configapi.Repository, attempted *configapi.Repository) *configapi.Repository {
+	for i := range items {
+		existing := &items[i]
+		if existing.Name == attempted.Name && existing.Namespace == attempted.Namespace {
+			continue
+		}
+		if IsConflict(existing, attempted) {
+			return existing
+		}
+	}
+	return nil
 }
 
 // IsConflict checks whether two repositories conflict based on their git location.
@@ -153,8 +203,12 @@ func IsConflict(existing, attempted *configapi.Repository) bool {
 		return false
 	}
 
-	existingURL := NormalizeURL(existing.Spec.Git.Repo)
-	attemptedURL := NormalizeURL(attempted.Spec.Git.Repo)
+	// URLs are compared exactly. Each distinct URL gets its own git cache directory,
+	// so URLs that only look alike (for example .../a/b.git and .../a-b.git) are
+	// different repositories and do not conflict. This also matches the exact-match
+	// field selector used to find candidates.
+	existingURL := existing.Spec.Git.Repo
+	attemptedURL := attempted.Spec.Git.Repo
 
 	existingDir := strings.Trim(existing.Spec.Git.Directory, "/")
 	attemptedDir := strings.Trim(attempted.Spec.Git.Directory, "/")

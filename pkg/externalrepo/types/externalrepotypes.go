@@ -41,4 +41,7 @@ type ExternalRepoOptions struct {
 	UserInfoProvider           repository.UserInfoProvider
 	RepoOperationRetryAttempts int
 	configtypes.GitCacheOptions
+	// SkipDraftPush builds Draft/Proposed commits locally without pushing their branches.
+	// The zero value pushes, so callers that do not set it keep the default.
+	SkipDraftPush bool
 }

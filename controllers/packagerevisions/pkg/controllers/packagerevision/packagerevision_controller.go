@@ -29,8 +29,8 @@ import (
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
 	configtypes "github.com/kptdev/porch/config/types"
 	"github.com/kptdev/porch/controllers/functionconfigs"
-	"github.com/kptdev/porch/internal/telemetry"
 	"github.com/kptdev/porch/pkg/lifecycle"
+	"github.com/kptdev/porch/pkg/prrstore"
 	"github.com/kptdev/porch/pkg/repository"
 	pkgerrors "github.com/pkg/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -54,7 +54,9 @@ import (
 //+kubebuilder:rbac:groups=config.porch.kpt.dev,resources=functionconfigs,verbs=get;list;watch;patch
 //+kubebuilder:rbac:groups=config.porch.kpt.dev,resources=functionconfigs/status,verbs=get;update;patch
 
-const reconcilerName = "packagerevisions"
+const (
+	reconcilerName = "packagerevisions"
+)
 
 // reconciledRetryInterval: requeue interval for transient failures (content cache, status writes, label backfills).
 const reconciledRetryInterval = 100 * time.Millisecond
@@ -64,10 +66,11 @@ const reconciledRetryInterval = 100 * time.Millisecond
 type PackageRevisionReconciler struct {
 	client.Client
 	Scheme                 *runtime.Scheme
-	ContentCache           repository.ContentCache
+	ContentAccess          repository.PackageContentAccess
 	ExternalPackageFetcher repository.ExternalPackageFetcher
 	FunctionConfigStore    *functionconfigs.FunctionConfigStore
-	Renderer               renderer // nil = skip rendering
+	Renderer               renderer          // nil = skip rendering
+	PRRStore               prrstore.PRRStore // required for v1alpha2; nil on init causes setup to fail
 
 	Cfg  configtypes.PackageRevisionController
 	GCfg configtypes.Global
@@ -84,17 +87,6 @@ func (r *PackageRevisionReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 
 	if result, err := r.reconcileFinalizer(ctx, &pr); err != nil || result != nil {
 		return resultOrDefault(result), err
-	}
-
-	// Ensure the repository label is always correct — self-healing invariant.
-	if err := r.ensureRepositoryLabel(ctx, &pr); err != nil {
-		return ctrl.Result{}, err
-	}
-
-	// Backfill the latest-revision label if missing — self-healing (adds default
-	// "false" only; never overwrites the "true" winner).
-	if err := r.ensureLatestRevisionLabel(ctx, &pr); err != nil {
-		return ctrl.Result{}, err
 	}
 
 	desiredLifecycle := pr.Spec.Lifecycle
@@ -135,20 +127,30 @@ func (r *PackageRevisionReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	return r.reconcileLifecycle(ctx, &pr, repoKey)
 }
 
-// reconcileFinalizer ensures the finalizer/ownerReference and handles deletion
-// gating. Returns (nil, nil) when reconciliation should continue.
+// reconcileFinalizer ensures the finalizer, ownerReference and self-healing labels,
+// and handles deletion gating. Returns (nil, nil) when reconciliation should continue.
 func (r *PackageRevisionReconciler) reconcileFinalizer(ctx context.Context, pr *porchv1alpha2.PackageRevision) (*ctrl.Result, error) {
 	if !pr.DeletionTimestamp.IsZero() {
 		return r.handleDeletion(ctx, pr)
 	}
-	return nil, r.ensureFinalizerAndOwner(ctx, pr)
+	return nil, r.ensureMetadata(ctx, pr)
 }
 
 func (r *PackageRevisionReconciler) reconcileLifecycle(ctx context.Context, pr *porchv1alpha2.PackageRevision, repoKey key.RepositoryKey) (ctrl.Result, error) {
 	log := log.FromContext(ctx)
 	desiredLifecycle := pr.Spec.Lifecycle
 
-	content, err := r.ContentCache.GetPackageContent(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
+	content, currentLifecycle, err := func() (repository.PackageContent, porchv1alpha2.PackageRevisionLifecycle, error) {
+		var err error
+		defer measurePkgRevGet(ctx, pr)(&err)
+
+		content, err := r.ContentAccess.GetPackageContent(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
+		if err != nil {
+			return nil, "", err
+		}
+
+		return content, porchv1alpha2.PackageRevisionLifecycle(content.Lifecycle(ctx)), nil
+	}()
 	if err != nil {
 		// Non-transient errors (e.g. a malformed package key) are terminal: fail
 		// immediately rather than requeuing Pending for the whole deadline.
@@ -182,31 +184,20 @@ func (r *PackageRevisionReconciler) reconcileLifecycle(ctx context.Context, pr *
 		return ctrl.Result{RequeueAfter: reconciledRetryInterval}, nil
 	}
 
-	currentLifecycle := porchv1alpha2.PackageRevisionLifecycle(content.Lifecycle(ctx))
-	if currentLifecycle == desiredLifecycle {
-		r.updateStatus(ctx, pr, content, "", "", readyCondition(pr.Generation, metav1.ConditionTrue, porchv1alpha2.ReasonReady, ""))
+	if lifecycleMatches(string(currentLifecycle), string(desiredLifecycle)) {
+		statusErr := r.tryUpdateStatus(ctx, pr, content, "", "", readyCondition(pr.Generation, metav1.ConditionTrue, porchv1alpha2.ReasonReady, ""))
+		if statusErr != nil {
+			log.Error(statusErr, "failed to apply status")
+		}
 		// The main placeholder (Revision -1) must not drive latest labeling or the
 		// main CR — only numbered published revisions do.
-		if porchv1alpha2.LifecycleIsPublished(desiredLifecycle) && pr.Status.Revision != -1 {
-			// Requeue so a stale/stranded latest-revision label converges.
-			latestName, err := r.updateLatestRevisionLabels(ctx, pr)
-			if err != nil {
-				log.V(2).Info("latest-revision update deferred; requeuing", "name", pr.Name, "reason", err.Error())
-				return ctrl.Result{RequeueAfter: reconciledRetryInterval}, nil
-			}
-			// Only the latest published revision refreshes the main CR. Every
-			// numbered revision reaches this branch when its lifecycle already
-			// matches, so refreshing from a non-latest one (e.g. v1 after v2) would
-			// overwrite main's HEAD-tracking status with stale metadata.
-			if pr.Name == latestName {
-				if err := r.createMainPackageRevision(ctx, pr, repoKey); err != nil {
-					log.Error(err, "failed to create/update main PackageRevision", "name", pr.Name)
-					return ctrl.Result{RequeueAfter: reconciledRetryInterval}, nil
-				}
+		if porchv1alpha2.LifecycleIsPublished(porchv1alpha2.PackageRevisionLifecycle(desiredLifecycle)) && pr.Status.Revision != -1 {
+			if result := r.reconcilePublished(ctx, pr, repoKey); !result.IsZero() {
+				return result, nil
 			}
 		}
-		r.refreshRenderedGeneration(ctx, pr)
-		return ctrl.Result{}, nil
+		refreshErr := r.refreshRenderedGeneration(ctx, pr)
+		return requeueOnStatusError(statusErr, refreshErr), nil
 	}
 
 	// Render race guard: prevent publishing/proposing while render is incomplete
@@ -229,9 +220,10 @@ func (r *PackageRevisionReconciler) reconcileLifecycle(ctx context.Context, pr *
 
 	log.Info("lifecycle transition", "name", pr.Name, "current", currentLifecycle, "next", next, "desired", desiredLifecycle)
 
-	start := time.Now()
-	updated, err := r.ContentCache.UpdateLifecycle(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName, next)
-	telemetry.RecordControllerOperation(telemetry.ResourcePackageRevision, "UPDATE", start)
+	defer measureLifecycleUpdate(ctx, pr, currentLifecycle, desiredLifecycle)(&err)
+
+	// Advance the backend one allowed hop per reconcile (next).
+	updated, err := r.ContentAccess.UpdateLifecycle(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName, next)
 	if err != nil {
 		// Transient git/cache failures (e.g. connection reset) stay Pending and
 		// requeue until they recover or the deadline is hit; genuine failures are
@@ -256,19 +248,55 @@ func (r *PackageRevisionReconciler) reconcileLifecycle(ctx context.Context, pr *
 		return ctrl.Result{RequeueAfter: reconciledRetryInterval}, nil
 	}
 
-	r.updateStatus(ctx, pr, updated, "", "", readyCondition(pr.Generation, metav1.ConditionTrue, porchv1alpha2.ReasonReady, ""))
-	r.refreshRenderedGeneration(ctx, pr)
+	statusErr := r.tryUpdateStatus(ctx, pr, updated, "", "", readyCondition(pr.Generation, metav1.ConditionTrue, porchv1alpha2.ReasonReady, ""))
+	if statusErr != nil {
+		log.Error(statusErr, "failed to apply status")
+	}
+	refreshErr := r.refreshRenderedGeneration(ctx, pr)
 
 	if porchv1alpha2.LifecycleIsPublished(desiredLifecycle) {
-		// Create the main CR on publish (non-fatal; the requeue retries).
-		if err := r.createMainPackageRevision(ctx, pr, repoKey); err != nil {
-			log.Error(err, "failed to create/update main PackageRevision", "name", pr.Name)
+		// Seed the revision just assigned so labeling and the main CR run now.
+		pr.Status.Revision = updated.Key().Revision
+		if result := r.reconcilePublished(ctx, pr, repoKey); !result.IsZero() {
+			return result, nil
 		}
-		// Requeue so the cache indexes the new status.revision before latest labeling.
+		// One follow-up pass (the match path) rechecks latest-revision labels against
+		// concurrently published siblings, and retries any status write that failed here.
 		return ctrl.Result{RequeueAfter: reconciledRetryInterval}, nil
 	}
 
-	return ctrl.Result{}, nil
+	return requeueOnStatusError(statusErr, refreshErr), nil
+}
+
+// requeueOnStatusError requeues with backoff when a status write failed; status-only
+// changes are filtered from the watch, so nothing else would retry it.
+func requeueOnStatusError(errs ...error) ctrl.Result {
+	for _, err := range errs {
+		if err != nil {
+			return ctrl.Result{RequeueAfter: reconciledRetryInterval}
+		}
+	}
+	return ctrl.Result{}
+}
+
+// reconcilePublished sets the latest-revision labels and, for the latest revision, refreshes the main CR.
+// Returns a non-zero result when a step failed and should be retried.
+func (r *PackageRevisionReconciler) reconcilePublished(ctx context.Context, pr *porchv1alpha2.PackageRevision, repoKey key.RepositoryKey) ctrl.Result {
+	log := log.FromContext(ctx)
+	latestName, err := r.updateLatestRevisionLabels(ctx, pr)
+	if err != nil {
+		log.V(2).Info("latest-revision update deferred; requeuing", "name", pr.Name, "reason", err.Error())
+		return ctrl.Result{RequeueAfter: reconciledRetryInterval}
+	}
+	// Only the latest published revision refreshes the main CR; refreshing from a
+	// non-latest one (e.g. v1 after v2) would overwrite main's HEAD-tracking status.
+	if pr.Name == latestName {
+		if err := r.createMainPackageRevision(ctx, pr, repoKey); err != nil {
+			log.Error(err, "failed to create/update main PackageRevision", "name", pr.Name)
+			return ctrl.Result{RequeueAfter: reconciledRetryInterval}
+		}
+	}
+	return ctrl.Result{}
 }
 
 func resultOrDefault(result *ctrl.Result) ctrl.Result {
@@ -279,10 +307,14 @@ func resultOrDefault(result *ctrl.Result) ctrl.Result {
 }
 
 func (r *PackageRevisionReconciler) lifecycleMatchesCache(ctx context.Context, pr *porchv1alpha2.PackageRevision, repoKey key.RepositoryKey) bool {
-	if r.ContentCache == nil {
+	if r.ContentAccess == nil {
 		return true
 	}
-	content, err := r.ContentCache.GetPackageContent(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
+
+	var err error
+	defer measurePkgRevGet(ctx, pr)(&err)
+
+	content, err := r.ContentAccess.GetPackageContent(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
 	if err != nil {
 		return false
 	}
@@ -291,17 +323,24 @@ func (r *PackageRevisionReconciler) lifecycleMatchesCache(ctx context.Context, p
 
 // reconcileSource handles one-time package creation from spec.source.
 func (r *PackageRevisionReconciler) reconcileSource(ctx context.Context, pr *porchv1alpha2.PackageRevision, repoKey key.RepositoryKey) (*ctrl.Result, error) {
+	var err error
+	sourceOperationType, action := r.selectPackageSourceAction(pr)
+	if sourceOperationType != "no-op" && action != nil {
+		defer measureCreateSourceOperation(ctx, pr, sourceOperationType)(&err)
+	}
+
 	// Skip if already created or no source to apply (same conditions as applySource).
 	if pr.Status.CreationSource != "" || pr.Spec.Source == nil {
 		return nil, nil
 	}
 
 	// Reject source on non-migrated repos before any work; backstops the webhook.
-	if err := r.verifyRepoMigrated(ctx, repoKey); err != nil {
+	err = r.verifyRepoMigrated(ctx, repoKey)
+	if err != nil {
 		return nil, r.setFailedConditionsAndLog(ctx, pr, "", err)
 	}
 
-	resources, sourceOperationType, err := r.applySource(ctx, pr)
+	resources, err := r.applySource(ctx, pr)
 	if err != nil {
 		return r.requeueOrFailSource(ctx, pr, sourceOperationType, err)
 	}
@@ -313,17 +352,29 @@ func (r *PackageRevisionReconciler) reconcileSource(ctx context.Context, pr *por
 	log.Info("applying operation", "type", sourceOperationType, "name", pr.Name)
 
 	// TODO: CreateNewDraft always receives lifecycle=Draft — consider removing the lifecycle parameter from the interface.
-	draft, err := r.ContentCache.CreateNewDraft(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName, string(porchv1alpha2.PackageRevisionLifecycleDraft))
+	draft, err := r.ContentAccess.CreateNewDraft(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName, string(porchv1alpha2.PackageRevisionLifecycleDraft))
 	if err != nil {
 		return nil, r.setFailedConditionsAndLog(ctx, pr, sourceOperationType, pkgerrors.Wrapf(err, "create draft"))
 	}
 
-	return r.finalizeDraftAndUpdateStatus(ctx, pr, repoKey, draft, resources, sourceOperationType, "")
+	// having separate lines for assign & return ensures err is available to the deferred telemetry call above
+	result, err := r.finalizeDraftAndUpdateStatus(ctx, pr, repoKey, draft, resources, sourceOperationType, "")
+
+	return result, err
 }
 
 // reconcileSubpackageOperation handles a one-time subpackage operation from spec.
 func (r *PackageRevisionReconciler) reconcileSubpackageOperation(ctx context.Context, pr *porchv1alpha2.PackageRevision, repoKey key.RepositoryKey) (*ctrl.Result, error) {
-	subpackageResources, subpackageOperationType, err := r.applySubpackageOperation(ctx, pr)
+
+	var err error
+	subpackageOperationType, operation, err := r.selectSubpackageOperation(pr)
+	if subpackageOperationType != "no-op" && operation != nil {
+		// unlike reconcileSource, this acts as updating the parent package revision `pr`, and so
+		// reports `pr.Spec.Lifecycle` even on failure.
+		defer measureUpdateSourceOperation(ctx, pr, subpackageOperationType)(&err)
+	}
+
+	subpackageResources, err := r.applySubpackageOperation(ctx, pr)
 	if err != nil {
 		return r.requeueOrFailSource(ctx, pr, subpackageOperationType, err)
 	}
@@ -341,13 +392,13 @@ func (r *PackageRevisionReconciler) reconcileSubpackageOperation(ctx context.Con
 		return nil, r.setFailedConditionsAndLog(ctx, pr, subpackageOperationType, pkgerrors.Wrap(err, "failed to compose subpackage name for subpackage"))
 	}
 
-	if err := kptFile.SetName(subpackageName); err != nil {
+	if err = kptFile.SetName(subpackageName); err != nil {
 		return nil,
 			r.setFailedConditionsAndLog(ctx, pr, subpackageOperationType,
 				pkgerrors.Wrapf(err, "failed to write package name %q to subpackage Kptfile", path.Base(pr.Spec.SubpackageOperation.SubpackageDir)))
 	}
 
-	if err := kptFile.WriteToPackage(subpackageResources); err != nil {
+	if err = kptFile.WriteToPackage(subpackageResources); err != nil {
 		return nil, pkgerrors.Wrapf(err, "failed to write to subpackage Kptfile %q", path.Join(pr.Spec.SubpackageOperation.SubpackageDir, kptfilev1.KptFileName))
 	}
 
@@ -364,12 +415,14 @@ func (r *PackageRevisionReconciler) reconcileSubpackageOperation(ctx context.Con
 		return nil, r.setFailedConditionsAndLog(ctx, pr, subpackageOperationType, pkgerrors.Wrapf(err, "failed to upsert subpackage resources into parent resources"))
 	}
 
-	draft, err := r.ContentCache.CreateDraftFromExisting(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
+	draft, err := r.ContentAccess.CreateDraftFromExisting(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
 	if err != nil {
 		return nil, r.setFailedConditionsAndLog(ctx, pr, subpackageOperationType, pkgerrors.Wrapf(err, "create draft on existing package revision"))
 	}
 
-	return r.finalizeDraftAndUpdateStatus(ctx, pr, repoKey, draft, parentResources, "", r.getSubpackageOperationHash(pr))
+	// having separate lines for assign & return ensures err is available to the deferred telemetry call above
+	result, err := r.finalizeDraftAndUpdateStatus(ctx, pr, repoKey, draft, parentResources, "", r.getSubpackageOperationHash(pr))
+	return result, err
 }
 
 // requeueOrFailSource requeues a source step whose repository is not in the
@@ -418,12 +471,12 @@ func (r *PackageRevisionReconciler) finalizeDraftAndUpdateStatus(
 		return nil, r.setFailedConditionsAndLog(ctx, pr, operationType, pkgerrors.Wrapf(err, "update resources"))
 	}
 
-	if err := r.ContentCache.CloseDraft(ctx, repoKey, draft, 0); err != nil {
+	if err := r.ContentAccess.CloseDraft(ctx, repoKey, draft, 0); err != nil {
 		return nil, r.setFailedConditionsAndLog(ctx, pr, operationType, pkgerrors.Wrapf(err, "close draft"))
 	}
 
 	// Read back the created package to get lock info for status.
-	content, err := r.ContentCache.GetPackageContent(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
+	content, err := r.ContentAccess.GetPackageContent(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
 	if err != nil {
 		log.Error(err, "failed to read back package content after source execution", "name", pr.Name)
 	}
@@ -465,7 +518,6 @@ func (r *PackageRevisionReconciler) finalizeDraftAndUpdateStatus(
 		renderedCondition(pr.Generation, metav1.ConditionUnknown, porchv1alpha2.ReasonPending, "awaiting render")); err != nil {
 		log.Error(err, "failed to set Rendered=Unknown marker after draft close; render will be retried via requeue", "name", pr.Name)
 	}
-	telemetry.RecordControllerOperation(telemetry.ResourcePackageRevision, "CREATE", time.Now())
 
 	// RequeueAfter (not a bare Requeue) so render is reliably retried: with
 	// observedGeneration == generation no watch event will wake a dropped requeue,
@@ -487,7 +539,8 @@ func (r *PackageRevisionReconciler) reconcileRender(ctx context.Context, pr *por
 	requested, annotationTrigger, sourceTrigger := renderTrigger(pr)
 	if !annotationTrigger && !sourceTrigger {
 		if r.lifecycleMatchesCache(ctx, pr, repoKey) && shouldRefreshRenderedWithoutRender(pr) {
-			r.refreshRenderedGeneration(ctx, pr)
+			// Best-effort: updateRenderStatus logs the failure.
+			_ = r.refreshRenderedGeneration(ctx, pr)
 		}
 		return nil, nil
 	}
@@ -498,9 +551,11 @@ func (r *PackageRevisionReconciler) reconcileRender(ctx context.Context, pr *por
 	log.V(3).Info("render started", "name", pr.Name,
 		"annotationTrigger", annotationTrigger, "sourceTrigger", sourceTrigger, "requested", requested)
 	// Best-effort "rendering" marker; non-fatal since render writes the terminal condition.
-	_ = r.updateRenderStatus(ctx, pr, requested, "",
-		renderedCondition(pr.Generation, metav1.ConditionUnknown, porchv1alpha2.ReasonPending, "rendering"),
-	)
+	if !renderPendingFor(pr, requested) {
+		_ = r.updateRenderStatus(ctx, pr, requested, "",
+			renderedCondition(pr.Generation, metav1.ConditionUnknown, porchv1alpha2.ReasonPending, "rendering"),
+		)
+	}
 
 	result, err := r.executeRender(ctx, pr, repoKey)
 	if err != nil {
@@ -570,4 +625,12 @@ func (r *PackageRevisionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		log.V(1).Info("PackageRevision controller successfully registered")
 	}
 	return err
+}
+
+// lifecycleMatches reports whether the content's lifecycle already satisfies the desired
+// one. Published and DeletionProposed are not distinguished in the content.
+func lifecycleMatches(current, desired string) bool {
+	return current == desired ||
+		(porchv1alpha2.LifecycleIsPublished(porchv1alpha2.PackageRevisionLifecycle(current)) &&
+			porchv1alpha2.LifecycleIsPublished(porchv1alpha2.PackageRevisionLifecycle(desired)))
 }

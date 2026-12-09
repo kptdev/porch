@@ -48,6 +48,16 @@ make run-in-kind-v1alpha2
 
 Verify pods are running in `porch-system` before starting tests.
 
+`make run-in-kind-v1alpha2` deploys with `push-drafts-to-git=true`, so every Draft and Proposed close pushes a branch to Git. This costs time, so set the flag to `false` for timing runs that do not need drafts in Git:
+
+```bash
+# At deploy time (also honoured from the environment or .env)
+make run-in-kind-v1alpha2 DB_PUSH_DRAFTS_TO_GIT=false
+
+# On a running cluster, without a redeploy (the next deploy resets it)
+make set-push-drafts-to-git VALUE=false
+```
+
 To tear down:
 
 ```bash
@@ -243,7 +253,6 @@ When `-enable-prometheus=true`, the test process exports the following OpenTelem
 
 | Metric name | Type | Unit | Description |
 |-------------|------|------|-------------|
-| `porch_perf_operation_duration_seconds` | Histogram | seconds | Duration of each performance-test operation |
 | `porch_perf_operations_total` | Counter | — | Total number of performance-test operations |
 | `porch_perf_repositories_created_total` | Counter | — | Repositories created during the test |
 | `porch_perf_packages_created_total` | Counter | — | Packages created during the test |
@@ -256,7 +265,7 @@ When `-enable-prometheus=true`, the test process exports the following OpenTelem
 
 | Metric | Attributes |
 |--------|------------|
-| `porch_perf_operation_duration_seconds`, `porch_perf_operations_total` | `operation`, `api_version`, `repository`, `package`, `status` (`success` or `error`) |
+| `porch_perf_operations_total` | `operation`, `api_version`, `repository`, `package`, `status` (`success` or `error`) |
 | `porch_perf_package_revisions_total` | `operation`, `status` |
 | `porch_perf_lifecycle_transition_duration_seconds` | `from_state`, `to_state`, `api_version`, `repository`, `package`, `status` |
 | `porch_perf_test_run_info` | `test_name`, `namespace`, `api_version`, `start_time` |
@@ -288,7 +297,6 @@ The `operation` attribute uses these keys:
 
 Histogram bucket boundaries:
 
-- `porch_perf_operation_duration_seconds`: 0.01, 0.05, 0.1, 0.5, 1, 2, 5, 10, 30, 60, 120 seconds
 - `porch_perf_lifecycle_transition_duration_seconds`: 0.1, 0.5, 1, 2, 5, 10, 30, 60 seconds
 
 ### Server-Side Metrics During a Test Run

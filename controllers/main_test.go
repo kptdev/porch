@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
+	configtypes "github.com/kptdev/porch/config/types"
 	"github.com/kptdev/porch/controllers/functionconfigs"
 	mockclient "github.com/kptdev/porch/test/mockery/mocks/external/sigs.k8s.io/controller-runtime/pkg/client"
 	"github.com/stretchr/testify/assert"
@@ -165,6 +166,33 @@ func TestCertDirFromConfigFile(t *testing.T) {
 	_, err := parseFlags([]string{"--config=" + path})
 	require.NoError(t, err)
 	assert.Equal(t, "/from/file", certDir)
+}
+
+// --- log-verbosity flag ---
+
+func parseLogVerbosity(t *testing.T, args []string) int {
+	t.Helper()
+	controllerCfg = configtypes.Controllers{}
+	_, err := parseFlags(args)
+	require.NoError(t, err)
+	return controllerCfg.LogVerbosity
+}
+
+func TestLogVerbosity(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want int
+	}{
+		{"default keeps the previous verbosity", nil, 2},
+		{"override", []string{"--log-verbosity=3"}, 3},
+		{"zero", []string{"--log-verbosity=0"}, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, parseLogVerbosity(t, tt.args))
+		})
+	}
 }
 
 // --- prePopulateFunctionConfigStore ---
