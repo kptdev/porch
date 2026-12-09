@@ -962,7 +962,9 @@ func syncV1Alpha2MigrationWithStoreWrite(t *testing.T, writeErr error) bool {
 	}).Build()
 
 	r := &RepositoryReconciler{Client: c, Cache: mockCache, PRRStore: store}
-	r.syncV1Alpha2Migration(ctx, migrationTestRepo(), nil)
+	err := r.syncV1Alpha2Migration(ctx, migrationTestRepo(), nil)
+	// Both cases fail: the copy, or the CR listing the interceptor stops.
+	assert.Error(t, err, "an aborted migration round is reported")
 	return synced
 }
 

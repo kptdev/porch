@@ -28,6 +28,7 @@ import (
 	"github.com/kptdev/porch/pkg/externalrepo"
 	"github.com/kptdev/porch/pkg/prrstore"
 	"github.com/kptdev/porch/pkg/repository"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -174,7 +175,7 @@ func filterValidDraftsLogic(drafts []repository.PackageRevision) []repository.Pa
 //
 // When invalid workspace names are encountered, the user must recreate the package revision
 // with a valid workspace name (max 63 characters, lowercase, alphanumeric and hyphens only).
-func (r *RepositoryReconciler) syncV1Alpha2Migration(ctx context.Context, repo *configapi.Repository, discoveredPkgRevs []repository.PackageRevision) {
+func (r *RepositoryReconciler) syncV1Alpha2Migration(ctx context.Context, repo *configapi.Repository, discoveredPkgRevs []repository.PackageRevision) error {
 	log := log.FromContext(ctx)
 
 	dbOnlyPkgRevs, err := r.discoverDBOnlyPackages(ctx, repo)
@@ -185,7 +186,7 @@ func (r *RepositoryReconciler) syncV1Alpha2Migration(ctx context.Context, repo *
 
 	if result.DBDiscoveryErr != nil {
 		log.Error(result.DBDiscoveryErr, "Aborting v1alpha2 migration due to DB discovery error", "repo", repo.Name)
-		return
+		return fmt.Errorf("discovering v1alpha1 revisions: %w", result.DBDiscoveryErr)
 	}
 	if result.SkippedCount > 0 {
 		log.Info("Migration skipped packages with invalid workspace names (DNS-1123 constraint)",
@@ -197,12 +198,14 @@ func (r *RepositoryReconciler) syncV1Alpha2Migration(ctx context.Context, repo *
 	// sync retries, and revisions already copied are kept.
 	if err := r.seedPRRStore(ctx, result.DBOnly); err != nil {
 		log.Error(err, "Aborting v1alpha2 migration: copying DB-only revisions to the PRRStore failed", "repo", repo.Name)
-		return
+		return fmt.Errorf("copying DB-only revisions to the PRRStore: %w", err)
 	}
 
 	if err := r.syncPackageRevisions(ctx, repo, result.AllPackageRevisions); err != nil {
 		log.Error(err, "Failed to sync v1alpha2 PackageRevisions during migration", "repo", repo.Name)
+		return fmt.Errorf("syncing v1alpha2 PackageRevisions: %w", err)
 	}
+	return nil
 }
 
 // seedPRRStore copies DB-only Draft/Proposed revisions into the PRRStore as store-only
@@ -269,6 +272,22 @@ func isMigrating(repo *configapi.Repository) bool {
 func migrationChanged(repo *configapi.Repository) bool {
 	observed := repo.Status.ObservedV1Alpha2Migration
 	return observed != nil && *observed != isMigrating(repo)
+}
+
+// migrationSyncDue reports whether a migration change should start a full sync now.
+// A repo in error waits for its retry health check, so a failing migration does not loop.
+func migrationSyncDue(repo *configapi.Repository) bool {
+	return migrationChanged(repo) && !hasErrorCondition(repo)
+}
+
+// hasErrorCondition reports whether the repository's Ready condition is False with reason Error.
+func hasErrorCondition(repo *configapi.Repository) bool {
+	for _, c := range repo.Status.Conditions {
+		if c.Type == configapi.RepositoryReady && c.Status == metav1.ConditionFalse && c.Reason == configapi.ReasonError {
+			return true
+		}
+	}
+	return false
 }
 
 // migrationAnnotationChanged reports whether an update set or removed the migration annotation.
