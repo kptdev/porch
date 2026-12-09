@@ -1233,6 +1233,12 @@ func (r *gitRepository) fetchIfStale(ctx context.Context) error {
 	if r.sharedDir.fetchedWithin(freshFetchMaxAge) {
 		return nil
 	}
+	r.sharedDir.freshFetch.Lock()
+	defer r.sharedDir.freshFetch.Unlock()
+	// Recheck: a fetch may have completed while waiting.
+	if r.sharedDir.fetchedWithin(freshFetchMaxAge) {
+		return nil
+	}
 	return r.fetchRemoteRepositoryWithRetry(ctx)
 }
 

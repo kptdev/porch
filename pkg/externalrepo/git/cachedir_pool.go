@@ -38,6 +38,8 @@ type sharedDirectory struct {
 	refCount int // number of gitRepository instances using this directory
 	// lastFetch is the start time (unix nanos) of the latest successful fetch.
 	lastFetch atomic.Int64
+	// freshFetch serialises Fresh fetches so a concurrent burst shares one.
+	freshFetch sync.Mutex
 }
 
 // markFetched records a successful fetch that started at start.

@@ -16,7 +16,14 @@ package git
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -130,6 +137,40 @@ func TestFreshListingIsCoalesced(t *testing.T) {
 	publish(t, writer, "late")
 
 	assert.False(t, hasPackage(t, reader, "late", true), "a Fresh listing within the window reuses the last fetch")
+}
+
+func TestConcurrentFreshListingsShareOneFetch(t *testing.T) {
+	defer func(prev time.Duration) { freshFetchMaxAge = prev }(freshFetchMaxAge)
+	freshFetchMaxAge = time.Hour
+
+	f := newReadFetchFixture(t)
+	// Count fetches: each one starts with an upload-pack ref advertisement.
+	target, err := url.Parse(f.address)
+	require.NoError(t, err)
+	var fetches atomic.Int32
+	proxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: target.Scheme, Host: target.Host})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if strings.HasSuffix(req.URL.Path, "/info/refs") && req.URL.Query().Get("service") == "git-upload-pack" {
+			fetches.Add(1)
+		}
+		proxy.ServeHTTP(w, req)
+	}))
+	t.Cleanup(srv.Close)
+	f.address = srv.URL + target.Path
+	repo := f.open(t, "repo", true, false)
+
+	repo.sharedDir.lastFetch.Store(0)
+	fetches.Store(0)
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
+			_, err := repo.ListPackageRevisions(context.Background(), repository.ListPackageRevisionFilter{Fresh: true})
+			assert.NoError(t, err)
+		})
+	}
+	wg.Wait()
+
+	assert.Equal(t, int32(1), fetches.Load(), "concurrent Fresh listings share one fetch")
 }
 
 func TestDefaultHandleFetchesOnEveryListing(t *testing.T) {
