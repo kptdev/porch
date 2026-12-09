@@ -30,6 +30,7 @@ import (
 	"github.com/kptdev/porch/pkg/repository"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -261,6 +262,21 @@ func isMigrating(repo *configapi.Repository) bool {
 		return false
 	}
 	return repo.Annotations[configapi.AnnotationKeyV1Alpha2Migration] == configapi.AnnotationValueMigrationEnabled
+}
+
+// migrationChanged reports whether the migration annotation differs from the value recorded at the last full sync.
+// Unrecorded (before the first full sync with this field) counts as unchanged, so an upgrade does not resync every repo.
+func migrationChanged(repo *configapi.Repository) bool {
+	observed := repo.Status.ObservedV1Alpha2Migration
+	return observed != nil && *observed != isMigrating(repo)
+}
+
+// migrationAnnotationChanged reports whether an update set or removed the migration annotation.
+// Annotation edits do not bump the generation, so the watch predicate checks for them explicitly.
+func migrationAnnotationChanged(e event.UpdateEvent) bool {
+	oldRepo, okOld := e.ObjectOld.(*configapi.Repository)
+	newRepo, okNew := e.ObjectNew.(*configapi.Repository)
+	return okOld && okNew && isMigrating(oldRepo) != isMigrating(newRepo)
 }
 
 // v1alpha2Unavailable explains why a repository annotated for v1alpha2 cannot be served by

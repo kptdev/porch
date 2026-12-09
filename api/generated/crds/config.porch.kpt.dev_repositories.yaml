@@ -272,6 +272,11 @@ spec:
                   Used to detect when runOnceAt is set, updated, or cleared to prevent redundant syncs.
                 format: date-time
                 type: string
+              observedV1Alpha2Migration:
+                description: |-
+                  ObservedV1Alpha2Migration is whether the v1alpha2 migration annotation was set at the last full sync.
+                  A change of the annotation triggers a full sync. Unset until the first full sync records it.
+                type: boolean
               packageCount:
                 description: PackageCount is the number of package revisions discovered
                   in the repository.

@@ -42,6 +42,9 @@ type RepositoryStatusApplyConfiguration struct {
 	GitCommitHash *string `json:"gitCommitHash,omitempty"`
 	// NextFullSyncTime is the timestamp when the next full sync is scheduled to occur.
 	NextFullSyncTime *metav1.Time `json:"nextFullSyncTime,omitempty"`
+	// ObservedV1Alpha2Migration is whether the v1alpha2 migration annotation was set at the last full sync.
+	// A change of the annotation triggers a full sync. Unset until the first full sync records it.
+	ObservedV1Alpha2Migration *bool `json:"observedV1Alpha2Migration,omitempty"`
 }
 
 // RepositoryStatusApplyConfiguration constructs a declarative configuration of the RepositoryStatus type for use with
@@ -108,5 +111,13 @@ func (b *RepositoryStatusApplyConfiguration) WithGitCommitHash(value string) *Re
 // If called multiple times, the NextFullSyncTime field is set to the value of the last call.
 func (b *RepositoryStatusApplyConfiguration) WithNextFullSyncTime(value metav1.Time) *RepositoryStatusApplyConfiguration {
 	b.NextFullSyncTime = &value
+	return b
+}
+
+// WithObservedV1Alpha2Migration sets the ObservedV1Alpha2Migration field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ObservedV1Alpha2Migration field is set to the value of the last call.
+func (b *RepositoryStatusApplyConfiguration) WithObservedV1Alpha2Migration(value bool) *RepositoryStatusApplyConfiguration {
+	b.ObservedV1Alpha2Migration = &value
 	return b
 }

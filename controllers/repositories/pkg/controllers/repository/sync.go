@@ -98,6 +98,8 @@ func (s *Sync) HandleSync(ctx context.Context, repo *api.Repository) SyncResult 
 	}
 	repo.Status.PackageCount = packageCount
 	repo.Status.GitCommitHash = commitHash
+	migrating := isMigrating(repo)
+	repo.Status.ObservedV1Alpha2Migration = &migrating
 
 	next := s.reconciler.calculateNextFullSyncTime(repo)
 	repo.Status.NextFullSyncTime = &metav1.Time{Time: next}
@@ -207,7 +209,8 @@ func (r *RepositoryReconciler) determineSyncDecision(ctx context.Context, repo *
 	if _, seen := r.coldStartRepos.Load(repoKey); !seen &&
 		repo.Status.LastFullSyncTime != nil &&
 		!r.hasSpecChanged(repo) &&
-		!r.isOneTimeSyncDue(repo) {
+		!r.isOneTimeSyncDue(repo) &&
+		!migrationChanged(repo) {
 		log.FromContext(ctx).V(4).Info("Cold start: opening repository in the cache without a git sync")
 		return SyncDecision{Type: OperationOpenOnly, SyncNecessary: true, DelayBeforeNextSync: 0}
 	}
@@ -216,6 +219,10 @@ func (r *RepositoryReconciler) determineSyncDecision(ctx context.Context, repo *
 	case r.isOneTimeSyncDue(repo):
 		// 1. One-time sync due → Full sync
 		log.FromContext(ctx).Info("RunOnceAt sync triggered", "scheduledTime", repo.Spec.Sync.RunOnceAt.Format(time.RFC3339))
+		return SyncDecision{Type: OperationFullSync, SyncNecessary: true, DelayBeforeNextSync: 0}
+
+	case migrationChanged(repo):
+		log.FromContext(ctx).Info("v1alpha2 migration annotation changed, full sync", "migrating", isMigrating(repo))
 		return SyncDecision{Type: OperationFullSync, SyncNecessary: true, DelayBeforeNextSync: 0}
 
 	case r.hasSpecChanged(repo):
