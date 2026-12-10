@@ -56,11 +56,8 @@ type RepositoryController struct {
 
 	// TODO: move to global, duplicated in Server, defaults differ.
 	CacheType string `default:"DB" usage:"Cache type (DB or CR)"`
-	// TODO: This now does not have the default value of `/cache` so
-	//       controllers/repositories/pkg/controllers/repository/cache.go:103 makes sense.
-	//       Is that okay?
 	// TODO: move to global, duplicated in Server.
-	CacheDirectory string `env:"GIT_CACHE_DIR" usage:"Directory for git repository cache"`
+	CacheDirectory string `default:"/cache" env:"GIT_CACHE_DIR" usage:"Directory for git repository cache"`
 	// TODO: move to global, duplicated in Server.
 	UseUserDefinedCaBundle bool `usage:"Enable custom CA bundle support from secrets"`
 

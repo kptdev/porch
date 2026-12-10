@@ -38,10 +38,9 @@ spec:
       tracesExporter: none
   server:
     cacheType: DB # kpt-set: ${cacheType}
-    cacheDirectory: /cache
     dbPushDraftsToGit: false # kpt-set: ${pushDraftsToGit}
     asyncRendering: false # kpt-set: ${asyncRendering}
-    functionRunnerAddress: function-runner.porch-system.svc.cluster.local:9445
+    functionRunnerAddress: function-runner.porch-system.svc.cluster.local:9445 # kpt-set: ${functionRunnerAddress}
     repoOperationRetryAttempts: 3
     podNamespace: porch-fn-system
     db:
@@ -68,7 +67,6 @@ spec:
     enablePackageVariantSets: false # kpt-set: ${enablePackageVariantSets}
     repository:
       cacheType: DB # kpt-set: ${cacheType}
-      cacheDirectory: /cache
       pushDraftsToGit: false # kpt-set: ${pushDraftsToGit}
       createV1Alpha2Rpkg: false # kpt-set: ${createV1Alpha2Rpkg}
       db:
@@ -78,7 +76,7 @@ spec:
         port: "5432"
         name: porch
     packageRevision:
-      functionRunnerAddress: "" # kpt-set: ${functionRunnerAddress}
+      functionRunnerAddress: function-runner.porch-system.svc.cluster.local:9445 # kpt-set: ${functionRunnerAddress}
       podEvaluatorAddress: api.porch-system.svc.cluster.local:9447
   functionRunner:
     functionCacheDir: /home/nonroot/functions

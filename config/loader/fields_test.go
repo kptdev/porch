@@ -32,7 +32,7 @@ func TestLoadDerivedNames(t *testing.T) {
 	}
 
 	const file = `
-cacheDirectory: /cache
+cacheDirectory: /cache2
 maxGRPCMessageSize: 4
 db:
   host: dbhost
@@ -40,7 +40,7 @@ podTTL: 9
 `
 	var fromFile derivedConfig
 	require.NoError(t, Load(&fromFile, []byte(file), nil))
-	assert.Equal(t, "/cache", fromFile.CacheDirectory)
+	assert.Equal(t, "/cache2", fromFile.CacheDirectory)
 	assert.Equal(t, 4, fromFile.MaxGRPCMessageSize)
 	assert.Equal(t, "dbhost", fromFile.DB.Host)
 	assert.Equal(t, 9, fromFile.PodTTL)

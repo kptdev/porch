@@ -77,7 +77,8 @@
           "type": "string"
         },
         "cacheDirectory": {
-          "type": "string"
+          "type": "string",
+          "default": "/cache"
         },
         "cacheType": {
           "type": "string",
@@ -412,7 +413,8 @@
               "default": "DB"
             },
             "cacheDirectory": {
-              "type": "string"
+              "type": "string",
+              "default": "/cache"
             },
             "useUserDefinedCaBundle": {
               "type": "boolean"

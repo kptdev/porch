@@ -26,7 +26,6 @@ data:
   porch.yaml: |
     server:
       cacheType: DB
-      cacheDirectory: /cache
       database:
         host: porch-postgresql
         port: "5432"
@@ -42,7 +41,6 @@ data:
     controllers:
       enableRepositories: true
       repository:
-        cacheDirectory: /cache
         database:
           host: porch-postgresql
           port: "5432"

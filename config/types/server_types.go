@@ -24,7 +24,7 @@ type Server struct {
 	CoreAPIKubeconfigPath string `flag:"kubeconfig" usage:"kubeconfig file pointing at the 'core' kubernetes server."`
 
 	// TODO: move to global, duplicated in Controllers.Repository.
-	CacheDirectory string `usage:"Directory where Porch server stores repository and package caches."`
+	CacheDirectory string `default:"/cache" usage:"Directory where Porch server stores repository and package caches."`
 	// TODO: move to global, duplicated in Controllers.Repository, defaults differ.
 	CacheType string `default:"CR" usage:"Type of cache to use for cacheing repos, supported types are \"CR\" (Custom Resource) and \"DB\" (DataBase)"`
 	// TODO: move both to global, duplicated in Controllers.Repository.
