@@ -32,10 +32,11 @@ import (
 )
 
 const (
-	fieldManagerPRController        = "packagerev-controller"
-	fieldManagerPRControllerRender  = "packagerev-controller-render"
-	fieldManagerPRControllerKptfile = "packagerev-controller-kptfile"
-	fieldManagerPRControllerLabels  = "packagerev-controller-labels"
+	fieldManagerPRController             = "packagerev-controller"
+	fieldManagerPRControllerRender       = "packagerev-controller-render"
+	fieldManagerPRControllerKptfile      = "packagerev-controller-kptfile"
+	fieldManagerPRControllerLabels       = "packagerev-controller-labels"
+	fieldManagerPRControllerMetadataSync = "packagerev-controller-metadata-sync"
 
 	// Prefix for mirrored Kptfile labels in object metadata.labels.
 	// Enables field selectors via label queries: -l porch.kpt.dev/kptfile-label__key=value
@@ -385,8 +386,13 @@ func (r *PackageRevisionReconciler) updateKptfileFields(ctx context.Context, pr 
 		hasSpecFields = true
 	}
 
+	var specErr error
 	if hasSpecFields {
-		r.applySpec(ctx, pr, spec)
+		specErr = r.applySpec(ctx, pr, spec)
+	}
+	// Record the copy so the CRD → Kptfile sync doesn't treat it as a user edit.
+	if meta != nil && specErr == nil {
+		r.recordSyncedPackageMetadata(ctx, pr, meta)
 	}
 
 	// Mirror Kptfile labels into object metadata.labels for field selector queries.
@@ -409,17 +415,17 @@ func (r *PackageRevisionReconciler) updateKptfileFields(ctx context.Context, pr 
 	}
 }
 
-func (r *PackageRevisionReconciler) applySpec(ctx context.Context, pr *porchv1alpha2.PackageRevision, spec porchv1alpha2.PackageRevisionSpec) {
-	log := log.FromContext(ctx)
-
+func (r *PackageRevisionReconciler) applySpec(ctx context.Context, pr *porchv1alpha2.PackageRevision, spec porchv1alpha2.PackageRevisionSpec) error {
 	obj := &porchv1alpha2.PackageRevision{
 		TypeMeta:   metav1.TypeMeta{Kind: "PackageRevision", APIVersion: porchv1alpha2.SchemeGroupVersion.Identifier()},
 		ObjectMeta: metav1.ObjectMeta{Name: pr.Name, Namespace: pr.Namespace},
 		Spec:       spec,
 	}
 	if err := r.Patch(ctx, obj, client.Apply, client.FieldOwner(fieldManagerPRControllerKptfile), client.ForceOwnership); err != nil {
-		log.Error(err, "failed to apply spec fields")
+		log.FromContext(ctx).Error(err, "failed to apply spec fields")
+		return err
 	}
+	return nil
 }
 
 func (r *PackageRevisionReconciler) applyStatus(ctx context.Context, pr *porchv1alpha2.PackageRevision, status porchv1alpha2.PackageRevisionStatus) {

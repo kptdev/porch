@@ -3,6 +3,7 @@ package packagerevision
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -415,6 +416,8 @@ func TestUpdateKptfileFieldsMetadataOnly(t *testing.T) {
 			}
 		}).Return(nil).Maybe()
 
+	recorded := expectSyncedHashRecorded(t, mockClient)
+
 	r := &PackageRevisionReconciler{Client: mockClient}
 	pr := basePR()
 
@@ -424,6 +427,7 @@ func TestUpdateKptfileFieldsMetadataOnly(t *testing.T) {
 
 	r.updateKptfileFields(t.Context(), pr, kf)
 
+	assert.Equal(t, packageMetadataHash(specPatch.PackageMetadata), *recorded, "the copied metadata is recorded as synced")
 	assert.Nil(t, specPatch.ReadinessGates)
 	assert.NotNil(t, specPatch.PackageMetadata)
 	assert.Equal(t, "prod", specPatch.PackageMetadata.Labels["env"])
@@ -474,6 +478,39 @@ func TestUpdateKptfileFieldsMetadataAndConditions(t *testing.T) {
 	assert.Equal(t, "Valid", statusPatch.PackageConditions[0].Type)
 }
 
+func TestUpdateKptfileFieldsSpecApplyFailureDoesNotRecordHash(t *testing.T) {
+	mockClient := mockclient.NewMockClient(t)
+	mockClient.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything, mock.Anything).
+		Run(func(_ context.Context, obj client.Object, _ client.Patch, _ ...client.PatchOption) {}).
+		Return(fmt.Errorf("apply failed")).Maybe()
+	// No Status() expectation: recording the hash would fail the test.
+
+	r := &PackageRevisionReconciler{Client: mockClient}
+	pr := basePR()
+	kf := kptfilev1.KptFile{}
+	kf.Labels = map[string]string{"env": "prod"}
+
+	r.updateKptfileFields(t.Context(), pr, kf)
+
+	assert.Empty(t, pr.Status.SyncedPackageMetadataHash)
+}
+
+func TestUpdateKptfileFieldsRecordsHashWhenSpecAlreadyMatches(t *testing.T) {
+	mockClient := mockclient.NewMockClient(t)
+	recorded := expectSyncedHashRecorded(t, mockClient)
+
+	r := &PackageRevisionReconciler{Client: mockClient}
+	pr := basePR()
+	pr.Spec.PackageMetadata = &porchv1alpha2.PackageMetadata{Labels: map[string]string{"env": "prod"}}
+	pr.Labels = map[string]string{"porch.kpt.dev/kptfile-label__env": "prod"}
+	kf := kptfilev1.KptFile{}
+	kf.Labels = map[string]string{"env": "prod"}
+
+	r.updateKptfileFields(t.Context(), pr, kf)
+
+	assert.Equal(t, packageMetadataHash(pr.Spec.PackageMetadata), *recorded)
+}
+
 func TestUpdateKptfileFieldsMetadataUnchangedSkips(t *testing.T) {
 	mockClient := mockclient.NewMockClient(t)
 
@@ -487,8 +524,10 @@ func TestUpdateKptfileFieldsMetadataUnchangedSkips(t *testing.T) {
 		Labels:      map[string]string{"env": "prod"},
 		Annotations: map[string]string{"owner": "team-a"},
 	}
-	// Pre-populate object labels with the expected mirrored labels
+	// Pre-populate object labels with the expected mirrored labels, and record the
+	// metadata as already synced.
 	pr.Labels = map[string]string{"porch.kpt.dev/kptfile-label__env": "prod"}
+	withSyncedMetadata()(pr)
 
 	kf := kptfilev1.KptFile{}
 	kf.Labels = map[string]string{"env": "prod"}
@@ -520,6 +559,7 @@ func TestUpdateKptfileFieldsGatesRemovedWithMetadataUnchanged(t *testing.T) {
 	pr := basePR()
 	pr.Spec.ReadinessGates = []porchv1alpha2.ReadinessGate{{ConditionType: "Ready"}}
 	pr.Spec.PackageMetadata = &porchv1alpha2.PackageMetadata{Labels: map[string]string{"env": "prod"}}
+	withSyncedMetadata()(pr)
 
 	// Kptfile still carries the same metadata, but the readinessGate is gone.
 	kf := kptfilev1.KptFile{}

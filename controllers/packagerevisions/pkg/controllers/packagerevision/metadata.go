@@ -16,6 +16,9 @@ package packagerevision
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"maps"
 
 	kptfilev1 "github.com/kptdev/kpt/api/kptfile/v1"
@@ -29,32 +32,26 @@ import (
 	"sigs.k8s.io/kustomize/kyaml/yaml"
 )
 
-// reconcilePackageMetadata syncs user-set spec.packageMetadata to the Kptfile.
+// reconcilePackageMetadata syncs a user edit of spec.packageMetadata to the Kptfile.
 // Only applies to Draft packages; Proposed and Published are immutable (aligns with v1alpha1).
 func (r *PackageRevisionReconciler) reconcilePackageMetadata(ctx context.Context, pr *porchv1alpha2.PackageRevision, repoKey key.RepositoryKey) (*ctrl.Result, error) {
 	log := log.FromContext(ctx)
 
-	// Only Draft packages can have metadata synced.
-	if pr.Spec.Lifecycle != porchv1alpha2.PackageRevisionLifecycleDraft {
+	if !packageMetadataSyncDue(ctx, pr) {
 		return nil, nil
 	}
 
-	// Nothing to sync if user hasn't set packageMetadata.
-	if pr.Spec.PackageMetadata == nil {
+	// The cache can lag our own hash write; confirm against the API server before writing.
+	fresh := &porchv1alpha2.PackageRevision{}
+	if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(pr), fresh); err != nil {
+		// Retry rather than continue: a render now would overwrite the pending edit.
+		log.Error(err, "failed to re-read PackageRevision for metadata sync, will retry")
+		return &ctrl.Result{RequeueAfter: reconciledRetryInterval}, nil
+	}
+	if !packageMetadataSyncDue(ctx, fresh) {
 		return nil, nil
 	}
-
-	// Skip if a render is already pending (from PRR push) to respect "PRR push wins" semantics.
-	if pr.Annotations[porchv1alpha2.AnnotationRenderRequest] != pr.Status.ObservedPrrResourceVersion {
-		log.V(3).Info("render pending from PRR push, skipping metadata sync")
-		return nil, nil
-	}
-
-	// Skip if source render hasn't completed yet — content is still being initialized.
-	if pr.Status.CreationSource != "" && !isRenderedTrue(pr) {
-		log.V(3).Info("source render pending, skipping metadata sync")
-		return nil, nil
-	}
+	*pr = *fresh
 
 	// Read and parse current package content.
 	resources, kf, err := r.readAndParseKptfile(ctx, repoKey, pr)
@@ -67,12 +64,78 @@ func (r *PackageRevisionReconciler) reconcilePackageMetadata(ctx context.Context
 	if err != nil {
 		return nil, nil
 	}
+	r.recordSyncedPackageMetadata(ctx, pr, pr.Spec.PackageMetadata)
 
 	if result {
 		return r.triggerRenderIfNeeded(ctx, pr)
 	}
 
 	return nil, nil
+}
+
+// packageMetadataSyncDue reports whether pr holds a spec.packageMetadata edit that should be
+// written to the Kptfile now.
+func packageMetadataSyncDue(ctx context.Context, pr *porchv1alpha2.PackageRevision) bool {
+	log := log.FromContext(ctx)
+	switch {
+	case pr.Spec.Lifecycle != porchv1alpha2.PackageRevisionLifecycleDraft:
+		// Only Draft packages can have metadata synced.
+		return false
+	case pr.Spec.PackageMetadata == nil:
+		// Nothing to sync if user hasn't set packageMetadata.
+		return false
+	case !packageMetadataEdited(pr):
+		// No user edit; any difference from the Kptfile is newer content.
+		return false
+	case pr.Annotations[porchv1alpha2.AnnotationRenderRequest] != pr.Status.ObservedPrrResourceVersion:
+		// A render is pending from a PRR push; respect "PRR push wins" semantics.
+		log.V(3).Info("render pending from PRR push, skipping metadata sync")
+		return false
+	case pr.Status.CreationSource != "" && !isRenderedTrue(pr):
+		// Source render hasn't completed yet; content is still being initialized.
+		log.V(3).Info("source render pending, skipping metadata sync")
+		return false
+	}
+	return true
+}
+
+// packageMetadataEdited reports whether spec.packageMetadata changed since it was last synced
+// with the Kptfile.
+func packageMetadataEdited(pr *porchv1alpha2.PackageRevision) bool {
+	return packageMetadataHash(pr.Spec.PackageMetadata) != pr.Status.SyncedPackageMetadataHash
+}
+
+// packageMetadataHash returns a stable hash of pm, or "" for nil.
+func packageMetadataHash(pm *porchv1alpha2.PackageMetadata) string {
+	if pm == nil {
+		return ""
+	}
+	// json.Marshal sorts map keys, so equal metadata always hashes the same.
+	b, err := json.Marshal(pm)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// recordSyncedPackageMetadata records pm as synced with the Kptfile. Best-effort and not
+// atomic with the spec copy, so a failure leaves the next reconcile treating spec as an edit.
+func (r *PackageRevisionReconciler) recordSyncedPackageMetadata(ctx context.Context, pr *porchv1alpha2.PackageRevision, pm *porchv1alpha2.PackageMetadata) {
+	hash := packageMetadataHash(pm)
+	if hash == "" || hash == pr.Status.SyncedPackageMetadataHash {
+		return
+	}
+	obj := &porchv1alpha2.PackageRevision{
+		TypeMeta:   metav1.TypeMeta{Kind: "PackageRevision", APIVersion: porchv1alpha2.SchemeGroupVersion.Identifier()},
+		ObjectMeta: metav1.ObjectMeta{Name: pr.Name, Namespace: pr.Namespace},
+		Status:     porchv1alpha2.PackageRevisionStatus{SyncedPackageMetadataHash: hash},
+	}
+	if err := r.Status().Patch(ctx, obj, client.Apply, client.FieldOwner(fieldManagerPRControllerMetadataSync), client.ForceOwnership); err != nil {
+		log.FromContext(ctx).Error(err, "failed to record synced packageMetadata")
+		return
+	}
+	pr.Status.SyncedPackageMetadataHash = hash
 }
 
 // readAndParseKptfile reads all package resources and parses the Kptfile.
