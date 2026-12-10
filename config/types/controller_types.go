@@ -65,8 +65,8 @@ type RepositoryController struct {
 	UseUserDefinedCaBundle bool `usage:"Enable custom CA bundle support from secrets"`
 
 	// TODO: move both to global, duplicated in Server.
-	DB       DBCacheOptions     `json:",omitzero"`
-	Database DatabaseConnection `json:",omitzero"`
+	DB       ControllerDBCacheOptions `json:",omitzero"`
+	Database DatabaseConnection       `json:",omitzero"`
 }
 
 // PackageRevisionController contains the configuration fields of packagerevision.PackageRevisionReconciler.

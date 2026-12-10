@@ -180,7 +180,8 @@ func (r *RepositoryReconciler) setupDBCacheOptionsFromEnv() (configtypes.DBCache
 		if driver == "" {
 			driver = cachetypes.DefaultDBCacheDriver
 		}
-		opts := r.Cfg.DB
+		// Converted so it can be used in cachetypes.CacheOptions
+		opts := configtypes.DBCacheOptions(r.Cfg.DB)
 		opts.Driver = driver
 		return opts, nil
 	}
@@ -235,7 +236,7 @@ func (r *RepositoryReconciler) setupDBCacheOptionsFromEnv() (configtypes.DBCache
 		return configtypes.DBCacheOptions{}, fmt.Errorf("unsupported DB driver: %s", dbDriver)
 	}
 
-	opts := r.Cfg.DB
+	opts := configtypes.DBCacheOptions(r.Cfg.DB)
 	opts.Driver = dbDriver
 	opts.DataSource = connStr
 

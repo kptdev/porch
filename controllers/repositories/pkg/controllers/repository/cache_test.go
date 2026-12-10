@@ -134,7 +134,7 @@ func TestSetupDBCacheOptionsFromEnv(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			r := &RepositoryReconciler{
 				Cfg: configtypes.RepositoryController{
-					DB: configtypes.DBCacheOptions{Driver: tt.envVars["DB_DRIVER"]},
+					DB: configtypes.ControllerDBCacheOptions{Driver: tt.envVars["DB_DRIVER"]},
 					Database: configtypes.DatabaseConnection{
 						Host:     tt.envVars["DB_HOST"],
 						Port:     tt.envVars["DB_PORT"],

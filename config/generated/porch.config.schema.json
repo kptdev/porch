@@ -148,7 +148,6 @@
             "string",
             "integer"
           ],
-          "description": "512KiB is the current flag default, 512 * datasize.KiB.",
           "default": "512KiB"
         },
         "functionRunnerAddress": {
@@ -406,7 +405,6 @@
                 "string",
                 "integer"
               ],
-              "description": "512KiB is the current flag default, 512 * datasize.KiB.",
               "default": "512KiB"
             },
             "cacheType": {
@@ -421,7 +419,7 @@
             },
             "db": {
               "type": "object",
-              "description": "DBCacheOptions are the database cache settings shared by porch-server and the repository controller.",
+              "description": "ControllerDBCacheOptions is a copy of DBCacheOptions with the lower defaults",
               "properties": {
                 "driver": {
                   "type": "string",
@@ -432,15 +430,15 @@
                 },
                 "maxConnections": {
                   "type": "integer",
-                  "default": 300
+                  "default": 50
                 },
                 "maxIdleConnections": {
                   "type": "integer",
-                  "default": 100
+                  "default": 10
                 },
                 "maxConnLifetime": {
                   "type": "string",
-                  "default": "3m"
+                  "default": "5m"
                 }
               },
               "additionalProperties": false

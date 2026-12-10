@@ -25,8 +25,7 @@ import (
 //
 // TODO: move to global. Server and controller should share one value.
 type GitCacheOptions struct {
-	GoGitRepoCacheSize int `flag:"gogit-repo-cache-size" default:"8" usage:"Size of the in-memory cache for git repositories when using gogit (in MiB)"`
-	// 512KiB is the current flag default, 512 * datasize.KiB.
+	GoGitRepoCacheSize    int               `flag:"gogit-repo-cache-size" default:"8" usage:"Size of the in-memory cache for git repositories when using gogit (in MiB)"`
 	GoGitCacheMaxFileSize datasize.DataSize `flag:"gogit-cache-max-file-size" default:"512KiB" usage:"Maximum file size, for example 512KB or a number of bytes, that will be read into the in-memory cache for git repositories when using gogit; files larger than this will be streamed from disk to avoid memory pressure"`
 }
 
@@ -40,6 +39,15 @@ type DBCacheOptions struct {
 	MaxConnections     int      `flag:"db-max-connections" env:"DB_MAX_CONNECTIONS" default:"300" usage:"Maximum number of open connections in the database pool" json:",omitempty"`
 	MaxIdleConnections int      `flag:"db-max-idle-connections" env:"DB_MAX_IDLE_CONNECTIONS" default:"100" usage:"Maximum number of idle connections in the database pool" json:",omitempty"`
 	MaxConnLifetime    Duration `flag:"db-max-conn-lifetime" env:"DB_MAX_CONN_LIFETIME" default:"3m" usage:"Maximum lifetime of a database connection" json:",omitzero"`
+}
+
+// ControllerDBCacheOptions is a copy of DBCacheOptions with the lower defaults
+type ControllerDBCacheOptions struct {
+	Driver             string   `flag:"db-cache-driver" env:"DB_DRIVER" default:"pgx" usage:"Database driver to use when for the database cache" json:",omitempty"`
+	DataSource         string   `flag:"db-cache-data-source" usage:"Address of the database, for example \"postgresql://user:pass@hostname:port/database\"" json:",omitempty"`
+	MaxConnections     int      `flag:"db-max-connections" env:"DB_MAX_CONNECTIONS" default:"50" usage:"Maximum number of open connections in the database pool" json:",omitempty"`
+	MaxIdleConnections int      `flag:"db-max-idle-connections" env:"DB_MAX_IDLE_CONNECTIONS" default:"10" usage:"Maximum number of idle connections in the database pool" json:",omitempty"`
+	MaxConnLifetime    Duration `flag:"db-max-conn-lifetime" env:"DB_MAX_CONN_LIFETIME" default:"5m" usage:"Maximum lifetime of a database connection" json:",omitzero"`
 }
 
 // clampToInt32 converts a connection-count int to int32, clamping negatives to 0 and

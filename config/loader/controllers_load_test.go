@@ -18,6 +18,9 @@ func TestControllersBackwardCompatibleDefaults(t *testing.T) {
 	assert.Equal(t, 5*time.Minute, cfg.Repository.HealthCheckFrequency.Duration)
 	assert.Equal(t, 512*datasize.KiB, cfg.Repository.GoGitCacheMaxFileSize)
 	assert.Equal(t, "pgx", cfg.Repository.DB.Driver)
+	assert.Equal(t, 50, cfg.Repository.DB.MaxConnections)
+	assert.Equal(t, 10, cfg.Repository.DB.MaxIdleConnections)
+	assert.Equal(t, 5*time.Minute, cfg.Repository.DB.MaxConnLifetime.Duration)
 
 	t.Setenv("DB_HOST", "db.example")
 	t.Setenv("ENABLE_PACKAGEVARIANTS", "true")
