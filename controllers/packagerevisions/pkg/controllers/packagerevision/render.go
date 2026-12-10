@@ -274,7 +274,7 @@ func (r *PackageRevisionReconciler) executeRender(ctx context.Context, pr *porch
 		// A concurrent push/render advanced the content after this render read it;
 		// discard this stale result and requeue so the latest content is rendered.
 		log.Info("rendered content superseded by a newer version, requeuing", "name", pr.Name)
-		return &ctrl.Result{RequeueAfter: reconciledRetryInterval}, nil
+		return &ctrl.Result{Requeue: true}, nil
 	}
 	log.V(1).Info("rendered resources written")
 	r.syncKptfileFields(ctx, pr, result.resources, repoKey)
