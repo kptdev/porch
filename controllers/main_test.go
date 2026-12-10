@@ -168,6 +168,14 @@ func TestCertDirFromConfigFile(t *testing.T) {
 	assert.Equal(t, "/from/file", certDir)
 }
 
+// --- kubeconfig flag ---
+
+func TestKubeconfigFlagAccepted(t *testing.T) {
+	// --kubeconfig is registered by controller-runtime on flag.CommandLine.
+	_, err := parseFlags([]string{"--kubeconfig=/tmp/kubeconfig"})
+	require.NoError(t, err)
+}
+
 // --- log-verbosity flag ---
 
 func parseLogVerbosity(t *testing.T, args []string) int {

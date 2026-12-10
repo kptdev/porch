@@ -28,10 +28,11 @@ import (
 	porchv1alpha1 "github.com/kptdev/porch/api/porch/v1alpha1"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
+	"github.com/kptdev/porch/config/loader"
+	configtypes "github.com/kptdev/porch/config/types"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/onsi/gomega/types"
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -734,20 +735,23 @@ func listGiteaRefs(repoName, refType string) []string {
 }
 
 // controllersPushDraftsToGit reports the porch-controllers push-drafts-to-git setting.
-// ok is false when the controllers do not run in-cluster, so the setting is unknown.
+// It is read from the porch-config ConfigMap, the same file the controllers load at startup.
+// ok is false when the setting cannot be determined, for example when the controllers do
+// not run in-cluster.
 func controllersPushDraftsToGit(ctx context.Context) (enabled, ok bool) {
-	deploy := &appsv1.Deployment{}
-	if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: "porch-system", Name: "porch-controllers"}, deploy); err != nil {
+	cm := &corev1.ConfigMap{}
+	if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: "porch-system", Name: "porch-config"}, cm); err != nil {
 		return false, false
 	}
-	for _, c := range deploy.Spec.Template.Spec.Containers {
-		for _, arg := range c.Args {
-			if v, found := strings.CutPrefix(arg, "--repositories.push-drafts-to-git="); found {
-				return v == "true", true
-			}
-		}
+	section, err := loader.Section([]byte(cm.Data["porch.yaml"]), "controllers", "repository")
+	if err != nil {
+		return false, false
 	}
-	return false, true
+	var repo configtypes.RepositoryController
+	if err := loader.Load(&repo, section, nil); err != nil {
+		return false, false
+	}
+	return repo.PushDraftsToGit, true
 }
 
 // branchExistsWithin polls gitea for a branch containing substr, returning true

@@ -174,6 +174,7 @@ func parseFlags(args []string) (string, error) {
 	klogFlags := flag.NewFlagSet("klog", flag.ContinueOnError)
 	klog.InitFlags(klogFlags)
 	fs.AddGoFlagSet(klogFlags)
+	fs.AddGoFlagSet(flag.CommandLine)
 
 	var cfg configtypes.Controllers
 	var global configtypes.Global
