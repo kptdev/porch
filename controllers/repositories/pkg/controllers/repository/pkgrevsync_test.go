@@ -1376,31 +1376,6 @@ func TestMergeMetadata(t *testing.T) {
 
 // --- Tests: v1alpha1 metadata carry-over ---
 
-func TestV1alpha1UserMetadata(t *testing.T) {
-	t.Run("empty metadata", func(t *testing.T) {
-		labels, annos := v1alpha1UserMetadata(metav1.ObjectMeta{})
-		assert.Nil(t, labels)
-		assert.Nil(t, annos)
-	})
-
-	t.Run("excludes system labels and porch annotations", func(t *testing.T) {
-		labels, annos := v1alpha1UserMetadata(metav1.ObjectMeta{
-			Labels: map[string]string{
-				porchv1alpha2.RepositoryLabelKey:       "my-repo",
-				porchv1alpha2.LatestPackageRevisionKey: "true",
-				"team":                                 "networking",
-				"env":                                  "staging",
-			},
-			Annotations: map[string]string{
-				"porch.kpt.dev/render-request": "123",
-				"contact":                      "team-net@example.com",
-			},
-		})
-		assert.Equal(t, map[string]string{"team": "networking", "env": "staging"}, labels)
-		assert.Equal(t, map[string]string{"contact": "team-net@example.com"}, annos)
-	})
-}
-
 // TestApplySeedFieldsCarriesV1Alpha1Metadata checks v1alpha1 user metadata reaches the seed spec apply, with
 // git metadata winning on conflicts.
 func TestApplySeedFieldsCarriesV1Alpha1Metadata(t *testing.T) {

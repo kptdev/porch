@@ -305,24 +305,17 @@ func (r *RepositoryReconciler) v1alpha2Unavailable(repo *configapi.Repository) e
 // v1alpha1UserMetadata returns the user labels and annotations to carry over from a v1alpha1
 // revision's metadata, without system labels and porch.kpt.dev/ annotations.
 func v1alpha1UserMetadata(meta metav1.ObjectMeta) (map[string]string, map[string]string) {
-	var labels, annotations map[string]string
+	labels := make(map[string]string)
+	annotations := make(map[string]string)
 	for k, v := range meta.Labels {
-		if systemLabels[k] {
-			continue
+		if !systemLabels[k] {
+			labels[k] = v
 		}
-		if labels == nil {
-			labels = make(map[string]string)
-		}
-		labels[k] = v
 	}
 	for k, v := range meta.Annotations {
-		if strings.HasPrefix(k, "porch.kpt.dev/") {
-			continue
+		if !strings.HasPrefix(k, "porch.kpt.dev/") {
+			annotations[k] = v
 		}
-		if annotations == nil {
-			annotations = make(map[string]string)
-		}
-		annotations[k] = v
 	}
 	return labels, annotations
 }

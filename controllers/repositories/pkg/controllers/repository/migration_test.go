@@ -1016,3 +1016,89 @@ func TestApplyDeletionProposedWithoutGitCounterpartIsDropped(t *testing.T) {
 	assert.Empty(t, discovered)
 	assert.Empty(t, dbOnly)
 }
+
+func TestV1alpha1UserMetadata(t *testing.T) {
+	tests := []struct {
+		name            string
+		meta            metav1.ObjectMeta
+		wantLabels      map[string]string
+		wantAnnotations map[string]string
+	}{
+		{
+			name:            "empty metadata",
+			meta:            metav1.ObjectMeta{},
+			wantLabels:      map[string]string{},
+			wantAnnotations: map[string]string{},
+		},
+		{
+			name: "excludes system labels and porch annotations",
+			meta: metav1.ObjectMeta{
+				Labels: map[string]string{
+					porchv1alpha2.RepositoryLabelKey:       "my-repo",
+					porchv1alpha2.LatestPackageRevisionKey: "true",
+					"team":                                 "networking",
+					"env":                                  "staging",
+				},
+				Annotations: map[string]string{
+					"porch.kpt.dev/render-request": "123",
+					"contact":                      "team-net@example.com",
+				},
+			},
+			wantLabels:      map[string]string{"team": "networking", "env": "staging"},
+			wantAnnotations: map[string]string{"contact": "team-net@example.com"},
+		},
+		{
+			name: "only system metadata yields empty maps",
+			meta: metav1.ObjectMeta{
+				Labels:      map[string]string{porchv1alpha2.RepositoryLabelKey: "my-repo"},
+				Annotations: map[string]string{"porch.kpt.dev/render-request": "123"},
+			},
+			wantLabels:      map[string]string{},
+			wantAnnotations: map[string]string{},
+		},
+		{
+			name: "only user metadata is kept unchanged",
+			meta: metav1.ObjectMeta{
+				Labels:      map[string]string{"team": "networking"},
+				Annotations: map[string]string{"contact": "a@example.com"},
+			},
+			wantLabels:      map[string]string{"team": "networking"},
+			wantAnnotations: map[string]string{"contact": "a@example.com"},
+		},
+		{
+			name: "porch annotation prefix is matched exactly, not as a substring",
+			meta: metav1.ObjectMeta{
+				Annotations: map[string]string{
+					"porch.kpt.dev/x":             "drop",
+					"example.com/porch.kpt.dev/x": "keep",
+					"porch.kpt.dev":               "keep-no-slash",
+				},
+			},
+			wantLabels: map[string]string{},
+			wantAnnotations: map[string]string{
+				"example.com/porch.kpt.dev/x": "keep",
+				"porch.kpt.dev":               "keep-no-slash",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			labels, annos := v1alpha1UserMetadata(tt.meta)
+			assert.Equal(t, tt.wantLabels, labels)
+			assert.Equal(t, tt.wantAnnotations, annos)
+		})
+	}
+}
+
+// TestV1alpha1UserMetadataFeedsMergeMetadata checks that the empty maps returned for no user
+// metadata still merge to nil, since mergeMetadata tests len() rather than nil.
+func TestV1alpha1UserMetadataFeedsMergeMetadata(t *testing.T) {
+	labels, annos := v1alpha1UserMetadata(metav1.ObjectMeta{})
+	assert.Nil(t, mergeMetadata(nil, labels))
+	assert.Nil(t, mergeMetadata(nil, annos))
+
+	labels, _ = v1alpha1UserMetadata(metav1.ObjectMeta{Labels: map[string]string{"shared": "v1", "only-v1": "x"}})
+	merged := mergeMetadata(map[string]string{"shared": "git"}, labels)
+	assert.Equal(t, map[string]string{"shared": "git", "only-v1": "x"}, merged)
+}
