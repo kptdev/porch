@@ -1286,6 +1286,27 @@ func TestPackageMetadataHash(t *testing.T) {
 		packageMetadataHash(&porchv1alpha2.PackageMetadata{Labels: map[string]string{"k": "v"}}),
 		packageMetadataHash(&porchv1alpha2.PackageMetadata{Annotations: map[string]string{"k": "v"}}),
 		"a label and an annotation with the same key and value differ")
+	assert.NotEqual(t,
+		packageMetadataHash(&porchv1alpha2.PackageMetadata{Labels: map[string]string{"k": "v"}}),
+		packageMetadataHash(&porchv1alpha2.PackageMetadata{Labels: map[string]string{"k": "v"}, Annotations: map[string]string{}}),
+		"nil (unmanaged) and empty (clear) annotations differ")
+	assert.NotEqual(t,
+		packageMetadataHash(&porchv1alpha2.PackageMetadata{}),
+		packageMetadataHash(&porchv1alpha2.PackageMetadata{Labels: map[string]string{}}),
+		"nil and empty labels differ")
+}
+
+// Clearing annotations with {} after a sync that left them unmanaged is an edit.
+func TestPackageMetadataEditedClearToEmpty(t *testing.T) {
+	pr := newTestPR(
+		withLifecycle(porchv1alpha2.PackageRevisionLifecycleDraft),
+		withMetadata(map[string]string{"k": "v"}, nil),
+		withSyncedMetadata(),
+	)
+	pr.Spec.PackageMetadata.Annotations = map[string]string{}
+
+	assert.True(t, packageMetadataEdited(pr))
+	assert.True(t, packageMetadataSyncDue(t.Context(), pr))
 }
 
 func TestPackageMetadataEdited(t *testing.T) {

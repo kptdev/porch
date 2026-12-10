@@ -392,7 +392,7 @@ func (r *PackageRevisionReconciler) updateKptfileFields(ctx context.Context, pr 
 	}
 	// Record the copy so the CRD → Kptfile sync doesn't treat it as a user edit.
 	if meta != nil && specErr == nil {
-		r.recordSyncedPackageMetadata(ctx, pr, meta)
+		r.recordSyncedPackageMetadata(ctx, pr, storedPackageMetadata(meta))
 	}
 
 	// Mirror Kptfile labels into object metadata.labels for field selector queries.
@@ -617,4 +617,17 @@ func isValidLabelValueChars(value string) bool {
 // isAlphanumeric checks if a byte is alphanumeric (0-9, a-z, A-Z).
 func isAlphanumeric(ch byte) bool {
 	return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+}
+
+// storedPackageMetadata returns pm as the API server stores it after a typed patch:
+// omitempty drops empty maps, so they read back as nil.
+func storedPackageMetadata(pm *porchv1alpha2.PackageMetadata) *porchv1alpha2.PackageMetadata {
+	out := &porchv1alpha2.PackageMetadata{Labels: pm.Labels, Annotations: pm.Annotations}
+	if len(out.Labels) == 0 {
+		out.Labels = nil
+	}
+	if len(out.Annotations) == 0 {
+		out.Annotations = nil
+	}
+	return out
 }

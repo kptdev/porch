@@ -105,13 +105,17 @@ func packageMetadataEdited(pr *porchv1alpha2.PackageRevision) bool {
 	return packageMetadataHash(pr.Spec.PackageMetadata) != pr.Status.SyncedPackageMetadataHash
 }
 
-// packageMetadataHash returns a stable hash of pm, or "" for nil.
+// packageMetadataHash returns a stable hash of pm, or "" for nil. A nil map (unmanaged) and an
+// empty map (clear) hash differently, matching applyMetadataMap.
 func packageMetadataHash(pm *porchv1alpha2.PackageMetadata) string {
 	if pm == nil {
 		return ""
 	}
-	// json.Marshal sorts map keys, so equal metadata always hashes the same.
-	b, err := json.Marshal(pm)
+	// No omitempty, so nil marshals as null and empty as {}. Map keys are sorted.
+	b, err := json.Marshal(struct {
+		Labels      map[string]string `json:"labels"`
+		Annotations map[string]string `json:"annotations"`
+	}{pm.Labels, pm.Annotations})
 	if err != nil {
 		return ""
 	}

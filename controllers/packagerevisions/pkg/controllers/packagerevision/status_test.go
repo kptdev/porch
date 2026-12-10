@@ -511,6 +511,33 @@ func TestUpdateKptfileFieldsRecordsHashWhenSpecAlreadyMatches(t *testing.T) {
 	assert.Equal(t, packageMetadataHash(pr.Spec.PackageMetadata), *recorded)
 }
 
+// An empty Kptfile map is dropped by omitempty on the spec patch, so the recorded hash must
+// match the stored nil, or the next reconcile would see the copy as an edit.
+func TestUpdateKptfileFieldsRecordsStoredForm(t *testing.T) {
+	mockClient := mockclient.NewMockClient(t)
+	mockClient.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything, mock.Anything).
+		Return(nil).Maybe()
+	recorded := expectSyncedHashRecorded(t, mockClient)
+
+	r := &PackageRevisionReconciler{Client: mockClient}
+	kf := kptfilev1.KptFile{}
+	kf.Labels = map[string]string{"env": "prod"}
+	kf.Annotations = map[string]string{}
+
+	r.updateKptfileFields(t.Context(), basePR(), kf)
+
+	stored := &porchv1alpha2.PackageMetadata{Labels: map[string]string{"env": "prod"}}
+	assert.Equal(t, packageMetadataHash(stored), *recorded)
+}
+
+func TestStoredPackageMetadata(t *testing.T) {
+	in := &porchv1alpha2.PackageMetadata{Labels: map[string]string{}, Annotations: map[string]string{"a": "b"}}
+	out := storedPackageMetadata(in)
+	assert.Nil(t, out.Labels)
+	assert.Equal(t, map[string]string{"a": "b"}, out.Annotations)
+	assert.NotNil(t, in.Labels, "input is not modified")
+}
+
 func TestUpdateKptfileFieldsMetadataUnchangedSkips(t *testing.T) {
 	mockClient := mockclient.NewMockClient(t)
 
