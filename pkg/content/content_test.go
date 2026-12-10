@@ -71,6 +71,43 @@ func TestGetPackageContent_PkgNotFound(t *testing.T) {
 	assert.ErrorContains(t, err, "not found")
 }
 
+func TestGetPackageContent_MissRetriesWithFreshListing(t *testing.T) {
+	mockCache := mockcachetypes.NewMockCache(t)
+	mockRepo := mockrepository.NewMockRepository(t)
+	mockPkgRev := mockrepository.NewMockPackageRevision(t)
+	mockGetRepo(mockCache, mockRepo)
+	mockPkgRev.EXPECT().Key().Return(key.PackageRevisionKey{PkgKey: key.PackageKey{Package: testPkg}, WorkspaceName: testWS}).Maybe()
+	mockPkgRev.EXPECT().Lifecycle(mock.Anything).Return(porchapi.PackageRevisionLifecycleDraft).Maybe()
+
+	isFresh := func(fresh bool) any {
+		return mock.MatchedBy(func(f repository.ListPackageRevisionFilter) bool { return f.Fresh == fresh })
+	}
+	mockRepo.EXPECT().ListPackageRevisions(mock.Anything, isFresh(false)).Return(nil, nil).Once()
+	mockRepo.EXPECT().ListPackageRevisions(mock.Anything, isFresh(true)).
+		Return([]repository.PackageRevision{mockPkgRev}, nil).Once()
+
+	cc := &accessor{cache: mockCache}
+	content, err := cc.GetPackageContent(context.Background(), testRepoKey, testPkg, testWS)
+	require.NoError(t, err)
+	assert.Equal(t, testPkg, content.Key().PkgKey.Package)
+}
+
+func TestGetPackageContent_HitDoesNotAskForFreshListing(t *testing.T) {
+	mockCache := mockcachetypes.NewMockCache(t)
+	mockRepo := mockrepository.NewMockRepository(t)
+	mockPkgRev := mockrepository.NewMockPackageRevision(t)
+	mockGetRepo(mockCache, mockRepo)
+	mockPkgRev.EXPECT().Key().Return(key.PackageRevisionKey{PkgKey: key.PackageKey{Package: testPkg}, WorkspaceName: testWS}).Maybe()
+	mockPkgRev.EXPECT().Lifecycle(mock.Anything).Return(porchapi.PackageRevisionLifecycleDraft).Maybe()
+	mockRepo.EXPECT().ListPackageRevisions(mock.Anything,
+		mock.MatchedBy(func(f repository.ListPackageRevisionFilter) bool { return !f.Fresh })).
+		Return([]repository.PackageRevision{mockPkgRev}, nil).Once()
+
+	cc := &accessor{cache: mockCache}
+	_, err := cc.GetPackageContent(context.Background(), testRepoKey, testPkg, testWS)
+	require.NoError(t, err)
+}
+
 func TestGetPackageContent_ListError(t *testing.T) {
 	mockCache := mockcachetypes.NewMockCache(t)
 	mockRepo := mockrepository.NewMockRepository(t)
@@ -214,8 +251,13 @@ func TestUpdateLifecycle_DraftCycle_ProposedToPublished_IncrementsRevision(t *te
 	}).Maybe()
 	published.EXPECT().Lifecycle(mock.Anything).Return(porchapi.PackageRevisionLifecyclePublished).Maybe()
 
-	mockRepo.EXPECT().ListPackageRevisions(mock.Anything, mock.Anything).
+	mockRepo.EXPECT().ListPackageRevisions(mock.Anything,
+		mock.MatchedBy(func(f repository.ListPackageRevisionFilter) bool { return !f.Fresh })).
 		Return([]repository.PackageRevision{target, published}, nil).Maybe()
+	// The revision number is computed from a fresh listing.
+	mockRepo.EXPECT().ListPackageRevisions(mock.Anything,
+		mock.MatchedBy(func(f repository.ListPackageRevisionFilter) bool { return f.Fresh })).
+		Return([]repository.PackageRevision{target, published}, nil).Once()
 
 	mockDraft := mockrepository.NewMockPackageRevisionDraft(t)
 	mockRepo.EXPECT().UpdatePackageRevision(mock.Anything, target).Return(mockDraft, nil)

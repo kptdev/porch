@@ -44,4 +44,7 @@ type ExternalRepoOptions struct {
 	// SkipDraftPush builds Draft/Proposed commits locally without pushing their branches.
 	// The zero value pushes, so callers that do not set it keep the default.
 	SkipDraftPush bool
+	// SkipReadFetch serves listings from the local clone without fetching first,
+	// unless the filter sets Fresh.
+	SkipReadFetch bool
 }

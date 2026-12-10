@@ -43,6 +43,11 @@ func (b *pushRefSpecBuilder) addRefToDelete(ref *plumbing.Reference) {
 	b.requireRef(ref)
 }
 
+// isEmpty reports whether there is no ref to push or delete.
+func (b *pushRefSpecBuilder) isEmpty() bool {
+	return len(b.pushRefs) == 0
+}
+
 func (b *pushRefSpecBuilder) requireRef(ref *plumbing.Reference) {
 	if ref != nil {
 		b.require[ref.Name()] = ref.Hash()
