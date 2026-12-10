@@ -231,7 +231,9 @@ func (t *DbTestSuite) TestResourceBlobSweeperRunsUntilCancelled() {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() {
-		runResourceBlobSweeper(ctx, 10*time.Millisecond)
+		// Each round is bounded by the interval, so it must leave room for a real sweep (pool connect + DELETE)
+		// on a slow runner; 10ms timed out every round in CI.
+		runResourceBlobSweeper(ctx, 200*time.Millisecond)
 		close(done)
 	}()
 	stop := func() {
@@ -244,12 +246,12 @@ func (t *DbTestSuite) TestResourceBlobSweeperRunsUntilCancelled() {
 	}
 	defer stop()
 
-	t.Eventually(func() bool { return fake.failures.Load() >= 2 }, 5*time.Second, 10*time.Millisecond,
+	t.Eventually(func() bool { return fake.failures.Load() >= 2 }, 10*time.Second, 20*time.Millisecond,
 		"the sweeper keeps retrying after a failed sweep")
 	t.Equal(3, t.countBlobsWithPrefix(prefix), "nothing is removed while sweeps fail")
 
 	fake.fail.Store(false)
-	t.Eventually(func() bool { return t.countBlobsWithPrefix(prefix) == 0 }, 5*time.Second, 20*time.Millisecond,
+	t.Eventually(func() bool { return t.countBlobsWithPrefix(prefix) == 0 }, 10*time.Second, 50*time.Millisecond,
 		"the sweeper removes old orphans once sweeps succeed again")
 }
 
