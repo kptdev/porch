@@ -16,10 +16,12 @@ package main
 
 import (
 	"context"
-	"flag"
+	"os"
+	"path/filepath"
 	"testing"
 
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
+	configtypes "github.com/kptdev/porch/config/types"
 	"github.com/kptdev/porch/controllers/functionconfigs"
 	mockclient "github.com/kptdev/porch/test/mockery/mocks/external/sigs.k8s.io/controller-runtime/pkg/client"
 	"github.com/stretchr/testify/assert"
@@ -90,8 +92,6 @@ func (f *fakeReconciler) Name() string { return f.name }
 func (f *fakeReconciler) Reconcile(context.Context, reconcile.Request) (reconcile.Result, error) {
 	return reconcile.Result{}, nil
 }
-func (f *fakeReconciler) InitDefaults()                       {}
-func (f *fakeReconciler) BindFlags(string, *flag.FlagSet)     {}
 func (f *fakeReconciler) SetupWithManager(ctrl.Manager) error { return nil }
 
 func TestBuildReconcilerMap(t *testing.T) {
@@ -140,12 +140,6 @@ func TestReconcilersMapContainsAllReconcilers(t *testing.T) {
 
 // --- certDir flag ---
 
-func parseCertDir(args []string) string {
-	certDir = ""
-	parseFlags(flag.NewFlagSet("test", flag.ContinueOnError), args)
-	return certDir
-}
-
 func TestCertDir(t *testing.T) {
 	tests := []struct {
 		name string
@@ -157,17 +151,39 @@ func TestCertDir(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, parseCertDir(tt.args))
+			certDir = ""
+			_, err := parseFlags(tt.args)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, certDir)
 		})
 	}
 }
 
+func TestCertDirFromConfigFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("controllers:\n  certDir: /from/file\n"), 0o600))
+	certDir = ""
+	_, err := parseFlags([]string{"--config=" + path})
+	require.NoError(t, err)
+	assert.Equal(t, "/from/file", certDir)
+}
+
+// --- kubeconfig flag ---
+
+func TestKubeconfigFlagAccepted(t *testing.T) {
+	// --kubeconfig is registered by controller-runtime on flag.CommandLine.
+	_, err := parseFlags([]string{"--kubeconfig=/tmp/kubeconfig"})
+	require.NoError(t, err)
+}
+
 // --- log-verbosity flag ---
 
-func parseLogVerbosity(args []string) int {
-	logVerbosity = 0
-	parseFlags(flag.NewFlagSet("test", flag.ContinueOnError), args)
-	return logVerbosity
+func parseLogVerbosity(t *testing.T, args []string) int {
+	t.Helper()
+	controllerCfg = configtypes.Controllers{}
+	_, err := parseFlags(args)
+	require.NoError(t, err)
+	return controllerCfg.LogVerbosity
 }
 
 func TestLogVerbosity(t *testing.T) {
@@ -182,7 +198,7 @@ func TestLogVerbosity(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, parseLogVerbosity(tt.args))
+			assert.Equal(t, tt.want, parseLogVerbosity(t, tt.args))
 		})
 	}
 }
@@ -220,7 +236,7 @@ func TestPrePopulateFunctionConfigStore_Success(t *testing.T) {
 			list.(*configapi.FunctionConfigList).Items = items
 		}).Return(nil)
 
-	store := functionconfigs.NewFunctionConfigStore("ghcr.io/kptdev", "/tmp/bins")
+	store := functionconfigs.NewFunctionConfigStore("ghcr.io/kptdev")
 	prePopulateFunctionConfigStore(mockReader, store)
 
 	_, ok := store.GetFunctionConfig("set-namespace")
@@ -235,7 +251,7 @@ func TestPrePopulateFunctionConfigStore_ListError(t *testing.T) {
 	mockReader := mockclient.NewMockReader(t)
 	mockReader.EXPECT().List(mock.Anything, mock.Anything, mock.Anything).Return(assert.AnError)
 
-	store := functionconfigs.NewFunctionConfigStore("ghcr.io/kptdev", "/tmp/bins")
+	store := functionconfigs.NewFunctionConfigStore("ghcr.io/kptdev")
 	prePopulateFunctionConfigStore(mockReader, store)
 
 	_, ok := store.GetFunctionConfig("anything")
@@ -292,7 +308,7 @@ func TestPrePopulateFunctionConfigStore_SkipsInvalidExecutorTags(t *testing.T) {
 			list.(*configapi.FunctionConfigList).Items = items
 		}).Return(nil)
 
-	store := functionconfigs.NewFunctionConfigStore("ghcr.io/kptdev", "/tmp/bins")
+	store := functionconfigs.NewFunctionConfigStore("ghcr.io/kptdev")
 	prePopulateFunctionConfigStore(mockReader, store)
 
 	_, ok := store.GetProcessorFromCache("ghcr.io/kptdev/set-namespace:v0.4.1")
@@ -315,7 +331,7 @@ func TestPrePopulateFunctionConfigStore_EmptyList(t *testing.T) {
 	mockReader.EXPECT().List(mock.Anything, mock.AnythingOfType("*v1alpha1.FunctionConfigList"), mock.Anything).
 		Return(nil)
 
-	store := functionconfigs.NewFunctionConfigStore("ghcr.io/kptdev", "/tmp/bins")
+	store := functionconfigs.NewFunctionConfigStore("ghcr.io/kptdev")
 	prePopulateFunctionConfigStore(mockReader, store)
 
 	assert.Equal(t, 0, len(store.List()))

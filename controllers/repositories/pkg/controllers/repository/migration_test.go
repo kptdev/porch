@@ -32,6 +32,7 @@ import (
 	"github.com/kptdev/porch/api/porch/key"
 	porchapi "github.com/kptdev/porch/api/porch/v1alpha1"
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
+	configtypes "github.com/kptdev/porch/config/types"
 	"github.com/kptdev/porch/pkg/prrstore"
 	"github.com/kptdev/porch/pkg/repository"
 	cachetypes "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/cache/types"
@@ -843,7 +844,7 @@ func TestV1Alpha2Unavailable(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r := &RepositoryReconciler{CreateV1Alpha2Rpkg: tt.createCRDs, cacheType: tt.cacheType}
+			r := &RepositoryReconciler{Cfg: configtypes.RepositoryController{CreateV1Alpha2Rpkg: tt.createCRDs, CacheType: tt.cacheType}}
 
 			err := r.v1alpha2Unavailable(tt.repo)
 
@@ -862,7 +863,7 @@ func TestV1Alpha2Unavailable(t *testing.T) {
 // A misconfigured v1alpha2 repository must fail before anything is opened or written.
 func TestSyncRepository_V1Alpha2UnavailableDoesNotTouchTheCache(t *testing.T) {
 	mockCache := cachetypes.NewMockCache(t) // no expectations: any call fails the test
-	r := &RepositoryReconciler{Cache: mockCache, cacheType: "DB"}
+	r := &RepositoryReconciler{Cache: mockCache, Cfg: configtypes.RepositoryController{CacheType: "DB"}}
 
 	count, hash, err := r.syncRepository(context.Background(), repoWithAnnotation(configapi.AnnotationValueMigrationEnabled))
 
@@ -873,7 +874,7 @@ func TestSyncRepository_V1Alpha2UnavailableDoesNotTouchTheCache(t *testing.T) {
 
 // The failure is reported as an error status with a long retry, not a tight loop.
 func TestHandleSync_V1Alpha2UnavailableIsReportedWithLongRetry(t *testing.T) {
-	r := &RepositoryReconciler{cacheType: "DB"}
+	r := &RepositoryReconciler{Cfg: configtypes.RepositoryController{CacheType: "DB"}}
 	s := &Sync{reconciler: r}
 
 	before := time.Now()

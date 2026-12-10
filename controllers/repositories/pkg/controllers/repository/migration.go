@@ -272,13 +272,13 @@ func (r *RepositoryReconciler) v1alpha2Unavailable(repo *configapi.Repository) e
 	if !isMigrating(repo) {
 		return nil
 	}
-	if !r.CreateV1Alpha2Rpkg {
+	if !r.Cfg.CreateV1Alpha2Rpkg {
 		return fmt.Errorf("%w: --repositories.create-v1alpha2-rpkg is false; enable it or remove the %s annotation",
 			errV1Alpha2Unavailable, configapi.AnnotationKeyV1Alpha2Migration)
 	}
-	if !strings.EqualFold(r.cacheType, string(cachetypes.DBCacheType)) {
+	if !strings.EqualFold(r.Cfg.CacheType, string(cachetypes.DBCacheType)) {
 		return fmt.Errorf("%w: v1alpha2 needs --repositories.cache-type=DB, but it is %q; change it or remove the %s annotation",
-			errV1Alpha2Unavailable, r.cacheType, configapi.AnnotationKeyV1Alpha2Migration)
+			errV1Alpha2Unavailable, r.Cfg.CacheType, configapi.AnnotationKeyV1Alpha2Migration)
 	}
 	return nil
 }
