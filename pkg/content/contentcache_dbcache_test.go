@@ -48,7 +48,7 @@ func TestGetPackageContent_RepoMissingFromDBCache(t *testing.T) {
 
 	schemaDir := os.Getenv("PORCHDIR")
 	if schemaDir == "" {
-		schemaDir = "../../.."
+		schemaDir = "../.."
 	}
 	schemaSQL, err := os.ReadFile(filepath.Join(schemaDir, "api/sql/porch-db.sql"))
 	require.NoError(t, err)
