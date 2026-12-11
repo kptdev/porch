@@ -87,7 +87,7 @@ func (s *Sharding) Owns(repoNamespace, repoName string) bool {
 func ShardIndex(repoNamespace, repoName string, numShards int) int {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(repoNamespace + "/" + repoName))
-	return int(h.Sum32() % uint32(numShards))
+	return int(h.Sum32() % uint32(numShards)) // #nosec G115 -- numShards > 0 and result < numShards, so no overflow
 }
 
 // ResolveShardID returns the shard id from the pod's StatefulSet ordinal.
