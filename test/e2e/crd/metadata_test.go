@@ -528,7 +528,7 @@ var _ = Describe("Metadata", Ordered, Label("infra"), func() {
 			}).WithTimeout(defaultTimeout).WithPolling(defaultInterval).Should(Succeed())
 		})
 
-		It("should not sync spec.packageMetadata for Published packages (immutable)", func() {
+		It("should reject spec.packageMetadata changes on Published packages (immutable)", func() {
 			By("creating and publishing a package")
 			pr := newPackageRevision(env.Namespace, env.RepoName, "pkg-pub", "v1", withInit("published test"))
 			Expect(k8sClient.Create(env.Ctx, pr)).To(Succeed())
@@ -536,19 +536,17 @@ var _ = Describe("Metadata", Ordered, Label("infra"), func() {
 			publishPackage(env.Ctx, pr)
 
 			By("attempting to patch spec.packageMetadata on Published package")
-			Eventually(func(g Gomega) {
-				g.Expect(k8sClient.Get(env.Ctx, client.ObjectKeyFromObject(pr), pr)).To(Succeed())
-				pr.Spec.PackageMetadata = &porchv1alpha2.PackageMetadata{
-					Labels: map[string]string{"should": "be-ignored"},
-				}
-				g.Expect(k8sClient.Update(env.Ctx, pr)).To(Succeed())
-			}).WithTimeout(defaultTimeout).WithPolling(defaultInterval).Should(Succeed())
+			Expect(k8sClient.Get(env.Ctx, client.ObjectKeyFromObject(pr), pr)).To(Succeed())
+			pr.Spec.PackageMetadata = &porchv1alpha2.PackageMetadata{
+				Labels: map[string]string{"should": "be-rejected"},
+			}
+			err := k8sClient.Update(env.Ctx, pr)
 
-			By("verifying the change was not applied to Kptfile (immutable)")
-			waitForRendered(env.Ctx, pr)
+			By("verifying the webhook denied it and the Kptfile is untouched")
+			Expect(apierrors.IsForbidden(err)).To(BeTrue(), "expected a webhook denial, got: %v", err)
+			Expect(err.Error()).To(ContainSubstring("can only be changed while the package is a Draft"))
 			resources := getPRRResources(env.Ctx, env.Namespace, pr.Name)
-			// The Kptfile should not have the "should: be-ignored" label
-			Expect(resources["Kptfile"]).NotTo(ContainSubstring("should: be-ignored"))
+			Expect(resources["Kptfile"]).NotTo(ContainSubstring("should: be-rejected"))
 		})
 
 		It("should overwrite existing Kptfile metadata when labels key is updated", func() {
