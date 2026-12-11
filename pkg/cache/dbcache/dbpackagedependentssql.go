@@ -92,6 +92,16 @@ var dependentsBackfillBatchSize = 200
 
 const kptfileResourceFilter = `(resource_key = '` + kptfile.KptFileName + `' OR resource_key LIKE '%/` + kptfile.KptFileName + `')`
 
+// readBatchKptfilesSQL is a constant so the query text never depends on runtime input; the batch
+// is passed as $1 (namespaces) and $2 (names).
+const readBatchKptfilesSQL = `
+		SELECT r.k8s_name_space, r.k8s_name, r.resource_key, COALESCE(b.value, '')
+		FROM resources r
+		JOIN UNNEST($1::text[], $2::text[]) AS batch(ns, name)
+		  ON r.k8s_name_space = batch.ns AND r.k8s_name = batch.name
+		LEFT JOIN ` + resourceBlobJoinOn + `
+		WHERE ` + kptfileResourceFilter
+
 // runDependentsRepair starts the repair pass run when the index version is current. Tests replace it.
 var runDependentsRepair = func(ctx context.Context) { go repairDependents(ctx) }
 
@@ -256,13 +266,7 @@ func readBatchKptfiles(ctx context.Context, tx *sql.Tx, batch []dependents.Key) 
 		namespaces[i], names[i] = k.Namespace, k.Name
 	}
 
-	rows, err := tx.QueryContext(ctx, `
-		SELECT r.k8s_name_space, r.k8s_name, r.resource_key, COALESCE(b.value, '')
-		FROM resources r
-		JOIN UNNEST($1::text[], $2::text[]) AS batch(ns, name)
-		  ON r.k8s_name_space = batch.ns AND r.k8s_name = batch.name
-		LEFT JOIN `+resourceBlobJoinOn+`
-		WHERE `+kptfileResourceFilter, namespaces, names)
+	rows, err := tx.QueryContext(ctx, readBatchKptfilesSQL, namespaces, names)
 	if err != nil {
 		return nil, err
 	}
