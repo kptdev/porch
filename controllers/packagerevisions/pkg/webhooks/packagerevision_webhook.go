@@ -17,6 +17,7 @@ package webhooks
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -116,17 +117,39 @@ func (v *PackageRevisionValidator) ValidateCreate(ctx context.Context, obj *v1al
 	return nil, nil
 }
 
-// validatePackageAndWorkspaceNames mirrors the v1alpha1 create check: the workspace is an
-// RFC 1123 label, the package a path of such labels. Dots would make the
-// repository.package.workspace object name ambiguous.
+// validatePackageAndWorkspaceNames mirrors the v1alpha1 rules: the workspace is an RFC 1123 label.
+// User creates check the package like strategy.go does (slashes removed, one 63-character label);
+// repo-discovered ones check path and basename separately like the Git layer, so valid nested packages stay creatable.
 func validatePackageAndWorkspaceNames(obj *v1alpha2.PackageRevision) error {
-	if err := apiutil.ValidateDirectoryName(obj.Spec.PackageName, true); err != nil {
-		return fmt.Errorf("spec.packageName %q is invalid: %w", obj.Spec.PackageName, err)
+	pkg := obj.Spec.PackageName
+	var pkgErr error
+	if obj.Spec.Source != nil {
+		pkgErr = apiutil.ValidateDirectoryName(pkg, true)
+	} else {
+		pkgErr = validateDiscoveredPackageName(pkg)
+	}
+	if pkgErr != nil {
+		return fmt.Errorf("spec.packageName %q is invalid: %w", pkg, pkgErr)
 	}
 	if err := apiutil.ValidateK8SName(obj.Spec.WorkspaceName); err != nil {
 		return fmt.Errorf("spec.workspaceName %q is invalid: %w", obj.Spec.WorkspaceName, err)
 	}
 	return nil
+}
+
+// validateDiscoveredPackageName checks the path and the basename of a package name separately.
+func validateDiscoveredPackageName(pkg string) error {
+	if strings.Contains(pkg, "//") {
+		return errors.New("consecutive '/' characters are not allowed")
+	}
+	path, base := "", pkg
+	if i := strings.LastIndex(pkg, "/"); i >= 0 {
+		path, base = pkg[:i], pkg[i+1:]
+	}
+	if err := apiutil.ValidateDirectoryName(path, false); err != nil {
+		return fmt.Errorf("path %q: %w", path, err)
+	}
+	return apiutil.ValidateK8SName(base)
 }
 
 // ValidateUpdate validates an update from an unidentified user (no controller exemption).

@@ -2392,6 +2392,59 @@ func TestValidateCreateNames(t *testing.T) {
 	}
 }
 
+// TestValidateCreateNestedPackageNameLength checks that a nested package whose path and basename
+// are each valid, but whose combined length is over 63, is refused on user create (as in v1alpha1)
+// and accepted for repo-discovered revisions (as in the Git layer).
+func TestValidateCreateNestedPackageNameLength(t *testing.T) {
+	builder := newFakeClientBuilder()
+	assert.NoError(t, configapi.AddToScheme(clientgoscheme.Scheme))
+	repo := &configapi.Repository{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "test-repo", Namespace: "default",
+			Annotations: map[string]string{configapi.AnnotationKeyV1Alpha2Migration: configapi.AnnotationValueMigrationEnabled},
+		},
+	}
+	validator := NewPackageRevisionValidator(builder.WithObjects(repo).Build(), configtypes.LifecycleOptions{})
+
+	nested := strings.Repeat("d", 40) + "/" + strings.Repeat("b", 40)
+	tooLongBase := "parent/" + strings.Repeat("b", 64)
+	tests := []struct {
+		name        string
+		pkg         string
+		source      *v1alpha2.PackageSource
+		wantAllowed bool
+	}{
+		{name: "user-created 40/40 nested", pkg: nested, source: &v1alpha2.PackageSource{Init: &v1alpha2.PackageInitSpec{}}},
+		{name: "repo-discovered 40/40 nested", pkg: nested, wantAllowed: true},
+		{name: "repo-discovered basename over 63", pkg: tooLongBase},
+		{name: "repo-discovered empty basename", pkg: "parent/"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pr := &v1alpha2.PackageRevision{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-repo.x.y", Namespace: "default"},
+				Spec: v1alpha2.PackageRevisionSpec{
+					RepositoryName: "test-repo",
+					PackageName:    tt.pkg,
+					WorkspaceName:  "ws1",
+					Lifecycle:      v1alpha2.PackageRevisionLifecycleDraft,
+					Source:         tt.source,
+				},
+			}
+
+			_, err := validator.ValidateCreate(context.Background(), pr)
+
+			if tt.wantAllowed {
+				assert.NoError(t, err)
+				return
+			}
+			assert.Error(t, err)
+			assert.Contains(t, err.Error(), "spec.packageName")
+		})
+	}
+}
+
 // TestValidateUpdateIgnoresNames checks that a package that already exists with a name
 // that would be refused today can still be updated, so it stays editable and deletable.
 func TestValidateUpdateIgnoresNames(t *testing.T) {
