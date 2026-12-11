@@ -336,7 +336,7 @@ porchctl rpkg clone SOURCE_PACKAGE NAME [flags]
 **Arguments:**
 
 - `SOURCE_PACKAGE` - Source package to clone. Can be:
-  - Git: `https://git-repository.git/package-name`
+  - Git: `https://git-repository.git/path/to/package@ref`. The directory and ref can also be supplied with `--directory` and `--ref`.
   - Package: `example-repo.example-package-name.example-workspace`
 - `NAME` - Name of the new package, or the parent package revision if `--subpackage-dir` is set.
 
@@ -366,11 +366,9 @@ porchctl rpkg clone example-repo.example-package-name.example-workspace example-
   --strategy=force-delete-replace
 
 # Clone from Git repository
-porchctl rpkg clone https://github.com/repo/blueprint.git example-downstream-package \
+porchctl rpkg clone https://github.com/repo/blueprint.git/base@base/v0 example-downstream-package \
   --repository=blueprint \
-  --ref=base/v0 \
-  --namespace=default \
-  --directory=base
+  --namespace=default
 
 # Clone as an independent subpackage into a draft parent package
 porchctl rpkg clone upstream-repo.blueprint.v1 deployment.parent-package.v2 \
