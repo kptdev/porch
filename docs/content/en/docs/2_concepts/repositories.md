@@ -69,8 +69,9 @@ deleting and recreating it (for example, after migrating a repository to a new h
 
 A URL change is still checked at admission for cross-resource conflicts: the repository
 validating webhook runs on updates as well as creates, so a new Git location (URL, branch, and
-directory) that duplicates or nests with another Repository in the same namespace is rejected
-immediately, just as on create. What is **not** checked at admission is *history compatibility* —
+directory) that duplicates or nests with another Repository is rejected immediately, just as on
+create. Identical locations conflict within a namespace; root and nested directories conflict
+across namespaces (see [Rehoming Repositories]({{% relref "/docs/4_tutorials_and_how-tos/working_with_porch_repositories/repository-rehoming.md" %}})). What is **not** checked at admission is *history compatibility* —
 whether the new remote is the same repository Porch was already tracking. That check is deferred
 and validated **asynchronously during the next repository sync**. So the Kubernetes API accepts a
 non-conflicting URL change immediately; whether the change is *usable* is determined when the

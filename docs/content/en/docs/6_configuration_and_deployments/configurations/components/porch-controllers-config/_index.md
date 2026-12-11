@@ -174,6 +174,8 @@ args:
 - --cert-dir=/custom/path/to/certs
 ```
 
+Webhooks log through the controller-runtime logger, so `V(3)` messages appear only with `--log-verbosity=3` or higher, not with klog's `-v`. See [Global Configuration](#global-configuration). For an example, see [Fallback when selectors are not supported](../porch-webhooks/validation-rules.md#fallback-when-selectors-are-not-supported).
+
 For webhook TLS certificate setup and management, see [Webhook Certificate Management](../porch-webhooks/cert-manager-webhooks.md).
 
 For details on webhook validation rules, see [Webhook Validation Rules](../porch-webhooks/validation-rules.md).
