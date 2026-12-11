@@ -29,6 +29,8 @@ The ConfigMap holds non-secret settings (formerly flags, env, and `porch-db-conf
 Database credentials stay in `porch-db-secret` (`envFrom` on server and controllers).
 Each Deployment still sets `OTEL_SERVICE_NAME` in env because it differs per component.
 
+Optionally use **CloudNativePG** instead of the Bitnami StatefulSet: install the operator from [`deployments/cnpg/`](../cnpg/) and set `PORCH_POSTGRES_BACKEND=cnpg` when generating the deployment package (see [CNPG README](../cnpg/README.md)).
+
 ### Generate deployment configuration
 The `make deployment-config` target creates a ready-to-deploy Kubernetes package in `.build/deploy/` by:
 - Copying deployment manifests from `deployments/porch/`
@@ -43,6 +45,7 @@ make deployment-config
 
 #### Available flags
 - `PORCH_CACHE_TYPE`: Set cache type (`DB` or `CR`) (default: `CR`)
+- `PORCH_POSTGRES_BACKEND`: When `PORCH_CACHE_TYPE=DB`, use `bitnami` (default) or `cnpg`
 - `IMAGE_TAG`: Set image tag (default: `{USER}-{git-hash}`)
 - `IMAGE_REPO`: Set image repository (default: `ghcr.io/kptdev`)
 - `ENABLED_RECONCILERS`: Comma-separated list of reconcilers (default: `packagevariants,packagevariantsets,repositories`)
@@ -58,7 +61,7 @@ make deployment-config PORCH_CACHE_TYPE=DB IMAGE_TAG=latest FN_RUNNER_WARM_UP_PO
 ```
 Deploys:
 - Porch server with PostgreSQL cache backend
-- PostgreSQL StatefulSet for development
+- PostgreSQL StatefulSet for development (Bitnami; default backend)
 - PackageVariant (PV) and PackageVariantSet (PVS) reconcilers enabled
 - Function runner with pod cache warm-up disabled
 - All images tagged as `latest`
@@ -73,6 +76,16 @@ Deploys:
 - PV and PVS reconcilers enabled
 - Function runner with pod cache warm-up enabled
 - All images tagged as `v1.5.3`
+
+**Database Cache with CloudNativePG:**
+```
+make install-cnpg
+make deployment-config PORCH_CACHE_TYPE=DB PORCH_POSTGRES_BACKEND=cnpg
+```
+Deploys:
+- Porch server with PostgreSQL cache backend
+- CNPG `Cluster` in `porch-system` (requires operator in `cnpg-system`)
+- Or use `make run-in-kind-db-cache-cnpg` on Kind
 
 ### Apply the package
 

@@ -63,6 +63,7 @@ func TestSetupDBCacheOptionsFromEnv(t *testing.T) {
 				"DB_PORT":     "5432",
 				"DB_NAME":     "porch",
 				"DB_USER":     "testuser",
+				"DB_PASSWORD": "testpass",
 				"DB_SSL_MODE": "require",
 			},
 		},
@@ -115,6 +116,17 @@ func TestSetupDBCacheOptionsFromEnv(t *testing.T) {
 				"DB_USER": "testuser",
 			},
 			wantErr: "DB_PASSWORD",
+		},
+		{
+			name: "pgx with SSL mode without password",
+			envVars: map[string]string{
+				"DB_DRIVER":   "pgx",
+				"DB_HOST":     "localhost",
+				"DB_PORT":     "5432",
+				"DB_NAME":     "porch",
+				"DB_USER":     "testuser",
+				"DB_SSL_MODE": "require",
+			},
 		},
 		{
 			name: "unsupported driver",

@@ -23,6 +23,9 @@ export SKIP_CONTROLLER_BUILD ?= false
 # Porch cache type: CR (Custom Resource) || DB (Database)
 export PORCH_CACHE_TYPE ?= DB
 
+# PostgreSQL backend when PORCH_CACHE_TYPE=DB: bitnami (StatefulSet) or cnpg (CloudNativePG)
+export PORCH_POSTGRES_BACKEND ?= bitnami
+
 # Function runner warm-up pod cache
 export FN_RUNNER_WARM_UP_POD_CACHE ?= true
 
@@ -81,6 +84,17 @@ run-in-kind-v1alpha2-no-controller: load-images-to-kind deployment-config-no-con
 run-in-kind-db-cache: IMAGE_REPO=porch-kind## Build and deploy porch into a kind cluster with postgres backend
 run-in-kind-db-cache: PORCH_CACHE_TYPE=DB
 run-in-kind-db-cache: load-images-to-kind deployment-config deploy-current-config
+
+.PHONY: install-cnpg
+install-cnpg:## Install the CloudNativePG operator (required once per cluster for PORCH_POSTGRES_BACKEND=cnpg)
+	./scripts/deploy/install-cnpg.sh
+
+.PHONY: run-in-kind-db-cache-cnpg
+run-in-kind-db-cache-cnpg: IMAGE_REPO=porch-kind## Build and deploy porch with CloudNativePG postgres backend
+run-in-kind-db-cache-cnpg: PORCH_CACHE_TYPE=DB
+run-in-kind-db-cache-cnpg: PORCH_POSTGRES_BACKEND=cnpg
+run-in-kind-db-cache-cnpg: DB_PUSH_DRAFTS_TO_GIT=true
+run-in-kind-db-cache-cnpg: install-cnpg load-images-to-kind deployment-config deploy-current-config
 
 .PHONY: run-in-kind-no-server
 run-in-kind-no-server: IMAGE_REPO=porch-kind## Build and deploy porch without the porch-server into a kind cluster
@@ -155,7 +169,10 @@ deploy-current-config:## Deploy the configuration that is currently in $(DEPLOYP
 	./scripts/util/run-with-timeout.sh 300 kpt live apply --inventory-policy=adopt --server-side --force-conflicts $(DEPLOYPORCHCONFIGDIR)
 	kubectl rollout status deployment function-runner --namespace porch-system --timeout=180s
 	@if [ "$(PORCH_CACHE_TYPE)" = "DB" ]; then \
-		kubectl rollout status statefulset porch-postgresql --namespace porch-system --timeout=180s; \
+		case "$(PORCH_POSTGRES_BACKEND)" in \
+ 			[cC][nN][pP][gG]) kubectl wait --for=condition=Ready cluster/porch-postgresql -n porch-system --timeout=300s ;; \
+ 			*) kubectl rollout status statefulset porch-postgresql --namespace porch-system --timeout=180s ;; \
+ 		esac; \
 	fi
 	@if [ "$(SKIP_PORCHSERVER_BUILD)" != "true" ]; then \
 		kubectl rollout status deployment porch-server --namespace porch-system --timeout=180s; \
