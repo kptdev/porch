@@ -42,11 +42,8 @@ type PackageRevisionValidator struct {
 	client          client.Reader
 	lifecyclePolicy configtypes.LifecycleOptions
 
-	// controllerUsername is the authenticated username of the Porch controllers
-	// (for example "system:serviceaccount:porch-system:porch-controllers"). The
-	// controllers legitimately write spec.packageMetadata on non-Draft packages to
-	// mirror the Kptfile into the CR, so their requests are exempt from the
-	// packageMetadata immutability rule. Empty means nobody is exempt.
+	// controllerUsername is the user exempt from the spec.packageMetadata Draft-only rule,
+	// because the controllers mirror the Kptfile into the CR. Empty means nobody is exempt.
 	controllerUsername string
 }
 
@@ -55,8 +52,7 @@ func NewPackageRevisionValidator(client client.Reader, policy configtypes.Lifecy
 	return &PackageRevisionValidator{client: client, lifecyclePolicy: policy}
 }
 
-// WithControllerUsername sets the username whose requests may change
-// spec.packageMetadata on non-Draft packages. It returns the validator for chaining.
+// WithControllerUsername sets the user allowed to change spec.packageMetadata on non-Draft packages.
 func (v *PackageRevisionValidator) WithControllerUsername(username string) *PackageRevisionValidator {
 	v.controllerUsername = username
 	return v
@@ -71,8 +67,7 @@ func (v *PackageRevisionValidator) ValidateCreate(ctx context.Context, obj *v1al
 		return nil, fmt.Errorf("subpackage operations are not allowed at creation")
 	}
 
-	// Package and workspace names end up in the object name (repository.package.workspace),
-	// the database key and the Git refs, so they must follow the same rules as v1alpha1.
+	// Names must follow the v1alpha1 rules: they form the object name, the DB key and the Git refs.
 	if err := validatePackageAndWorkspaceNames(obj); err != nil {
 		return nil, fmt.Errorf("name validation failed: %w", err)
 	}
@@ -121,11 +116,9 @@ func (v *PackageRevisionValidator) ValidateCreate(ctx context.Context, obj *v1al
 	return nil, nil
 }
 
-// validatePackageAndWorkspaceNames applies the v1alpha1 create rules (strategy.go) to a v1alpha2
-// PackageRevision: the workspace name must be an RFC 1123 label (lowercase alphanumerics and '-',
-// at most 63 characters, no dots), and the package name a path of such labels.
-// A dot in either part makes the repository.package.workspace object name ambiguous,
-// and the repository migration already skips workspace names that fail this rule.
+// validatePackageAndWorkspaceNames mirrors the v1alpha1 create check: the workspace is an
+// RFC 1123 label, the package a path of such labels. Dots would make the
+// repository.package.workspace object name ambiguous.
 func validatePackageAndWorkspaceNames(obj *v1alpha2.PackageRevision) error {
 	if err := apiutil.ValidateDirectoryName(obj.Spec.PackageName, true); err != nil {
 		return fmt.Errorf("spec.packageName %q is invalid: %w", obj.Spec.PackageName, err)
@@ -136,8 +129,7 @@ func validatePackageAndWorkspaceNames(obj *v1alpha2.PackageRevision) error {
 	return nil
 }
 
-// ValidateUpdate validates updates to a PackageRevision made by an unidentified
-// user, so the controller exemption for spec.packageMetadata does not apply.
+// ValidateUpdate validates an update from an unidentified user (no controller exemption).
 func (v *PackageRevisionValidator) ValidateUpdate(ctx context.Context, oldObj, newObj *v1alpha2.PackageRevision) (admission.Warnings, error) {
 	return v.validateUpdateAs(ctx, oldObj, newObj, "")
 }
@@ -303,15 +295,9 @@ func (v *PackageRevisionValidator) validateImmutableFields(oldPR, newPR *v1alpha
 	return nil
 }
 
-// validatePackageMetadataMutable rejects a change to spec.packageMetadata unless the
-// resulting package is a Draft or the request comes from the Porch controllers.
-//
-// The PR controller syncs spec.packageMetadata to the Kptfile only for Draft packages
-// (see reconcilePackageMetadata). On a Proposed, Published or DeletionProposed package
-// an accepted edit would live on the CR alone: it is not in the Kptfile, the database
-// or Git, and is silently lost when the CR is rebuilt from them. The rule keys on the
-// new lifecycle so that moving Proposed back to Draft together with a metadata edit
-// stays possible, because that edit is then synced.
+// validatePackageMetadataMutable rejects a spec.packageMetadata change unless the new lifecycle
+// is Draft or the controllers made it. Only Drafts sync to the Kptfile, so any other edit
+// would live on the CR alone and be lost when it is rebuilt from the DB and Git.
 func (v *PackageRevisionValidator) validatePackageMetadataMutable(oldObj, newObj *v1alpha2.PackageRevision, username string) error {
 	if newObj.Spec.Lifecycle == v1alpha2.PackageRevisionLifecycleDraft {
 		return nil
@@ -325,8 +311,7 @@ func (v *PackageRevisionValidator) validatePackageMetadataMutable(oldObj, newObj
 	return fmt.Errorf("spec.packageMetadata can only be changed while the package is a Draft, lifecycle is %s", newObj.Spec.Lifecycle)
 }
 
-// packageMetadataChanged reports whether two PackageMetadata values differ.
-// A nil value and an empty one are the same, since neither sets any label or annotation.
+// packageMetadataChanged reports whether two values differ, treating nil and empty as equal.
 func packageMetadataChanged(oldMeta, newMeta *v1alpha2.PackageMetadata) bool {
 	if oldMeta == nil {
 		oldMeta = &v1alpha2.PackageMetadata{}

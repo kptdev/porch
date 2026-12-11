@@ -115,8 +115,7 @@ const (
 	fallbackControllerNamespace = "porch-system"
 )
 
-// resolveControllerUsername returns the configured controller username, or builds it
-// from the pod's namespace and the default service account name.
+// resolveControllerUsername returns the configured username, else the pod's own service account.
 func resolveControllerUsername(configured, namespaceFile string) string {
 	if configured != "" {
 		return configured

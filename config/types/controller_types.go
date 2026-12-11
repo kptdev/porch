@@ -82,10 +82,7 @@ type PackageRevisionController struct {
 	FunctionRunnerAddress string `env:"*" usage:"Address of the function runner. Empty means builtin functions only"`
 	// PodEvaluatorAddress is POD_EVALUATOR_ADDRESS.
 	PodEvaluatorAddress string `env:"*" usage:"Address of the pod evaluator"`
-	// ControllerUsername is the authenticated username the Porch controllers use against the API
-	// server, for example system:serviceaccount:porch-system:porch-controllers. The validating
-	// webhook lets this user change spec.packageMetadata on non-Draft packages, which every other
-	// user is refused. Empty means it is built from the pod's namespace and the service account
-	// name porch-controllers.
-	ControllerUsername string `usage:"Username the controllers authenticate as (for example system:serviceaccount:porch-system:porch-controllers); the webhook lets it change spec.packageMetadata on non-Draft packages. Empty means it is built from the pod's namespace and the service account porch-controllers"`
+	// ControllerUsername is the user the webhook lets change spec.packageMetadata on non-Draft
+	// packages. Empty means the pod's own porch-controllers service account.
+	ControllerUsername string `usage:"User allowed to change spec.packageMetadata on non-Draft packages, for example system:serviceaccount:porch-system:porch-controllers. Empty means the pod's own service account"`
 }
