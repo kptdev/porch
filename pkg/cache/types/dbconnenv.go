@@ -20,10 +20,12 @@ import (
 	"net/url"
 	"os"
 	"strings"
+
+	configtypes "github.com/kptdev/porch/config/types"
 )
 
 // DBCacheOptionsFromEnv builds DB cache connection options from standard Porch DB_* env vars.
-func DBCacheOptionsFromEnv() (DBCacheOptions, error) {
+func DBCacheOptionsFromEnv() (configtypes.DBCacheOptions, error) {
 	driver := os.Getenv("DB_DRIVER")
 	if driver == "" {
 		driver = DefaultDBCacheDriver
@@ -37,15 +39,15 @@ func DBCacheOptionsFromEnv() (DBCacheOptions, error) {
 	sslMode := strings.ToLower(os.Getenv("DB_SSL_MODE"))
 
 	if missing := missingDBCacheEnvVars(host, port, name, user, password, sslMode); len(missing) > 0 {
-		return DBCacheOptions{}, fmt.Errorf("missing required environment variables: %v", missing)
+		return configtypes.DBCacheOptions{}, fmt.Errorf("missing required environment variables: %v", missing)
 	}
 
-	dataSource, err := dbCacheDataSource(driver, user, password, host, port, name, sslMode)
+	dataSource, err := BuildDBCacheDataSource(driver, user, password, host, port, name, sslMode)
 	if err != nil {
-		return DBCacheOptions{}, err
+		return configtypes.DBCacheOptions{}, err
 	}
 
-	return DBCacheOptions{
+	return configtypes.DBCacheOptions{
 		Driver:     driver,
 		DataSource: dataSource,
 	}, nil
@@ -73,7 +75,8 @@ func missingDBCacheEnvVars(host, port, name, user, password, sslMode string) []s
 	return missing
 }
 
-func dbCacheDataSource(driver, user, password, host, port, name, sslMode string) (string, error) {
+// BuildDBCacheDataSource builds a driver-specific database connection string.
+func BuildDBCacheDataSource(driver, user, password, host, port, name, sslMode string) (string, error) {
 	switch driver {
 	case "pgx":
 		return pgxDBCacheDataSource(user, password, host, port, name, sslMode), nil

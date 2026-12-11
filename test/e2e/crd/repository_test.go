@@ -708,6 +708,53 @@ var _ = Describe("Repository", Ordered, Label("infra"), func() {
 		}
 	})
 
+	// Listings are served from the local clone, so a revision published through one
+	// Repository must still be seen when another Repository on the same git repo publishes.
+	It("should number revisions published through two Repositories on one git repo", func() {
+		const (
+			repoName = "shared-publish"
+			pkg      = "shared-pkg"
+		)
+		ns2 := env.Namespace + "-shared"
+
+		// Recreate: tags from a prior run would otherwise be discovered at registration.
+		recreateGiteaRepo(repoName)
+		DeferCleanup(deleteGiteaRepo, repoName)
+		Expect(k8sClient.Create(env.Ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns2}})).To(Succeed())
+		DeferCleanup(func() {
+			removePackageRevisionFinalizers(env.Ctx, ns2)
+			k8sClient.Delete(env.Ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns2}})
+		})
+
+		By("registering the same git repo in two namespaces")
+		registerV1Alpha2Repo(env.Ctx, env.Namespace, repoName)
+		DeferCleanup(cleanupRepo, env.Ctx, env.Namespace, repoName)
+		registerV1Alpha2Repo(env.Ctx, ns2, repoName)
+		DeferCleanup(cleanupRepo, env.Ctx, ns2, repoName)
+
+		By("creating a draft of the same package through each Repository")
+		pr1 := newPackageRevision(env.Namespace, repoName, pkg, "ws1", withInit("first tenant"))
+		Expect(k8sClient.Create(env.Ctx, pr1)).To(Succeed())
+		DeferCleanup(deletePackage, env.Ctx, pr1)
+		pr2 := newPackageRevision(ns2, repoName, pkg, "ws2", withInit("second tenant"))
+		Expect(k8sClient.Create(env.Ctx, pr2)).To(Succeed())
+		DeferCleanup(deletePackage, env.Ctx, pr2)
+		waitForReady(env.Ctx, pr1)
+		waitForReady(env.Ctx, pr2)
+
+		By("publishing through the first Repository")
+		publishPackage(env.Ctx, pr1)
+		Expect(pr1.Status.Revision).To(Equal(1))
+
+		By("publishing through the second Repository, without a repository sync")
+		publishPackage(env.Ctx, pr2)
+		Expect(pr2.Status.Revision).To(Equal(2))
+
+		Eventually(func() []string {
+			return listGiteaTags(repoName)
+		}).WithTimeout(defaultTimeout).Should(ContainElements(pkg+"/v1", pkg+"/v2"))
+	})
+
 	It("should set latest-revision label correctly on discovered packages", func() {
 		By("verifying the shared test-blueprints repo has discovered packages")
 		var allPRs porchv1alpha2.PackageRevisionList

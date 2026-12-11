@@ -31,7 +31,9 @@ import (
 
 	"github.com/kptdev/porch/api/porch/key"
 	porchapi "github.com/kptdev/porch/api/porch/v1alpha1"
+	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
+	configtypes "github.com/kptdev/porch/config/types"
 	"github.com/kptdev/porch/pkg/prrstore"
 	"github.com/kptdev/porch/pkg/repository"
 	cachetypes "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/cache/types"
@@ -690,7 +692,7 @@ func TestCombinePackagesDetectsDuplicatesWhenPushDraftsToGitEnabled(t *testing.T
 	gitBackedDraft := repositorymocks.NewMockPackageRevision(t)
 	gitBackedDraft.On("Key").Return(draftKey)
 
-	// Mock: DB-only draft (from discoverDBOnlyPackages - queries DB for all Draft/Proposed)
+	// Mock: DB-only draft (from discoverV1Alpha1Revisions)
 	dbOnlyDraft := repositorymocks.NewMockPackageRevision(t)
 	dbOnlyDraft.On("Key").Return(draftKey)
 
@@ -720,39 +722,50 @@ func migrationTestRepo() *configapi.Repository {
 	}
 }
 
-// TestDiscoverDBOnlyPackagesSuccess tests successful DB discovery
-func TestDiscoverDBOnlyPackagesSuccess(t *testing.T) {
+// TestDiscoverV1Alpha1Revisions checks one DB query yields the DB-only revisions and every revision's metadata.
+func TestDiscoverV1Alpha1Revisions(t *testing.T) {
 	ctx := context.Background()
 
+	rev := func(ws string, lc porchapi.PackageRevisionLifecycle, labels map[string]string) *fakePackageRevision {
+		pr := newFakePkgRev("pkg", ws, porchv1alpha2.PackageRevisionLifecycle(lc))
+		pr.meta = metav1.ObjectMeta{Labels: labels}
+		return pr
+	}
+	published := rev("v1", porchapi.PackageRevisionLifecyclePublished, map[string]string{"team": "net"})
+	revs := []repository.PackageRevision{
+		published,
+		rev("v2", porchapi.PackageRevisionLifecycleDraft, nil),
+		rev("v3", porchapi.PackageRevisionLifecycleProposed, nil),
+		rev("v4", porchapi.PackageRevisionLifecycleDeletionProposed, nil),
+	}
+
 	mockCache := cachetypes.NewMockCache(t)
-	expectedPackages := make([]repository.PackageRevision, 2)
 	mockCache.On("ListPackageRevisions", ctx, mock.MatchedBy(func(f repository.ListPackageRevisionFilter) bool {
-		return len(f.Lifecycles) == 3 &&
-			f.Lifecycles[0] == porchapi.PackageRevisionLifecycleDraft &&
-			f.Lifecycles[1] == porchapi.PackageRevisionLifecycleProposed &&
-			f.Lifecycles[2] == porchapi.PackageRevisionLifecycleDeletionProposed &&
-			f.Key.RKey().Name == "repo" && f.Key.RKey().Namespace == "ns"
-	})).Return(expectedPackages, nil)
+		return len(f.Lifecycles) == 0 && f.Key.RKey().Name == "repo" && f.Key.RKey().Namespace == "ns"
+	})).Return(revs, nil).Once()
 
 	r := &RepositoryReconciler{Cache: mockCache}
-	result, err := r.discoverDBOnlyPackages(ctx, migrationTestRepo())
+	result, err := r.discoverV1Alpha1Revisions(ctx, migrationTestRepo())
 
-	assert.NoError(t, err)
-	assert.Equal(t, 2, len(result), "should return 2 packages")
+	require.NoError(t, err)
+	assert.Len(t, result.DBOnly, 3, "Draft, Proposed and DeletionProposed are DB-only")
+	assert.Len(t, result.Meta, 4, "metadata of every revision")
+	assert.Equal(t, "net", result.Meta[published.KubeObjectName()].Labels["team"])
 }
 
-// TestDiscoverDBOnlyPackagesError tests error handling
-func TestDiscoverDBOnlyPackagesError(t *testing.T) {
+// TestDiscoverV1Alpha1RevisionsError tests error handling
+func TestDiscoverV1Alpha1RevisionsError(t *testing.T) {
 	ctx := context.Background()
 
 	mockCache := cachetypes.NewMockCache(t)
 	mockCache.On("ListPackageRevisions", ctx, mock.Anything).Return(nil, fmt.Errorf("db error"))
 
 	r := &RepositoryReconciler{Cache: mockCache}
-	result, err := r.discoverDBOnlyPackages(ctx, migrationTestRepo())
+	result, err := r.discoverV1Alpha1Revisions(ctx, migrationTestRepo())
 
 	assert.Error(t, err)
-	assert.Nil(t, result, "should return nil on error")
+	assert.Nil(t, result.DBOnly)
+	assert.Nil(t, result.Meta)
 }
 
 // TestOrchestrateMigrationFiltersDiscoveredPackages tests that discovered packages are also filtered
@@ -843,7 +856,7 @@ func TestV1Alpha2Unavailable(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r := &RepositoryReconciler{CreateV1Alpha2Rpkg: tt.createCRDs, cacheType: tt.cacheType}
+			r := &RepositoryReconciler{Cfg: configtypes.RepositoryController{CreateV1Alpha2Rpkg: tt.createCRDs, CacheType: tt.cacheType}}
 
 			err := r.v1alpha2Unavailable(tt.repo)
 
@@ -862,7 +875,7 @@ func TestV1Alpha2Unavailable(t *testing.T) {
 // A misconfigured v1alpha2 repository must fail before anything is opened or written.
 func TestSyncRepository_V1Alpha2UnavailableDoesNotTouchTheCache(t *testing.T) {
 	mockCache := cachetypes.NewMockCache(t) // no expectations: any call fails the test
-	r := &RepositoryReconciler{Cache: mockCache, cacheType: "DB"}
+	r := &RepositoryReconciler{Cache: mockCache, Cfg: configtypes.RepositoryController{CacheType: "DB"}}
 
 	count, hash, err := r.syncRepository(context.Background(), repoWithAnnotation(configapi.AnnotationValueMigrationEnabled))
 
@@ -873,7 +886,7 @@ func TestSyncRepository_V1Alpha2UnavailableDoesNotTouchTheCache(t *testing.T) {
 
 // The failure is reported as an error status with a long retry, not a tight loop.
 func TestHandleSync_V1Alpha2UnavailableIsReportedWithLongRetry(t *testing.T) {
-	r := &RepositoryReconciler{cacheType: "DB"}
+	r := &RepositoryReconciler{Cfg: configtypes.RepositoryController{CacheType: "DB"}}
 	s := &Sync{reconciler: r}
 
 	before := time.Now()
@@ -892,6 +905,8 @@ func dbOnlyRevision(t *testing.T, pkg string, lifecycle porchapi.PackageRevision
 	}
 	pr := repositorymocks.NewMockPackageRevision(t)
 	pr.EXPECT().Key().Return(prKey).Maybe()
+	pr.EXPECT().KubeObjectName().Return(key.ComposePkgRevObjName(prKey)).Maybe()
+	pr.EXPECT().GetMeta().Return(metav1.ObjectMeta{}).Maybe()
 	pr.EXPECT().Lifecycle(mock.Anything).Return(lifecycle)
 	if resources != nil {
 		pr.EXPECT().GetResources(mock.Anything).Return(&porchapi.PackageRevisionResources{
@@ -1001,4 +1016,90 @@ func TestApplyDeletionProposedWithoutGitCounterpartIsDropped(t *testing.T) {
 
 	assert.Empty(t, discovered)
 	assert.Empty(t, dbOnly)
+}
+
+func TestV1alpha1UserMetadata(t *testing.T) {
+	tests := []struct {
+		name            string
+		meta            metav1.ObjectMeta
+		wantLabels      map[string]string
+		wantAnnotations map[string]string
+	}{
+		{
+			name:            "empty metadata",
+			meta:            metav1.ObjectMeta{},
+			wantLabels:      map[string]string{},
+			wantAnnotations: map[string]string{},
+		},
+		{
+			name: "excludes system labels and porch annotations",
+			meta: metav1.ObjectMeta{
+				Labels: map[string]string{
+					porchv1alpha2.RepositoryLabelKey:       "my-repo",
+					porchv1alpha2.LatestPackageRevisionKey: "true",
+					"team":                                 "networking",
+					"env":                                  "staging",
+				},
+				Annotations: map[string]string{
+					"porch.kpt.dev/render-request": "123",
+					"contact":                      "team-net@example.com",
+				},
+			},
+			wantLabels:      map[string]string{"team": "networking", "env": "staging"},
+			wantAnnotations: map[string]string{"contact": "team-net@example.com"},
+		},
+		{
+			name: "only system metadata yields empty maps",
+			meta: metav1.ObjectMeta{
+				Labels:      map[string]string{porchv1alpha2.RepositoryLabelKey: "my-repo"},
+				Annotations: map[string]string{"porch.kpt.dev/render-request": "123"},
+			},
+			wantLabels:      map[string]string{},
+			wantAnnotations: map[string]string{},
+		},
+		{
+			name: "only user metadata is kept unchanged",
+			meta: metav1.ObjectMeta{
+				Labels:      map[string]string{"team": "networking"},
+				Annotations: map[string]string{"contact": "a@example.com"},
+			},
+			wantLabels:      map[string]string{"team": "networking"},
+			wantAnnotations: map[string]string{"contact": "a@example.com"},
+		},
+		{
+			name: "porch annotation prefix is matched exactly, not as a substring",
+			meta: metav1.ObjectMeta{
+				Annotations: map[string]string{
+					"porch.kpt.dev/x":             "drop",
+					"example.com/porch.kpt.dev/x": "keep",
+					"porch.kpt.dev":               "keep-no-slash",
+				},
+			},
+			wantLabels: map[string]string{},
+			wantAnnotations: map[string]string{
+				"example.com/porch.kpt.dev/x": "keep",
+				"porch.kpt.dev":               "keep-no-slash",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			labels, annos := v1alpha1UserMetadata(tt.meta)
+			assert.Equal(t, tt.wantLabels, labels)
+			assert.Equal(t, tt.wantAnnotations, annos)
+		})
+	}
+}
+
+// TestV1alpha1UserMetadataFeedsMergeMetadata checks that the empty maps returned for no user
+// metadata still merge to nil, since mergeMetadata tests len() rather than nil.
+func TestV1alpha1UserMetadataFeedsMergeMetadata(t *testing.T) {
+	labels, annos := v1alpha1UserMetadata(metav1.ObjectMeta{})
+	assert.Nil(t, mergeMetadata(nil, labels))
+	assert.Nil(t, mergeMetadata(nil, annos))
+
+	labels, _ = v1alpha1UserMetadata(metav1.ObjectMeta{Labels: map[string]string{"shared": "v1", "only-v1": "x"}})
+	merged := mergeMetadata(map[string]string{"shared": "git"}, labels)
+	assert.Equal(t, map[string]string{"shared": "git", "only-v1": "x"}, merged)
 }

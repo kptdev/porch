@@ -17,12 +17,12 @@ package cachetypes
 
 import (
 	"context"
-	"math"
 	"strings"
 	"time"
 
 	"github.com/kptdev/porch/api/porch/key"
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
+	configtypes "github.com/kptdev/porch/config/types"
 	externalrepotypes "github.com/kptdev/porch/pkg/externalrepo/types"
 	"github.com/kptdev/porch/pkg/prrstore"
 	"github.com/kptdev/porch/pkg/renderscheduler"
@@ -45,51 +45,14 @@ type CacheOptions struct {
 	RepoPRChangeNotifier       RepoPRChangeNotifier
 	CoreClient                 client.WithWatch
 	CacheType                  CacheType
-	DBCacheOptions             DBCacheOptions
-	CRCacheOptions             CRCacheOptions
+	DBCacheOptions             configtypes.DBCacheOptions
+	CRCacheOptions             configtypes.CRCacheOptions
 	DbPushDraftsToGit          bool
 	RepoSyncFrequency          time.Duration
 	AsyncRendering             bool
 }
 
 const DefaultDBCacheDriver string = "pgx"
-
-type DBCacheOptions struct {
-	Driver             string
-	DataSource         string
-	MaxConnections     int
-	MaxIdleConnections int
-	MaxConnLifetime    time.Duration
-}
-
-// clampToInt32 converts a connection-count int to int32, clamping negatives to 0 and
-// values above math.MaxInt32 to the max, so the conversion cannot overflow (gosec G115).
-func clampToInt32(v int) int32 {
-	if v < 0 {
-		return 0
-	}
-	if v > math.MaxInt32 {
-		return math.MaxInt32
-	}
-	return int32(v)
-}
-
-// prrStorePoolShare is the fraction (1/n) of a process's connection budget given to the PRRStore pool.
-const prrStorePoolShare = 4
-
-// PRRStorePoolMaxConns returns the PRRStore pool's max connections, or 0 to keep the
-// pgxpool default when MaxConnections is unlimited. The pool opens connections lazily.
-func (o DBCacheOptions) PRRStorePoolMaxConns() int32 {
-	if o.MaxConnections <= 0 {
-		return 0
-	}
-	return max(clampToInt32(o.MaxConnections/prrStorePoolShare), 1)
-}
-
-type CRCacheOptions struct {
-	MaxConcurrentLists       int
-	ListTimeoutPerRepository time.Duration
-}
 
 type Cache interface {
 	// Full lifecycle (used by porch-controller)

@@ -46,13 +46,14 @@ const (
 // TODO: When the system is fully async (PR controller active), introduce a
 // degraded condition on the Repository CR (e.g. PackageRevisionSyncComplete=False)
 // to surface partial sync failures to users without marking the repo as unhealthy.
-func (r *RepositoryReconciler) syncPackageRevisions(ctx context.Context, repo *configapi.Repository, pkgRevs []repository.PackageRevision) error {
+func (r *RepositoryReconciler) syncPackageRevisions(ctx context.Context, repo *configapi.Repository, pkgRevs []repository.PackageRevision,
+	v1Meta map[string]metav1.ObjectMeta) error {
 	existingByName, err := r.listExistingPackageRevisions(ctx, repo)
 	if err != nil {
 		return err
 	}
 
-	desiredNames := r.applyDesiredPackageRevisions(ctx, repo, pkgRevs, existingByName)
+	desiredNames := r.applyDesiredPackageRevisions(ctx, repo, pkgRevs, existingByName, v1Meta)
 	r.deleteStalePackageRevisions(ctx, existingByName, desiredNames)
 
 	return nil
@@ -73,7 +74,8 @@ func (r *RepositoryReconciler) listExistingPackageRevisions(ctx context.Context,
 	return result, nil
 }
 
-func (r *RepositoryReconciler) applyDesiredPackageRevisions(ctx context.Context, repo *configapi.Repository, pkgRevs []repository.PackageRevision, existingByName map[string]*porchv1alpha2.PackageRevision) map[string]bool {
+func (r *RepositoryReconciler) applyDesiredPackageRevisions(ctx context.Context, repo *configapi.Repository, pkgRevs []repository.PackageRevision,
+	existingByName map[string]*porchv1alpha2.PackageRevision, v1Meta map[string]metav1.ObjectMeta) map[string]bool {
 	log := log.FromContext(ctx)
 	desiredNames := make(map[string]bool, len(pkgRevs))
 	latestByName := computeLatestRevisions(ctx, pkgRevs)
@@ -113,7 +115,7 @@ func (r *RepositoryReconciler) applyDesiredPackageRevisions(ctx context.Context,
 
 		// applySeedFields reads the Kptfile from git, so skip it when already seeded.
 		if !repoFieldsUpToDate || !isSeeded(ex) {
-			r.applySeedFields(ctx, repo, pkgRev, desired)
+			r.applySeedFields(ctx, pkgRev, desired, v1Meta[name])
 		}
 
 		switch {
@@ -178,9 +180,9 @@ func (r *RepositoryReconciler) applyPackageRevision(ctx context.Context, pr *por
 
 // applySeedFields seeds Kptfile-derived fields (packageMetadata, readinessGates, labels,
 // annotations, publish metadata) via a dedicated field manager. Idempotent: the spec/status
-// appliers skip their patch when the fields already match. During migration it also enriches
-// with v1alpha1 PR metadata from the aggregated API.
-func (r *RepositoryReconciler) applySeedFields(ctx context.Context, repo *configapi.Repository, pkgRev repository.PackageRevision, crd *porchv1alpha2.PackageRevision) {
+// appliers skip their patch when the fields already match. v1Meta is the revision's v1alpha1
+// metadata (empty if none); its user labels and annotations are carried over.
+func (r *RepositoryReconciler) applySeedFields(ctx context.Context, pkgRev repository.PackageRevision, crd *porchv1alpha2.PackageRevision, v1Meta metav1.ObjectMeta) {
 	log := log.FromContext(ctx)
 
 	lifecycle := porchv1alpha2.PackageRevisionLifecycle(pkgRev.Lifecycle(ctx))
@@ -194,11 +196,9 @@ func (r *RepositoryReconciler) applySeedFields(ctx context.Context, repo *config
 	desiredPackageMetadata := porchv1alpha2.KptfileToPackageMetadata(kf)
 	desiredSourceLabels, desiredSourceAnnotations := sourceMetadata(pkgRev)
 
-	if isMigrating(repo) {
-		v1Labels, v1Annos := r.enrichMetadataFromV1Alpha1(ctx, repo, pkgRev.KubeObjectName())
-		desiredSourceLabels = mergeMetadata(desiredSourceLabels, v1Labels)
-		desiredSourceAnnotations = mergeMetadata(desiredSourceAnnotations, v1Annos)
-	}
+	v1Labels, v1Annos := v1alpha1UserMetadata(v1Meta)
+	desiredSourceLabels = mergeMetadata(desiredSourceLabels, v1Labels)
+	desiredSourceAnnotations = mergeMetadata(desiredSourceAnnotations, v1Annos)
 
 	r.applySeedSpec(ctx, crd, desiredReadinessGates, desiredPackageMetadata, desiredSourceLabels, desiredSourceAnnotations)
 	r.applySeedStatus(ctx, crd, lifecycle, pkgRev, kf)

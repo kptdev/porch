@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	embeddedpostgres "github.com/fergusstrange/embedded-postgres"
+	configtypes "github.com/kptdev/porch/config/types"
 	"github.com/kptdev/porch/pkg/cache/dbcache"
 	cachetypes "github.com/kptdev/porch/pkg/cache/types"
 	"github.com/kptdev/porch/pkg/repository"
@@ -58,7 +59,7 @@ func TestGetPackageContent_RepoMissingFromDBCache(t *testing.T) {
 	require.NoError(t, db.Close())
 
 	cache, err := (&dbcache.DBCacheFactory{}).NewCache(t.Context(), cachetypes.CacheOptions{
-		DBCacheOptions: cachetypes.DBCacheOptions{Driver: "pgx", DataSource: testDBDataSource},
+		DBCacheOptions: configtypes.DBCacheOptions{Driver: "pgx", DataSource: testDBDataSource},
 	}, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = dbcache.CloseDB(context.Background()) })
