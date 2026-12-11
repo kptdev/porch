@@ -23,7 +23,9 @@ import (
 	kptfile "github.com/kptdev/kpt/api/kptfile/v1"
 	"github.com/kptdev/porch/api/porch/key"
 	porchapi "github.com/kptdev/porch/api/porch/v1alpha1"
+	"github.com/kptdev/porch/internal/telemetry"
 	cachetypes "github.com/kptdev/porch/pkg/cache/types"
+	"github.com/kptdev/porch/pkg/dependents"
 	"github.com/kptdev/porch/pkg/repository"
 	"github.com/kptdev/porch/pkg/util/selector"
 	"k8s.io/klog/v2"
@@ -482,57 +484,109 @@ func pkgRevDeleteFromDB(ctx context.Context, prk key.PackageRevisionKey) error {
 
 	klog.V(5).Infof("pkgRevDeleteFromDB: deleting package revision %+v", prk)
 
-	if err := pkgRevResourcesDeleteFromDB(ctx, prk); err == nil {
-		klog.V(5).Infof("pkgRevDeleteFromDB: resources deleted from DB for %+v", prk)
-	} else {
-		klog.Warningf("pkgRevDeleteFromDB: resources delete from DB failed: %+v", err)
-		return err
+	// One transaction under the dependent lock: a revision that fails to delete keeps its index
+	// rows, and a revision recreated with the same name cannot lose its new rows to this delete.
+	tx, err := GetDB().db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("pkgRevDeleteFromDB: begin tx: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	ns, name := prk.K8SNS(), prk.K8SName()
+	if err := dependents.Lock(ctx, tx, ns, name); err != nil {
+		return fmt.Errorf("pkgRevDeleteFromDB: %w", err)
+	}
+	for _, stmt := range []string{
+		`DELETE FROM resources WHERE k8s_name_space=$1 AND k8s_name=$2`,
+		`DELETE FROM package_revisions WHERE k8s_name_space=$1 AND k8s_name=$2`,
+	} {
+		if _, err := tx.ExecContext(ctx, stmt, ns, name); err != nil {
+			return fmt.Errorf("pkgRevDeleteFromDB: deleting %+v: %w", prk, err)
+		}
+	}
+	if err := dependents.Delete(ctx, tx, dependents.SourceV1Alpha1, ns, name); err != nil {
+		return fmt.Errorf("pkgRevDeleteFromDB: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("pkgRevDeleteFromDB: commit: %w", err)
 	}
 
-	sqlStatement := `
-		DELETE FROM package_revisions WHERE k8s_name_space=$1 AND k8s_name=$2
-	`
-
-	klog.V(6).Infof("pkgRevDeleteFromDB: running query %q on package revision %+v", sqlStatement, prk)
-	_, err := GetDB().db.Exec(ctx, sqlStatement, prk.K8SNS(), prk.K8SName())
-
-	if err == nil {
-		klog.V(5).Infof("pkgRevDeleteFromDB: deleted package revision %+v", prk)
-	} else {
-		klog.Warningf("pkgRevDeleteFromDB: deletion of package revision %+v failed: %q", prk, err)
-	}
-
-	return err
+	telemetry.RecordPackageRevisionResourcesSize(ctx, prk, 0)
+	klog.V(5).Infof("pkgRevDeleteFromDB: deleted package revision %+v", prk)
+	return nil
 }
 
-func findUpstreamRefsFromDB(ctx context.Context, namespace, prName string) (string, error) {
+// findUpstreamRefsFromDB returns up to limit non-main revisions using prName as an upstream, by
+// clone/upgrade task, then from the dependents index (copies and subpackages).
+func findUpstreamRefsFromDB(ctx context.Context, namespace, prName string, limit int) ([]cachetypes.DownstreamReference, error) {
 	_, span := tracer.Start(ctx, "dbpackagerevisionsql::findUpstreamRefsFromDB")
 	defer span.End()
 
-	if prName == "" {
-		return "", nil
+	if prName == "" || limit <= 0 {
+		return nil, nil
 	}
 
-	// Uses the indexed upstream_ref_name column for fast B-tree lookups.
-	// Excludes main branch packages (revision = -1) as they are auto-managed.
+	refs := &downstreamRefs{limit: limit, index: map[string]int{}}
+	for _, find := range []func(context.Context, string, string, *downstreamRefs) error{
+		findTaskUpstreamRefs, findIndexedUpstreamRefs,
+	} {
+		if refs.full() {
+			break
+		}
+		if err := find(ctx, namespace, prName, refs); err != nil {
+			return nil, err
+		}
+	}
+	return refs.list, nil
+}
+
+// downstreamRefs collects distinct dependents up to limit. A whole-package match wins over a subpackage one.
+type downstreamRefs struct {
+	limit int
+	list  []cachetypes.DownstreamReference
+	index map[string]int
+}
+
+func (d *downstreamRefs) full() bool { return len(d.list) >= d.limit }
+
+func (d *downstreamRefs) add(name, subpackage string) {
+	if i, seen := d.index[name]; seen {
+		if subpackage == "" {
+			d.list[i].Subpackage = ""
+		}
+		return
+	}
+	if d.full() {
+		return
+	}
+	d.index[name] = len(d.list)
+	d.list = append(d.list, cachetypes.DownstreamReference{Name: name, Subpackage: subpackage})
+}
+
+// findTaskUpstreamRefs adds the revisions whose clone or upgrade task names prName.
+func findTaskUpstreamRefs(ctx context.Context, namespace, prName string, refs *downstreamRefs) error {
 	sqlStatement := `
 		SELECT k8s_name FROM package_revisions
 		WHERE k8s_name_space=$1
 		  AND revision != -1
 		  AND upstream_ref_name != ''
 		  AND upstream_ref_name=$2
-		LIMIT 1
+		ORDER BY k8s_name
+		LIMIT $3
 	`
-
-	var downstreamName string
-	err := GetDB().db.QueryRow(ctx, sqlStatement, namespace, prName).Scan(&downstreamName)
-	if err == sql.ErrNoRows {
-		return "", nil
-	}
+	rows, err := GetDB().db.Query(ctx, sqlStatement, namespace, prName, refs.limit)
 	if err != nil {
-		return "", err
+		return fmt.Errorf("upstream reference query failed: %w", err)
 	}
-	return downstreamName, nil
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return fmt.Errorf("upstream reference scan failed: %w", err)
+		}
+		refs.add(name, "")
+	}
+	return rows.Err()
 }
 
 // extractUpstreamRefName extracts the upstream package revision name from tasks.
