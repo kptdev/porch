@@ -17,7 +17,6 @@ package crd
 import (
 	"context"
 	"fmt"
-	"hash/fnv"
 	"os"
 	"regexp"
 	"strconv"
@@ -25,6 +24,7 @@ import (
 	"time"
 
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
+	"github.com/kptdev/porch/controllers/sharding"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
@@ -84,7 +84,7 @@ var _ = Describe("Sharding", Ordered, Label("infra"), func() {
 		repoNames = generateReposCoveringAllShards(numShards, 10*numShards)
 		expectedOwner := map[string]int{}
 		for _, r := range repoNames {
-			expectedOwner[r] = shardOf(sharedNamespace, r, numShards)
+			expectedOwner[r] = sharding.ShardIndex(sharedNamespace, r, numShards)
 			createGiteaRepo(r)
 			registerV1Alpha2Repo(ctx, sharedNamespace, r)
 		}
@@ -168,7 +168,7 @@ var _ = Describe("Sharding", Ordered, Label("infra"), func() {
 	It("clones and upgrades from an upstream repository owned by another shard", func() {
 		By("picking upstream and downstream repositories owned by different shards")
 		upstream, downstream := reposOnDifferentShards(numShards)
-		upShard, downShard := shardOf(sharedNamespace, upstream, numShards), shardOf(sharedNamespace, downstream, numShards)
+		upShard, downShard := sharding.ShardIndex(sharedNamespace, upstream, numShards), sharding.ShardIndex(sharedNamespace, downstream, numShards)
 		Expect(upShard).NotTo(Equal(downShard))
 		GinkgoWriter.Printf("upstream %s -> shard %d, downstream %s -> shard %d\n", upstream, upShard, downstream, downShard)
 		// AfterAll cleans up in order: downstream first, so the webhook allows deleting the upstream
@@ -258,7 +258,7 @@ var _ = Describe("Sharding", Ordered, Label("infra"), func() {
 		By("reporting per-shard distribution")
 		perShard := map[int]int{}
 		for _, r := range tputRepos {
-			perShard[shardOf(sharedNamespace, r, numShards)]++
+			perShard[sharding.ShardIndex(sharedNamespace, r, numShards)]++
 		}
 
 		GinkgoWriter.Printf("\n=== sharding throughput ===\n")
@@ -289,7 +289,7 @@ var _ = Describe("Sharding", Ordered, Label("infra"), func() {
 		waitForReady(ctx, pr)
 
 		By("identifying and deleting the shard pod that owns this repo")
-		targetShard := shardOf(sharedNamespace, repoName, numShards)
+		targetShard := sharding.ShardIndex(sharedNamespace, repoName, numShards)
 		podName := shardPods[targetShard]
 
 		err := kubeClient.CoreV1().Pods("porch-system").Delete(ctx, podName, metav1.DeleteOptions{})
@@ -453,13 +453,6 @@ var _ = Describe("Sharding", Ordered, Label("infra"), func() {
 
 // --- sharding test helpers ---
 
-// shardOf mirrors controllers/sharding.Config.Owns: FNV-1a of "ns/name" mod N.
-func shardOf(namespace, name string, numShards int) int {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(namespace + "/" + name))
-	return int(h.Sum32()) % numShards
-}
-
 // generateReposCoveringAllShards returns at least `min` repo names such that
 // every shard in [0,numShards) is the expected owner of at least one.
 func generateReposCoveringAllShards(numShards, min int) []string {
@@ -469,7 +462,7 @@ func generateReposCoveringAllShards(numShards, min int) []string {
 	for len(names) < min || len(covered) < numShards {
 		name := fmt.Sprintf("shard-e2e-%d", i)
 		names = append(names, name)
-		covered[shardOf(sharedNamespace, name, numShards)] = true
+		covered[sharding.ShardIndex(sharedNamespace, name, numShards)] = true
 		i++
 		if i > 1000 { // safety
 			break
@@ -482,10 +475,10 @@ func generateReposCoveringAllShards(numShards, min int) []string {
 // differ.
 func reposOnDifferentShards(numShards int) (upstream, downstream string) {
 	upstream = "shard-xup"
-	upShard := shardOf(sharedNamespace, upstream, numShards)
+	upShard := sharding.ShardIndex(sharedNamespace, upstream, numShards)
 	for i := 0; i < 1000; i++ {
 		name := fmt.Sprintf("shard-xdown-%d", i)
-		if shardOf(sharedNamespace, name, numShards) != upShard {
+		if sharding.ShardIndex(sharedNamespace, name, numShards) != upShard {
 			return upstream, name
 		}
 	}
