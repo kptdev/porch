@@ -276,7 +276,7 @@ func (r *packageRevisionResources) Get(ctx context.Context, pkgRevK8sName string
 		if apierrors.IsNotFound(err) {
 			return nil, apierrors.NewNotFound(porchapi.PackageRevisionResourcesGVR.GroupResource(), repositoryID.Name)
 		}
-		return nil, apierrors.NewInternalError(fmt.Errorf("error getting repository %v: %w", repositoryID, err))
+		return nil, WrapIfNotApiError(fmt.Errorf("error getting repository %v: %w", repositoryID, err))
 	}
 
 	// Dispatch based on repository version
@@ -300,7 +300,7 @@ func (r *packageRevisionResources) getV1Alpha2(ctx context.Context, namespace, n
 	resources, err := r.store.GetResources(ctx, prKey)
 	if err != nil {
 		klog.Errorf("[API] Get operation failed for v1alpha2 PackageRevisionResources %s: PRRStore lookup failed: %v", name, err)
-		return nil, apierrors.NewInternalError(fmt.Errorf("get resources from PRRStore: %w", err))
+		return nil, WrapIfNotApiError(fmt.Errorf("get resources from PRRStore: %w", err))
 	}
 
 	if len(resources) == 0 {
@@ -418,7 +418,7 @@ func (r *packageRevisionResources) Update(ctx context.Context, pkgRevK8sName str
 	// Determine repository type to dispatch to appropriate update path
 	prKey, err := key.PkgRevK8sName2Key(namespace, parsedName)
 	if err != nil {
-		return nil, false, err
+		return nil, false, apierrors.NewBadRequest(err.Error())
 	}
 
 	var repositoryObj v1alpha1.Repository
@@ -427,7 +427,7 @@ func (r *packageRevisionResources) Update(ctx context.Context, pkgRevK8sName str
 		if apierrors.IsNotFound(err) {
 			return nil, false, apierrors.NewNotFound(porchapi.PackageRevisionResourcesGVR.GroupResource(), repositoryID.Name)
 		}
-		return nil, false, apierrors.NewInternalError(fmt.Errorf("error getting repository %v: %w", repositoryID, err))
+		return nil, false, WrapIfNotApiError(fmt.Errorf("error getting repository %v: %w", repositoryID, err))
 	}
 
 	// Dispatch based on repository version
@@ -455,7 +455,7 @@ func (r *packageRevisionResources) updateV1Alpha2(ctx context.Context, namespace
 		if apierrors.IsNotFound(err) {
 			return nil, false, apierrors.NewNotFound(porchapi.PackageRevisionResourcesGVR.GroupResource(), name)
 		}
-		return nil, false, apierrors.NewInternalError(fmt.Errorf("get PackageRevision %s: %w", name, err))
+		return nil, false, WrapIfNotApiError(fmt.Errorf("get PackageRevision %s: %w", name, err))
 	}
 	if porchv1alpha2.LifecycleIsPublished(pr.Spec.Lifecycle) {
 		return nil, false, apierrors.NewForbidden(
@@ -467,7 +467,7 @@ func (r *packageRevisionResources) updateV1Alpha2(ctx context.Context, namespace
 	oldResources, err := r.store.GetResources(ctx, prKey)
 	if err != nil {
 		klog.Errorf("[API] Update operation failed for v1alpha2 PackageRevisionResources %s: PRRStore lookup failed: %v", name, err)
-		return nil, false, apierrors.NewInternalError(fmt.Errorf("get resources from PRRStore: %w", err))
+		return nil, false, WrapIfNotApiError(fmt.Errorf("get resources from PRRStore: %w", err))
 	}
 
 	// Build old object for update
@@ -522,7 +522,7 @@ func (r *packageRevisionResources) updateV1Alpha2(ctx context.Context, namespace
 	// Write to PRRStore
 	newVersion, err := r.store.WriteResources(ctx, prKey, resources)
 	if err != nil {
-		return nil, false, apierrors.NewInternalError(fmt.Errorf("write PRR to cache: %w", err))
+		return nil, false, WrapIfNotApiError(fmt.Errorf("write PRR to cache: %w", err))
 	}
 
 	// Patch PackageRevision CRD to trigger async rendering
@@ -629,7 +629,7 @@ func (r *packageRevisionResources) updateV1Alpha1(ctx context.Context, namespace
 	// Build result using the original submitted files for filtering
 	created, err := r.makeResult(ctx, rev, oldApiPkgRevResources.Spec.Resources, submittedFiles, resourceSelector)
 	if err != nil {
-		return nil, false, apierrors.NewInternalError(err)
+		return nil, false, WrapIfNotApiError(err)
 	}
 	if renderStatus != nil {
 		created.Status.RenderStatus = *renderStatus
@@ -667,12 +667,12 @@ func (r *packageRevisionResources) getRepoPkgRevForResources(ctx context.Context
 
 	namespace, namespaced := genericapirequest.NamespaceFrom(ctx)
 	if !namespaced {
-		return nil, fmt.Errorf("namespace must be specified")
+		return nil, apierrors.NewBadRequest("namespace must be specified")
 	}
 
 	prKey, err := key.PkgRevK8sName2Key(namespace, pkgRevK8sName)
 	if err != nil {
-		return nil, err
+		return nil, apierrors.NewBadRequest(err.Error())
 	}
 
 	repositoryObj, err := r.getRepositoryObj(ctx, types.NamespacedName{
