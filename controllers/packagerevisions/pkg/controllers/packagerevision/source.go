@@ -23,26 +23,71 @@ import (
 	"github.com/kptdev/kpt/pkg/printer/fake"
 	"github.com/kptdev/porch/api/porch/key"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
+	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
+	pkgerrors "github.com/pkg/errors"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/kustomize/kyaml/filesys"
 )
 
-// applySource executes the package creation source and returns the resulting resources.
-// Returns nil, nil if no source needs to be applied (package already created).
-func (r *PackageRevisionReconciler) applySource(ctx context.Context, pr *porchv1alpha2.PackageRevision) (map[string]string, error) {
-	_, action := r.selectPackageSourceAction(pr)
+// reconcileSource handles one-time package creation from spec.source.
+func (r *PackageRevisionReconciler) reconcileSource(ctx context.Context, pr *porchv1alpha2.PackageRevision, repoKey key.RepositoryKey) (*ctrl.Result, error) {
+	var err error
+	sourceOperationType, action := r.selectPackageSourceAction(pr)
+
+	// Skip if already created or no source to apply.
+	if sourceOperationType == "no-op" {
+		return nil, nil
+	}
+	// A source with no fields set has no action; it fails below without telemetry.
+	if action != nil {
+		defer measureCreateSourceOperation(ctx, pr, sourceOperationType)(&err)
+	}
+
+	// Reject source on non-migrated repos before any work; backstops the webhook.
+	err = r.verifyRepoMigrated(ctx, repoKey)
+	if err != nil {
+		return nil, r.setFailedConditionsAndLog(ctx, pr, "", err)
+	}
+
 	if action == nil {
-		return nil, fmt.Errorf("source has no fields set")
+		err = fmt.Errorf("source has no fields set")
+		return r.requeueOrFailOperation(ctx, pr, sourceOperationType, err)
 	}
 
 	resources, err := action(ctx, pr)
-	return resources, err
+	if err != nil {
+		return r.requeueOrFailOperation(ctx, pr, sourceOperationType, err)
+	}
+
+	log := log.FromContext(ctx)
+	log.Info("applying operation", "type", sourceOperationType, "name", pr.Name)
+
+	// TODO: CreateNewDraft always receives lifecycle=Draft — consider removing the lifecycle parameter from the interface.
+	draft, err := r.ContentAccess.CreateNewDraft(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName, string(porchv1alpha2.PackageRevisionLifecycleDraft))
+	if err != nil {
+		return nil, r.setFailedConditionsAndLog(ctx, pr, sourceOperationType, pkgerrors.Wrapf(err, "create draft"))
+	}
+
+	// having separate lines for assign & return ensures err is available to the deferred telemetry call above
+	result, err := r.finalizeDraftAndUpdateStatus(ctx, pr, repoKey, draft, resources, sourceOperationType, "")
+
+	return result, err
 }
 
-type prResourceOperation func(context.Context, *porchv1alpha2.PackageRevision) (map[string]string, error)
-
-var noOp = func(context.Context, *porchv1alpha2.PackageRevision) (map[string]string, error) { return nil, nil }
+// verifyRepoMigrated errors if the target repo lacks the v1alpha2-migration annotation.
+func (r *PackageRevisionReconciler) verifyRepoMigrated(ctx context.Context, repoKey key.RepositoryKey) error {
+	var repo configapi.Repository
+	if err := r.Get(ctx, types.NamespacedName{Namespace: repoKey.Namespace, Name: repoKey.Name}, &repo); err != nil {
+		return fmt.Errorf("get repository %s/%s: %w", repoKey.Namespace, repoKey.Name, err)
+	}
+	if repo.Annotations[configapi.AnnotationKeyV1Alpha2Migration] != configapi.AnnotationValueMigrationEnabled {
+		return fmt.Errorf("repository %s/%s not enabled for v1alpha2", repoKey.Namespace, repoKey.Name)
+	}
+	return nil
+}
 
 func (r *PackageRevisionReconciler) selectPackageSourceAction(pr *porchv1alpha2.PackageRevision) (string, prResourceOperation) {
 	if pr.Status.CreationSource != "" {
