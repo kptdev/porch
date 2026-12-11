@@ -81,10 +81,12 @@ kubectl get repositories --all-namespaces \
   --field-selector spec.git.repo=https://github.com/example/blueprints.git,spec.git.branch=main
 ```
 
-The URL must match `spec.git.repo` exactly. These two fields are the only `spec` fields that can be selected; any other, such as `spec.git.directory`, fails with `field label not supported`. The same lookup is how the admission webhook detects conflicting repositories. See [Lookups and Field Selectors]({{% relref "/docs/6_configuration_and_deployments/configurations/components/porch-webhooks/validation-rules.md#lookups-and-field-selectors" %}}).
+- The URL must match `spec.git.repo` exactly.
+- Only `spec.git.repo` and `spec.git.branch` can be selected. Any other `spec` field, such as `spec.git.directory`, fails with `field label not supported`.
+- The admission webhook uses the same lookup to detect conflicting repositories. See [Lookups and Field Selectors]({{% relref "/docs/6_configuration_and_deployments/configurations/components/porch-webhooks/validation-rules.md#lookups-and-field-selectors" %}}).
 
 {{% alert title="Note" color="primary" %}}
-The field selectors only work if the installed Repository CRD declares them. If `kubectl` reports `field label not supported: spec.git.repo`, apply the Repository CRD that ships with your Porch version, or list all repositories and filter the output instead.
+If `kubectl` reports `field label not supported: spec.git.repo`, the installed Repository CRD does not declare the selectors. Apply the Repository CRD that ships with your Porch version, or list all repositories and filter the output instead.
 {{% /alert %}}
 
 ---

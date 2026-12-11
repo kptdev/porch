@@ -85,7 +85,14 @@ There is no special coordination between the PV controllers and the PR Controlle
 
 **Garbage Collection (GC)**: Each PackageRevision has an ownerReference to its Repository CRD. When a Repository is deleted, Kubernetes [garbage collection](https://kubernetes.io/docs/concepts/architecture/garbage-collection/) cascades deletion to all owned PackageRevisions. The PR Controller detects this scenario (owner repo gone) and allows deletion of Published packages that would normally be blocked by the finalizer.
 
-**Field Selectors**: The controller registers field indexes on the PackageRevision CRD for efficient server-side filtering. This enables queries like "list all published packages in repository X" without client-side filtering. The indexes cover `spec.repository`, `spec.packageName`, `spec.workspaceName`, `spec.lifecycle`, and `status.revision`. Two further indexes exist for the validating webhook and are not queryable with kubectl: an upstream-name index, which the deletion guard uses to find PackageRevisions that reference a package as their upstream, and a workspace-key index (repository, package and workspace together), which the workspace uniqueness check on create uses to fetch only the matching candidates instead of listing every PackageRevision in the namespace. See [Webhook Validation Rules]({{% relref "/docs/6_configuration_and_deployments/configurations/components/porch-webhooks/validation-rules.md#lookups-and-field-selectors" %}}).
+**Field Selectors**: The controller registers field indexes on the PackageRevision CRD for efficient server-side filtering. This enables queries like "list all published packages in repository X" without client-side filtering. The indexes cover `spec.repository`, `spec.packageName`, `spec.workspaceName`, `spec.lifecycle`, and `status.revision`.
+
+Two further indexes serve the validating webhook. They are not queryable with kubectl:
+
+- **Upstream name**: used by the deletion guard to find PackageRevisions that reference a package as their upstream.
+- **Workspace key** (repository, package and workspace together): used by the workspace uniqueness check on create to fetch only the matching candidates instead of listing the namespace.
+
+See [Webhook Validation Rules]({{% relref "/docs/6_configuration_and_deployments/configurations/components/porch-webhooks/validation-rules.md#lookups-and-field-selectors" %}}).
 
 **Predicates**: The controller uses two event filters to avoid unnecessary reconciles. `GenerationChangedPredicate` skips reconciles when only metadata (labels, annotations other than render-request) changes. A custom `renderRequestChanged` predicate fires specifically when the render-request annotation changes, ensuring content pushes trigger rendering even though they do not bump generation.
 

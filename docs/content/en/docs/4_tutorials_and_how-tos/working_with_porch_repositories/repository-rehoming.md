@@ -56,22 +56,6 @@ Porch keeps one local clone per Git URL. All Repository resources that use that 
 clone and one lock, across namespaces. Repositories on different URLs have separate clones
 and locks. Porch has no record that two URLs are the same repository.
 
-The clone lives under the `git` directory inside the cache directory
-(`--cache-directory` on porch-server, `--repositories.cache-directory` on porch-controllers).
-Its name is the URL with `/` and `:` replaced by `-`, followed by `-` and the first 16 hex
-characters of the SHA-256 of the exact URL. For example,
-`https://github.com/example-org/blueprints.git` is cloned into
-`https---github.com-example-org-blueprints.git-b5e9ee0654e2ce7d`. The hash keeps URLs that
-only look alike (`.../a/b.git` and `.../a-b.git`) in separate directories. Porch removes the
-directory when the last Repository using that URL is closed.
-
-{{% alert title="Note" color="primary" %}}
-Older Porch versions named the directory without the hash. After an upgrade, Porch does not
-reuse those directories and clones each repository again on its next sync. The old directories
-are not removed automatically; if the cache directory is on a persistent volume, you can delete
-them to free the space.
-{{% /alert %}}
-
 This has a consequence for rehoming. Suppose two Repository resources, `A` and `B`, both point at
 URL `U1`. If only `A` moves to `U2`:
 
@@ -85,6 +69,27 @@ together, during the same maintenance window.
 
 Rehoming several different old URLs in the same window is fine. Each group of repositories
 sharing one old URL must move together to a single new URL.
+
+## Where the local clone is stored
+
+Each Git URL is cloned into its own directory under `git/` in the cache directory (`--cache-directory` on porch-server, `--repositories.cache-directory` on porch-controllers).
+
+The directory name is built from the exact URL:
+
+- the URL with `/` and `:` replaced by `-`, then
+- `-` and the first 16 hex characters of the SHA-256 of the URL.
+
+For example, `https://github.com/example-org/blueprints.git` is cloned into:
+
+```text
+https---github.com-example-org-blueprints.git-b5e9ee0654e2ce7d
+```
+
+The hash keeps URLs that only look alike (`.../a/b.git` and `.../a-b.git`) in separate directories. Porch removes a directory when the last Repository using that URL is closed.
+
+{{% alert title="Note" color="primary" %}}
+Older Porch versions named the directory without the hash. After an upgrade, Porch does not reuse those directories and clones each repository again on its next sync. The old directories are not removed automatically, so delete them to free the space if the cache directory is on a persistent volume.
+{{% /alert %}}
 
 ## Maintenance window
 
