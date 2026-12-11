@@ -25,6 +25,7 @@ import (
 
 	"github.com/kptdev/porch/api/porch/v1alpha2"
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
+	apiutil "github.com/kptdev/porch/api/util"
 	configtypes "github.com/kptdev/porch/config/types"
 	"github.com/kptdev/porch/pkg/lifecycle"
 	admissionv1 "k8s.io/api/admission/v1"
@@ -70,6 +71,12 @@ func (v *PackageRevisionValidator) ValidateCreate(ctx context.Context, obj *v1al
 		return nil, fmt.Errorf("subpackage operations are not allowed at creation")
 	}
 
+	// Package and workspace names end up in the object name (repository.package.workspace),
+	// the database key and the Git refs, so they must follow the same rules as v1alpha1.
+	if err := validatePackageAndWorkspaceNames(obj); err != nil {
+		return nil, fmt.Errorf("name validation failed: %w", err)
+	}
+
 	// Distinguish between repo-discovered and user-created packages
 	isRepoDiscovered := obj.Spec.Source == nil
 
@@ -112,6 +119,21 @@ func (v *PackageRevisionValidator) ValidateCreate(ctx context.Context, obj *v1al
 	}
 
 	return nil, nil
+}
+
+// validatePackageAndWorkspaceNames applies the v1alpha1 create rules (strategy.go) to a v1alpha2
+// PackageRevision: the workspace name must be an RFC 1123 label (lowercase alphanumerics and '-',
+// at most 63 characters, no dots), and the package name a path of such labels.
+// A dot in either part makes the repository.package.workspace object name ambiguous,
+// and the repository migration already skips workspace names that fail this rule.
+func validatePackageAndWorkspaceNames(obj *v1alpha2.PackageRevision) error {
+	if err := apiutil.ValidateDirectoryName(obj.Spec.PackageName, true); err != nil {
+		return fmt.Errorf("spec.packageName %q is invalid: %w", obj.Spec.PackageName, err)
+	}
+	if err := apiutil.ValidateK8SName(obj.Spec.WorkspaceName); err != nil {
+		return fmt.Errorf("spec.workspaceName %q is invalid: %w", obj.Spec.WorkspaceName, err)
+	}
+	return nil
 }
 
 // ValidateUpdate validates updates to a PackageRevision made by an unidentified
