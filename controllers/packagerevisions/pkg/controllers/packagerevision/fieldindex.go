@@ -68,6 +68,16 @@ func setupFieldIndexes(indexer client.FieldIndexer) error {
 		return fmt.Errorf("failed to index field %s: %w", webhooks.UpstreamNameIndex, err)
 	}
 
+	// Composite index for the workspace uniqueness check on create, so it does not
+	// list every PackageRevision in the namespace.
+	if err := indexer.IndexField(ctx, &porchv1alpha2.PackageRevision{}, webhooks.WorkspaceKeyIndex,
+		func(obj client.Object) []string {
+			pr := obj.(*porchv1alpha2.PackageRevision)
+			return []string{webhooks.WorkspaceKey(pr.Spec.RepositoryName, pr.Spec.PackageName, pr.Spec.WorkspaceName)}
+		}); err != nil {
+		return fmt.Errorf("failed to index field %s: %w", webhooks.WorkspaceKeyIndex, err)
+	}
+
 	return nil
 }
 

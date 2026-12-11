@@ -27,7 +27,8 @@ import (
 
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
-	"github.com/kptdev/porch/pkg/cache/contentcache"
+	configtypes "github.com/kptdev/porch/config/types"
+	"github.com/kptdev/porch/pkg/content"
 	"github.com/kptdev/porch/pkg/repository"
 	mockclient "github.com/kptdev/porch/test/mockery/mocks/external/sigs.k8s.io/controller-runtime/pkg/client"
 	mockcachetypes "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/cache/types"
@@ -86,7 +87,7 @@ func sourceStepCases() map[string]sourceStepCase {
 
 // runSourceStep reconciles the source step of a draft built from tc against
 // cache, and returns the Ready condition it patched and the result.
-func runSourceStep(t *testing.T, cache repository.ContentCache, tc sourceStepCase) (metav1.Condition, *ctrl.Result) {
+func runSourceStep(t *testing.T, cache repository.PackageContentAccess, tc sourceStepCase) (metav1.Condition, *ctrl.Result) {
 	t.Helper()
 	upstreams := map[string]porchv1alpha2.PackageRevision{}
 	for _, name := range []string{"upstream.v1", "upstream.v2", "current.v1"} {
@@ -129,7 +130,7 @@ func runSourceStep(t *testing.T, cache repository.ContentCache, tc sourceStepCas
 		}).Return(nil)
 	mockClient.EXPECT().Status().Return(mockStatusWriter)
 
-	r := &PackageRevisionReconciler{Client: mockClient, ContentCache: cache, TransientErrorRetryDeadline: defaultTransientErrorRetryDeadline}
+	r := &PackageRevisionReconciler{Client: mockClient, ContentAccess: cache, Cfg: configtypes.PackageRevisionController{TransientErrorRetryDeadline: defaultTransientErrorRetryDeadline}}
 	reconcile := tc.reconcile
 	if reconcile == nil {
 		reconcile = (*PackageRevisionReconciler).sourceStep
@@ -147,7 +148,7 @@ func TestSourceRequeuesWhileCacheMissesRepository(t *testing.T) {
 			cache := mockcachetypes.NewMockCache(t)
 			cache.EXPECT().GetRepositories().Return(nil)
 
-			ready, result := runSourceStep(t, contentcache.NewContentCache(cache), tc)
+			ready, result := runSourceStep(t, content.NewAccessor(cache, nil), tc)
 
 			assert.Contains(t, ready.Message, "not found")
 			assert.Equal(t, transientRetryReasonInternal, ready.Reason, "a repository missing from the cache must stay in transient retry")
@@ -170,7 +171,7 @@ func TestSourceFailsWhenCacheMissesPackage(t *testing.T) {
 			})
 			cache.EXPECT().GetRepository(mock.Anything).Return(repo)
 
-			ready, result := runSourceStep(t, contentcache.NewContentCache(cache), tc)
+			ready, result := runSourceStep(t, content.NewAccessor(cache, nil), tc)
 
 			assert.Contains(t, ready.Message, "not found")
 			assert.Equal(t, porchv1alpha2.ReasonFailed, ready.Reason, "a package missing from a cached repository must fail")
@@ -203,7 +204,7 @@ func (r *PackageRevisionReconciler) subpackageStep(ctx context.Context, pr *porc
 type finalizeHarness struct {
 	pr            *porchv1alpha2.PackageRevision
 	client        *mockclient.MockClient
-	cache         *mockrepository.MockContentCache
+	cache         *mockrepository.MockPackageContentAccess
 	draft         *fakeDraftSlim
 	readyPatches  []porchv1alpha2.PackageRevisionStatus
 	renderPatches []porchv1alpha2.PackageRevisionStatus
@@ -221,7 +222,7 @@ func newFinalizeHarness(t *testing.T) *finalizeHarness {
 			},
 		},
 		client:        mockclient.NewMockClient(t),
-		cache:         mockrepository.NewMockContentCache(t),
+		cache:         mockrepository.NewMockPackageContentAccess(t),
 		draft:         &fakeDraftSlim{},
 		markerVisible: true,
 	}
@@ -252,7 +253,7 @@ func newFinalizeHarness(t *testing.T) *finalizeHarness {
 }
 
 func (h *finalizeHarness) run(t *testing.T, creationSource, hash string) (*ctrl.Result, error) {
-	r := newTestReconciler(h.client, h.cache)
+	r := newTestReconciler(t, h.client, h.cache)
 	return r.finalizeDraftAndUpdateStatus(t.Context(), h.pr, testRepoKey, h.draft,
 		map[string]string{"Kptfile": "kf"}, creationSource, hash)
 }
@@ -382,7 +383,7 @@ func TestFinalizeDraftMarkerNotConfirmed(t *testing.T) {
 			wantRequeue: true, wantReason: transientRetryReasonInternal,
 		},
 		"past the deadline fails": {
-			streakStart: time.Now().Add(-2 * defaultTransientErrorRetryDeadline),
+			streakStart: time.Now().Add(-2 * defaultTransientErrorRetryDeadline.Duration),
 			wantReason:  porchv1alpha2.ReasonFailed, wantErrorMsg: "completion status not confirmed",
 		},
 	}

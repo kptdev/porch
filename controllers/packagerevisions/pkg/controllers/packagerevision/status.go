@@ -24,6 +24,7 @@ import (
 
 	kptfilev1 "github.com/kptdev/kpt/api/kptfile/v1"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
+	configtypes "github.com/kptdev/porch/config/types"
 	"github.com/kptdev/porch/pkg/repository"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -31,10 +32,11 @@ import (
 )
 
 const (
-	fieldManagerPRController        = "packagerev-controller"
-	fieldManagerPRControllerRender  = "packagerev-controller-render"
-	fieldManagerPRControllerKptfile = "packagerev-controller-kptfile"
-	fieldManagerPRControllerLabels  = "packagerev-controller-labels"
+	fieldManagerPRController             = "packagerev-controller"
+	fieldManagerPRControllerRender       = "packagerev-controller-render"
+	fieldManagerPRControllerKptfile      = "packagerev-controller-kptfile"
+	fieldManagerPRControllerLabels       = "packagerev-controller-labels"
+	fieldManagerPRControllerMetadataSync = "packagerev-controller-metadata-sync"
 
 	// Prefix for mirrored Kptfile labels in object metadata.labels.
 	// Enables field selectors via label queries: -l porch.kpt.dev/kptfile-label__key=value
@@ -96,7 +98,7 @@ func (r *PackageRevisionReconciler) updateStatusWithRetry(
 	}
 }
 
-// updateStatus applies the PR-controller-owned status fields via SSA.
+// updateStatus applies the PR-controller-owned status fields via SSA, logging any failure.
 // When content is non-nil and represents a published package, publish metadata
 // (revision, publishedBy, publishedAt) is included in the apply.
 func (r *PackageRevisionReconciler) updateStatus(
@@ -106,6 +108,20 @@ func (r *PackageRevisionReconciler) updateStatus(
 	creationSource string,
 	lastSubpackageOperationHash string,
 	conditions ...metav1.Condition) {
+
+	if err := r.tryUpdateStatus(ctx, pr, content, creationSource, lastSubpackageOperationHash, conditions...); err != nil {
+		log.FromContext(ctx).Error(err, "failed to apply status")
+	}
+}
+
+// tryUpdateStatus is updateStatus returning the apply error, for callers that must retry a failed write.
+func (r *PackageRevisionReconciler) tryUpdateStatus(
+	ctx context.Context,
+	pr *porchv1alpha2.PackageRevision,
+	content repository.PackageContent,
+	creationSource string,
+	lastSubpackageOperationHash string,
+	conditions ...metav1.Condition) error {
 
 	if creationSource == "" {
 		creationSource = pr.Status.CreationSource
@@ -117,7 +133,7 @@ func (r *PackageRevisionReconciler) updateStatus(
 
 	status := porchv1alpha2.PackageRevisionStatus{
 		ObservedGeneration:          pr.Generation,
-		Conditions:                  conditions,
+		Conditions:                  keepTransitionTimes(pr.Status.Conditions, conditions),
 		CreationSource:              creationSource,
 		LastSubpackageOperationHash: lastSubpackageOperationHash,
 	}
@@ -148,6 +164,8 @@ func (r *PackageRevisionReconciler) updateStatus(
 		if _, upstreamLock, err := content.GetUpstreamLock(ctx); err == nil {
 			status.UpstreamLock = porchv1alpha2.KptLocatorToLocator(upstreamLock)
 		}
+		// Content reads come from PRRStore via the facade, so the size reflects
+		// the latest pushed/rendered resources.
 		if resources, err := content.GetResourceContents(ctx); err == nil {
 			status.ResourcesSizeBytes = repository.CalculateResourcesSize(resources)
 		}
@@ -165,9 +183,9 @@ func (r *PackageRevisionReconciler) updateStatus(
 		Status: status,
 	}
 
-	if err := r.Status().Patch(ctx, applyObj, client.Apply, client.FieldOwner(fieldManagerPRController), client.ForceOwnership); err != nil {
-		log.FromContext(ctx).Error(err, "failed to apply status")
-	}
+	// Ready is not merged back into pr: transient-retry paths read the streak start from the
+	// reconcile's starting Ready condition (pendingSince) after writing an intermediate Ready.
+	return r.Status().Patch(ctx, applyObj, client.Apply, client.FieldOwner(fieldManagerPRController), client.ForceOwnership)
 }
 
 // updateRenderStatus patches render tracking fields and Rendered condition via SSA.
@@ -179,7 +197,7 @@ func (r *PackageRevisionReconciler) updateRenderStatus(ctx context.Context, pr *
 	status := porchv1alpha2.PackageRevisionStatus{
 		RenderingPrrResourceVersion: renderingVersion,
 		ObservedPrrResourceVersion:  observedVersion,
-		Conditions:                  conditions,
+		Conditions:                  keepTransitionTimes(pr.Status.Conditions, conditions),
 	}
 
 	if observedVersion == "" {
@@ -198,31 +216,29 @@ func (r *PackageRevisionReconciler) updateRenderStatus(ctx context.Context, pr *
 		Status: status,
 	}
 
+	// Cloned before the patch: decoding the response into applyObj may reuse the slice.
+	applied := slices.Clone(status.Conditions)
 	if err := r.Status().Patch(ctx, applyObj, client.Apply, client.FieldOwner(fieldManagerPRControllerRender), client.ForceOwnership); err != nil {
 		log.FromContext(ctx).Error(err, "failed to update render status")
 		return err
 	}
+	mergeConditions(pr, applied)
 	return nil
 }
 
 // refreshRenderedGeneration bumps the Rendered condition's observedGeneration
 // when no render is needed but the condition is stale (e.g. after lifecycle patch).
 // It preserves all other condition fields (reason, message, lastTransitionTime)
-// to avoid misleading status churn.
-func (r *PackageRevisionReconciler) refreshRenderedGeneration(ctx context.Context, pr *porchv1alpha2.PackageRevision) {
+// to avoid misleading status churn. Returns the apply error; most callers treat it as best-effort.
+func (r *PackageRevisionReconciler) refreshRenderedGeneration(ctx context.Context, pr *porchv1alpha2.PackageRevision) error {
 	for _, c := range pr.Status.Conditions {
 		if c.Type == porchv1alpha2.ConditionRendered && c.Status == metav1.ConditionTrue && c.ObservedGeneration < pr.Generation {
 			// Only bump observedGeneration — preserve existing reason, message, and transition time.
 			c.ObservedGeneration = pr.Generation
-			// Best-effort: this only refreshes a stale observedGeneration on an
-			// already-True condition. A failure is harmless (the next reconcile retries)
-			// and must not block the no-render-needed path.
-			_ = r.updateRenderStatus(ctx, pr, pr.Status.RenderingPrrResourceVersion, "",
-				c,
-			)
-			return
+			return r.updateRenderStatus(ctx, pr, pr.Status.RenderingPrrResourceVersion, "", c)
 		}
 	}
+	return nil
 }
 
 // setFailedConditionsAndLog logs the error and sets Ready=False and Rendered=False.
@@ -252,6 +268,38 @@ func (r *PackageRevisionReconciler) setRenderFailed(ctx context.Context, pr *por
 	r.updateStatus(ctx, pr, nil, "", "",
 		readyCondition(pr.Generation, metav1.ConditionFalse, porchv1alpha2.ReasonRenderFailed, "render failed"),
 	)
+}
+
+// keepTransitionTimes keeps the existing LastTransitionTime for conditions whose status and reason are unchanged.
+// A fresh timestamp on an unchanged condition makes every status apply an etcd write.
+func keepTransitionTimes(existing, conditions []metav1.Condition) []metav1.Condition {
+	if len(conditions) == 0 || len(existing) == 0 {
+		return conditions
+	}
+	out := make([]metav1.Condition, len(conditions))
+	for i, c := range conditions {
+		out[i] = c
+		for _, e := range existing {
+			if e.Type == c.Type && e.Status == c.Status && e.Reason == c.Reason {
+				out[i].LastTransitionTime = e.LastTransitionTime
+				break
+			}
+		}
+	}
+	return out
+}
+
+// mergeConditions records successfully applied render conditions on pr by type, keeping other conditions,
+// so a terminal Rendered write after the "rendering" marker compares against the marker, not the pre-render state.
+func mergeConditions(pr *porchv1alpha2.PackageRevision, applied []metav1.Condition) {
+	for _, c := range applied {
+		i := slices.IndexFunc(pr.Status.Conditions, func(e metav1.Condition) bool { return e.Type == c.Type })
+		if i >= 0 {
+			pr.Status.Conditions[i] = c
+		} else {
+			pr.Status.Conditions = append(pr.Status.Conditions, c)
+		}
+	}
 }
 
 func readyCondition(generation int64, status metav1.ConditionStatus, reason, message string) metav1.Condition {
@@ -311,12 +359,12 @@ func pendingSince(pr *porchv1alpha2.PackageRevision) time.Time {
 // the transient-retry state (reason transientRetryReasonInternal) for at least
 // the given deadline. Used to escalate a transient retry streak to a terminal
 // failure instead of requeuing forever.
-func pendingExpired(pr *porchv1alpha2.PackageRevision, deadline time.Duration) bool {
+func pendingExpired(pr *porchv1alpha2.PackageRevision, deadline configtypes.Duration) bool {
 	since := pendingSince(pr)
 	if since.IsZero() {
 		return false
 	}
-	return time.Since(since) >= deadline
+	return time.Since(since) >= deadline.Duration
 }
 
 // updateKptfileFields updates the CRD with Kptfile-derived fields after render.
@@ -349,8 +397,13 @@ func (r *PackageRevisionReconciler) updateKptfileFields(ctx context.Context, pr 
 		hasSpecFields = true
 	}
 
+	var specErr error
 	if hasSpecFields {
-		r.applySpec(ctx, pr, spec)
+		specErr = r.applySpec(ctx, pr, spec)
+	}
+	// Record the copy so the CRD → Kptfile sync doesn't treat it as a user edit.
+	if meta != nil && specErr == nil {
+		r.recordSyncedPackageMetadata(ctx, pr, storedPackageMetadata(meta))
 	}
 
 	// Mirror Kptfile labels into object metadata.labels for field selector queries.
@@ -373,17 +426,17 @@ func (r *PackageRevisionReconciler) updateKptfileFields(ctx context.Context, pr 
 	}
 }
 
-func (r *PackageRevisionReconciler) applySpec(ctx context.Context, pr *porchv1alpha2.PackageRevision, spec porchv1alpha2.PackageRevisionSpec) {
-	log := log.FromContext(ctx)
-
+func (r *PackageRevisionReconciler) applySpec(ctx context.Context, pr *porchv1alpha2.PackageRevision, spec porchv1alpha2.PackageRevisionSpec) error {
 	obj := &porchv1alpha2.PackageRevision{
 		TypeMeta:   metav1.TypeMeta{Kind: "PackageRevision", APIVersion: porchv1alpha2.SchemeGroupVersion.Identifier()},
 		ObjectMeta: metav1.ObjectMeta{Name: pr.Name, Namespace: pr.Namespace},
 		Spec:       spec,
 	}
 	if err := r.Patch(ctx, obj, client.Apply, client.FieldOwner(fieldManagerPRControllerKptfile), client.ForceOwnership); err != nil {
-		log.Error(err, "failed to apply spec fields")
+		log.FromContext(ctx).Error(err, "failed to apply spec fields")
+		return err
 	}
+	return nil
 }
 
 func (r *PackageRevisionReconciler) applyStatus(ctx context.Context, pr *porchv1alpha2.PackageRevision, status porchv1alpha2.PackageRevisionStatus) {
@@ -575,4 +628,17 @@ func isValidLabelValueChars(value string) bool {
 // isAlphanumeric checks if a byte is alphanumeric (0-9, a-z, A-Z).
 func isAlphanumeric(ch byte) bool {
 	return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+}
+
+// storedPackageMetadata returns pm as the API server stores it after a typed patch:
+// omitempty drops empty maps, so they read back as nil.
+func storedPackageMetadata(pm *porchv1alpha2.PackageMetadata) *porchv1alpha2.PackageMetadata {
+	out := &porchv1alpha2.PackageMetadata{Labels: pm.Labels, Annotations: pm.Annotations}
+	if len(out.Labels) == 0 {
+		out.Labels = nil
+	}
+	if len(out.Annotations) == 0 {
+		out.Annotations = nil
+	}
+	return out
 }

@@ -46,13 +46,14 @@ const (
 // TODO: When the system is fully async (PR controller active), introduce a
 // degraded condition on the Repository CR (e.g. PackageRevisionSyncComplete=False)
 // to surface partial sync failures to users without marking the repo as unhealthy.
-func (r *RepositoryReconciler) syncPackageRevisions(ctx context.Context, repo *configapi.Repository, pkgRevs []repository.PackageRevision) error {
+func (r *RepositoryReconciler) syncPackageRevisions(ctx context.Context, repo *configapi.Repository, pkgRevs []repository.PackageRevision,
+	v1Meta map[string]metav1.ObjectMeta) error {
 	existingByName, err := r.listExistingPackageRevisions(ctx, repo)
 	if err != nil {
 		return err
 	}
 
-	desiredNames := r.applyDesiredPackageRevisions(ctx, repo, pkgRevs, existingByName)
+	desiredNames := r.applyDesiredPackageRevisions(ctx, repo, pkgRevs, existingByName, v1Meta)
 	r.deleteStalePackageRevisions(ctx, existingByName, desiredNames)
 
 	return nil
@@ -73,7 +74,8 @@ func (r *RepositoryReconciler) listExistingPackageRevisions(ctx context.Context,
 	return result, nil
 }
 
-func (r *RepositoryReconciler) applyDesiredPackageRevisions(ctx context.Context, repo *configapi.Repository, pkgRevs []repository.PackageRevision, existingByName map[string]*porchv1alpha2.PackageRevision) map[string]bool {
+func (r *RepositoryReconciler) applyDesiredPackageRevisions(ctx context.Context, repo *configapi.Repository, pkgRevs []repository.PackageRevision,
+	existingByName map[string]*porchv1alpha2.PackageRevision, v1Meta map[string]metav1.ObjectMeta) map[string]bool {
 	log := log.FromContext(ctx)
 	desiredNames := make(map[string]bool, len(pkgRevs))
 	latestByName := computeLatestRevisions(ctx, pkgRevs)
@@ -99,6 +101,10 @@ func (r *RepositoryReconciler) applyDesiredPackageRevisions(ctx context.Context,
 		}
 		desiredNames[desired.Name] = true
 
+		if isUpdate {
+			keepPublishedLifecycle(ex, desired)
+		}
+
 		// Apply repo-owned fields only when they changed, to avoid patch churn.
 		repoFieldsUpToDate := isUpdate && packageRevisionUpToDate(ex, desired)
 		if !repoFieldsUpToDate {
@@ -109,7 +115,7 @@ func (r *RepositoryReconciler) applyDesiredPackageRevisions(ctx context.Context,
 
 		// applySeedFields reads the Kptfile from git, so skip it when already seeded.
 		if !repoFieldsUpToDate || !isSeeded(ex) {
-			r.applySeedFields(ctx, pkgRev, desired)
+			r.applySeedFields(ctx, pkgRev, desired, v1Meta[name])
 		}
 
 		switch {
@@ -174,8 +180,9 @@ func (r *RepositoryReconciler) applyPackageRevision(ctx context.Context, pr *por
 
 // applySeedFields seeds Kptfile-derived fields (packageMetadata, readinessGates, labels,
 // annotations, publish metadata) via a dedicated field manager. Idempotent: the spec/status
-// appliers skip their patch when the fields already match.
-func (r *RepositoryReconciler) applySeedFields(ctx context.Context, pkgRev repository.PackageRevision, crd *porchv1alpha2.PackageRevision) {
+// appliers skip their patch when the fields already match. v1Meta is the revision's v1alpha1
+// metadata (empty if none); its user labels and annotations are carried over.
+func (r *RepositoryReconciler) applySeedFields(ctx context.Context, pkgRev repository.PackageRevision, crd *porchv1alpha2.PackageRevision, v1Meta metav1.ObjectMeta) {
 	log := log.FromContext(ctx)
 
 	lifecycle := porchv1alpha2.PackageRevisionLifecycle(pkgRev.Lifecycle(ctx))
@@ -188,6 +195,10 @@ func (r *RepositoryReconciler) applySeedFields(ctx context.Context, pkgRev repos
 	desiredReadinessGates := porchv1alpha2.KptfileToReadinessGates(kf)
 	desiredPackageMetadata := porchv1alpha2.KptfileToPackageMetadata(kf)
 	desiredSourceLabels, desiredSourceAnnotations := sourceMetadata(pkgRev)
+
+	v1Labels, v1Annos := v1alpha1UserMetadata(v1Meta)
+	desiredSourceLabels = mergeMetadata(desiredSourceLabels, v1Labels)
+	desiredSourceAnnotations = mergeMetadata(desiredSourceAnnotations, v1Annos)
 
 	r.applySeedSpec(ctx, crd, desiredReadinessGates, desiredPackageMetadata, desiredSourceLabels, desiredSourceAnnotations)
 	r.applySeedStatus(ctx, crd, lifecycle, pkgRev, kf)
@@ -568,4 +579,12 @@ func sourceMetadata(pkgRev repository.PackageRevision) (map[string]string, map[s
 	}
 
 	return labels, annotations
+}
+
+// keepPublishedLifecycle keeps the existing lifecycle when both it and the lifecycle
+// derived from git are Published or DeletionProposed.
+func keepPublishedLifecycle(existing, desired *porchv1alpha2.PackageRevision) {
+	if porchv1alpha2.LifecycleIsPublished(existing.Spec.Lifecycle) && porchv1alpha2.LifecycleIsPublished(desired.Spec.Lifecycle) {
+		desired.Spec.Lifecycle = existing.Spec.Lifecycle
+	}
 }

@@ -18,6 +18,7 @@ import (
 	"context"
 
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
+	configtypes "github.com/kptdev/porch/config/types"
 	"github.com/kptdev/porch/pkg/repository"
 )
 
@@ -31,12 +32,19 @@ type ExternalRepoFactory interface {
 }
 
 type ExternalRepoOptions struct {
+	// TODO: LocalDirectory, UseUserDefinedCaBundle and RepoOperationRetryAttempts mirror the
+	//       config. Share them with the config types once they are moved to the global config.
 	LocalDirectory             string
 	UseUserDefinedCaBundle     bool
 	CredentialResolver         repository.CredentialResolver
 	CaBundleResolver           repository.CredentialResolver
 	UserInfoProvider           repository.UserInfoProvider
 	RepoOperationRetryAttempts int
-	GoGitRepoCacheSize         int
-	GoGitCacheMaxFileSize      int64
+	configtypes.GitCacheOptions
+	// SkipDraftPush builds Draft/Proposed commits locally without pushing their branches.
+	// The zero value pushes, so callers that do not set it keep the default.
+	SkipDraftPush bool
+	// SkipReadFetch serves listings from the local clone without fetching first,
+	// unless the filter sets Fresh.
+	SkipReadFetch bool
 }

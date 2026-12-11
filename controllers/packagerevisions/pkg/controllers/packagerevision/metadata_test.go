@@ -80,6 +80,39 @@ func withConditions(conditions ...metav1.Condition) func(*porchv1alpha2.PackageR
 	}
 }
 
+// withSyncedMetadata records the current spec.packageMetadata as synced with the Kptfile.
+func withSyncedMetadata() func(*porchv1alpha2.PackageRevision) {
+	return func(pr *porchv1alpha2.PackageRevision) {
+		pr.Status.SyncedPackageMetadataHash = packageMetadataHash(pr.Spec.PackageMetadata)
+	}
+}
+
+// freshReader returns an apiReader that serves served, as the API server would on a re-read.
+func freshReader(t *testing.T, served *porchv1alpha2.PackageRevision) *mockclient.MockReader {
+	t.Helper()
+	snapshot := served.DeepCopy()
+	reader := mockclient.NewMockReader(t)
+	reader.EXPECT().Get(mock.Anything, client.ObjectKeyFromObject(served), mock.AnythingOfType("*v1alpha2.PackageRevision")).
+		Run(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) {
+			*obj.(*porchv1alpha2.PackageRevision) = *snapshot.DeepCopy()
+		}).Return(nil)
+	return reader
+}
+
+// expectSyncedHashRecorded expects one status patch recording the synced packageMetadata hash,
+// and returns a pointer to the recorded value.
+func expectSyncedHashRecorded(t *testing.T, mockClient *mockclient.MockClient) *string {
+	t.Helper()
+	recorded := new(string)
+	statusWriter := mockclient.NewMockSubResourceWriter(t)
+	statusWriter.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything, mock.Anything).
+		Run(func(_ context.Context, obj client.Object, _ client.Patch, _ ...client.SubResourcePatchOption) {
+			*recorded = obj.(*porchv1alpha2.PackageRevision).Status.SyncedPackageMetadataHash
+		}).Return(nil).Once()
+	mockClient.EXPECT().Status().Return(statusWriter).Once()
+	return recorded
+}
+
 func TestApplyPackageMetadataToKptfile(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -492,11 +525,11 @@ func TestApplyPackageMetadataToKptfileEdgeCases(t *testing.T) {
 }
 
 // TestReconcilePackageMetadataSuccessNewPackage tests successful metadata sync for new package
-// Mock: ContentCache.GetPackageContent, CreateDraftFromExisting, CloseDraft
+// Mock: PackageContentAccess.GetPackageContent, CreateDraftFromExisting, CloseDraft
 // Expected: Metadata applied to Kptfile, no render annotation set, nil result
 func TestReconcilePackageMetadataSuccessNewPackage(t *testing.T) {
 	mockClient := mockclient.NewMockClient(t)
-	mockContentCache := mockrepository.NewMockContentCache(t)
+	mockContentAccess := mockrepository.NewMockPackageContentAccess(t)
 	mockPackageContent := mockrepository.NewMockPackageContent(t)
 
 	repoKey := key.RepositoryKey{Name: "test-repo", Namespace: "default"}
@@ -511,7 +544,7 @@ info:
 	}
 
 	// Mock GetPackageContent
-	mockContentCache.EXPECT().
+	mockContentAccess.EXPECT().
 		GetPackageContent(mock.Anything, repoKey, "my-pkg", "v1").
 		Return(mockPackageContent, nil)
 
@@ -524,7 +557,7 @@ info:
 	// The actual full integration would need proper repository.PackageRevisionDraftSlim mock
 	// which requires custom implementation due to interface signature differences
 
-	r := &PackageRevisionReconciler{Client: mockClient, ContentCache: mockContentCache}
+	r := &PackageRevisionReconciler{Client: mockClient, ContentAccess: mockContentAccess}
 
 	pr := &porchv1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{
@@ -549,6 +582,7 @@ info:
 	}
 
 	// Test early returns and control flow
+	r.apiReader = freshReader(t, pr)
 	result, err := r.reconcilePackageMetadata(context.Background(), pr, repoKey)
 	// We expect an error since we didn't fully mock CreateDraftFromExisting
 	// But the important thing is the early returns work (lifecycle, metadata checks, render pending check)
@@ -560,16 +594,16 @@ info:
 // will attempt to trigger a re-render via annotation
 func TestReconcilePackageMetadataSuccessRenderedPackage(t *testing.T) {
 	mockClient := mockclient.NewMockClient(t)
-	mockContentCache := mockrepository.NewMockContentCache(t)
+	mockContentAccess := mockrepository.NewMockPackageContentAccess(t)
 
 	repoKey := key.RepositoryKey{Name: "test-repo", Namespace: "default"}
 
 	// Mock GetPackageContent to fail early (log and continue behavior)
-	mockContentCache.EXPECT().
+	mockContentAccess.EXPECT().
 		GetPackageContent(mock.Anything, repoKey, "my-pkg", "v1").
 		Return(nil, fmt.Errorf("content fetch error"))
 
-	r := &PackageRevisionReconciler{Client: mockClient, ContentCache: mockContentCache}
+	r := &PackageRevisionReconciler{Client: mockClient, ContentAccess: mockContentAccess}
 
 	pr := &porchv1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{
@@ -597,25 +631,26 @@ func TestReconcilePackageMetadataSuccessRenderedPackage(t *testing.T) {
 	}
 
 	// Test validates that early returns work correctly even for rendered packages
+	r.apiReader = freshReader(t, pr)
 	result, err := r.reconcilePackageMetadata(context.Background(), pr, repoKey)
 	assert.NoError(t, err, "function logs and continues on errors")
 	assert.Nil(t, result, "function returns nil on error")
 }
 
 // TestReconcilePackageMetadataGetContentError tests error handling when GetPackageContent fails
-// Mock: ContentCache.GetPackageContent returns error
+// Mock: PackageContentAccess.GetPackageContent returns error
 // Expected: Error returned, reconciliation continues (log and continue pattern)
 func TestReconcilePackageMetadataGetContentError(t *testing.T) {
 	mockClient := mockclient.NewMockClient(t)
-	mockContentCache := mockrepository.NewMockContentCache(t)
+	mockContentAccess := mockrepository.NewMockPackageContentAccess(t)
 
 	repoKey := key.RepositoryKey{Name: "test-repo", Namespace: "default"}
 
-	mockContentCache.EXPECT().
+	mockContentAccess.EXPECT().
 		GetPackageContent(mock.Anything, repoKey, "my-pkg", "v1").
 		Return(nil, fmt.Errorf("connection error"))
 
-	r := &PackageRevisionReconciler{Client: mockClient, ContentCache: mockContentCache}
+	r := &PackageRevisionReconciler{Client: mockClient, ContentAccess: mockContentAccess}
 
 	pr := &porchv1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{
@@ -637,22 +672,23 @@ func TestReconcilePackageMetadataGetContentError(t *testing.T) {
 		Status: porchv1alpha2.PackageRevisionStatus{},
 	}
 
+	r.apiReader = freshReader(t, pr)
 	result, err := r.reconcilePackageMetadata(context.Background(), pr, repoKey)
 	assert.NoError(t, err, "should log and continue on GetPackageContent error")
 	assert.Nil(t, result)
 }
 
 // TestReconcilePackageMetadataGetResourcesError tests error handling when GetResourceContents fails
-// Mock: ContentCache.GetPackageContent succeeds, GetResourceContents fails
+// Mock: PackageContentAccess.GetPackageContent succeeds, GetResourceContents fails
 // Expected: Error logged and ignored, returns nil
 func TestReconcilePackageMetadataGetResourcesError(t *testing.T) {
 	mockClient := mockclient.NewMockClient(t)
-	mockContentCache := mockrepository.NewMockContentCache(t)
+	mockContentAccess := mockrepository.NewMockPackageContentAccess(t)
 	mockPackageContent := mockrepository.NewMockPackageContent(t)
 
 	repoKey := key.RepositoryKey{Name: "test-repo", Namespace: "default"}
 
-	mockContentCache.EXPECT().
+	mockContentAccess.EXPECT().
 		GetPackageContent(mock.Anything, repoKey, "my-pkg", "v1").
 		Return(mockPackageContent, nil)
 
@@ -660,7 +696,7 @@ func TestReconcilePackageMetadataGetResourcesError(t *testing.T) {
 		GetResourceContents(mock.Anything).
 		Return(nil, fmt.Errorf("failed to read resources"))
 
-	r := &PackageRevisionReconciler{Client: mockClient, ContentCache: mockContentCache}
+	r := &PackageRevisionReconciler{Client: mockClient, ContentAccess: mockContentAccess}
 
 	pr := &porchv1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{
@@ -682,6 +718,7 @@ func TestReconcilePackageMetadataGetResourcesError(t *testing.T) {
 		Status: porchv1alpha2.PackageRevisionStatus{},
 	}
 
+	r.apiReader = freshReader(t, pr)
 	result, err := r.reconcilePackageMetadata(context.Background(), pr, repoKey)
 	assert.NoError(t, err, "should log and continue on GetResourceContents error")
 	assert.Nil(t, result)
@@ -693,7 +730,7 @@ func TestReconcilePackageMetadataCreateDraftError(t *testing.T) {
 	ctx := context.Background()
 
 	mockClient := mockclient.NewMockClient(t)
-	mockContentCache := mockrepository.NewMockContentCache(t)
+	mockContentAccess := mockrepository.NewMockPackageContentAccess(t)
 	mockPackageContent := mockrepository.NewMockPackageContent(t)
 
 	repoKey := key.RepositoryKey{Name: "test-repo", Namespace: "default"}
@@ -706,7 +743,7 @@ metadata:
 	}
 
 	// Setup GetPackageContent - should be called and return the mock
-	mockContentCache.EXPECT().
+	mockContentAccess.EXPECT().
 		GetPackageContent(ctx, repoKey, "my-pkg", "v1").
 		Return(mockPackageContent, nil)
 
@@ -717,12 +754,12 @@ metadata:
 		Maybe()
 
 	// CreateDraftFromExisting - may be called, should fail
-	mockContentCache.EXPECT().
+	mockContentAccess.EXPECT().
 		CreateDraftFromExisting(ctx, repoKey, "my-pkg", "v1").
 		Return(nil, fmt.Errorf("failed to create draft")).
 		Maybe()
 
-	r := &PackageRevisionReconciler{Client: mockClient, ContentCache: mockContentCache}
+	r := &PackageRevisionReconciler{Client: mockClient, ContentAccess: mockContentAccess}
 
 	pr := &porchv1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{
@@ -744,6 +781,7 @@ metadata:
 		Status: porchv1alpha2.PackageRevisionStatus{},
 	}
 
+	r.apiReader = freshReader(t, pr)
 	result, err := r.reconcilePackageMetadata(ctx, pr, repoKey)
 	// Log-and-continue pattern: returns nil, nil on any error after logging
 	assert.NoError(t, err)
@@ -754,7 +792,7 @@ metadata:
 func TestReadAndParseKptfileSuccess(t *testing.T) {
 	ctx := context.Background()
 	mockClient := mockclient.NewMockClient(t)
-	mockContentCache := mockrepository.NewMockContentCache(t)
+	mockContentAccess := mockrepository.NewMockPackageContentAccess(t)
 	mockPackageContent := mockrepository.NewMockPackageContent(t)
 
 	repoKey := key.RepositoryKey{Name: "test-repo", Namespace: "default"}
@@ -766,7 +804,7 @@ metadata:
 `,
 	}
 
-	mockContentCache.EXPECT().
+	mockContentAccess.EXPECT().
 		GetPackageContent(ctx, repoKey, "test-pkg", "v1").
 		Return(mockPackageContent, nil)
 
@@ -774,7 +812,7 @@ metadata:
 		GetResourceContents(ctx).
 		Return(resources, nil)
 
-	r := &PackageRevisionReconciler{Client: mockClient, ContentCache: mockContentCache}
+	r := &PackageRevisionReconciler{Client: mockClient, ContentAccess: mockContentAccess}
 	pr := newTestPR()
 
 	_, kf, err := r.readAndParseKptfile(ctx, repoKey, pr)
@@ -786,14 +824,14 @@ metadata:
 func TestReadAndParseKptfileGetContentError(t *testing.T) {
 	ctx := context.Background()
 	mockClient := mockclient.NewMockClient(t)
-	mockContentCache := mockrepository.NewMockContentCache(t)
+	mockContentAccess := mockrepository.NewMockPackageContentAccess(t)
 	repoKey := key.RepositoryKey{Name: "test-repo", Namespace: "default"}
 
-	mockContentCache.EXPECT().
+	mockContentAccess.EXPECT().
 		GetPackageContent(ctx, repoKey, "test-pkg", "v1").
 		Return(nil, fmt.Errorf("connection failed"))
 
-	r := &PackageRevisionReconciler{Client: mockClient, ContentCache: mockContentCache}
+	r := &PackageRevisionReconciler{Client: mockClient, ContentAccess: mockContentAccess}
 	pr := newTestPR()
 
 	_, _, err := r.readAndParseKptfile(ctx, repoKey, pr)
@@ -805,11 +843,11 @@ func TestReadAndParseKptfileGetContentError(t *testing.T) {
 func TestReadAndParseKptfileGetResourcesError(t *testing.T) {
 	ctx := context.Background()
 	mockClient := mockclient.NewMockClient(t)
-	mockContentCache := mockrepository.NewMockContentCache(t)
+	mockContentAccess := mockrepository.NewMockPackageContentAccess(t)
 	mockPackageContent := mockrepository.NewMockPackageContent(t)
 	repoKey := key.RepositoryKey{Name: "test-repo", Namespace: "default"}
 
-	mockContentCache.EXPECT().
+	mockContentAccess.EXPECT().
 		GetPackageContent(ctx, repoKey, "test-pkg", "v1").
 		Return(mockPackageContent, nil)
 
@@ -817,7 +855,7 @@ func TestReadAndParseKptfileGetResourcesError(t *testing.T) {
 		GetResourceContents(ctx).
 		Return(nil, fmt.Errorf("read failed"))
 
-	r := &PackageRevisionReconciler{Client: mockClient, ContentCache: mockContentCache}
+	r := &PackageRevisionReconciler{Client: mockClient, ContentAccess: mockContentAccess}
 	pr := newTestPR()
 
 	_, _, err := r.readAndParseKptfile(ctx, repoKey, pr)
@@ -829,10 +867,10 @@ func TestReadAndParseKptfileGetResourcesError(t *testing.T) {
 func TestApplyAndWriteMetadataNoChanges(t *testing.T) {
 	ctx := context.Background()
 	mockClient := mockclient.NewMockClient(t)
-	mockContentCache := mockrepository.NewMockContentCache(t)
+	mockContentAccess := mockrepository.NewMockPackageContentAccess(t)
 	repoKey := key.RepositoryKey{Name: "test-repo", Namespace: "default"}
 
-	r := &PackageRevisionReconciler{Client: mockClient, ContentCache: mockContentCache}
+	r := &PackageRevisionReconciler{Client: mockClient, ContentAccess: mockContentAccess}
 	pr := newTestPR()
 	pr.Spec.PackageMetadata = nil
 
@@ -917,14 +955,14 @@ func TestTriggerRenderIfNeededAlreadyRendered(t *testing.T) {
 func TestApplyAndWriteMetadataSuccess(t *testing.T) {
 	ctx := context.Background()
 	mockClient := mockclient.NewMockClient(t)
-	mockContentCache := mockrepository.NewMockContentCache(t)
+	mockContentAccess := mockrepository.NewMockPackageContentAccess(t)
 	repoKey := key.RepositoryKey{Name: "test-repo", Namespace: "default"}
 
-	r := &PackageRevisionReconciler{Client: mockClient, ContentCache: mockContentCache}
+	r := &PackageRevisionReconciler{Client: mockClient, ContentAccess: mockContentAccess}
 	pr := newTestPR(withMetadata(map[string]string{"app": "test"}, nil))
 	kf := newTestKptfile()
 
-	mockContentCache.EXPECT().
+	mockContentAccess.EXPECT().
 		CreateDraftFromExisting(ctx, repoKey, "test-pkg", "v1").
 		Return(nil, fmt.Errorf("test")).
 		Maybe()
@@ -937,15 +975,15 @@ func TestApplyAndWriteMetadataSuccess(t *testing.T) {
 func TestApplyAndWriteMetadataCreateDraftError(t *testing.T) {
 	ctx := context.Background()
 	mockClient := mockclient.NewMockClient(t)
-	mockContentCache := mockrepository.NewMockContentCache(t)
+	mockContentAccess := mockrepository.NewMockPackageContentAccess(t)
 	repoKey := key.RepositoryKey{Name: "test-repo", Namespace: "default"}
 
-	mockContentCache.EXPECT().
+	mockContentAccess.EXPECT().
 		CreateDraftFromExisting(ctx, repoKey, "test-pkg", "v1").
 		Return(nil, fmt.Errorf("draft creation failed")).
 		Once()
 
-	r := &PackageRevisionReconciler{Client: mockClient, ContentCache: mockContentCache}
+	r := &PackageRevisionReconciler{Client: mockClient, ContentAccess: mockContentAccess}
 	pr := newTestPR(withMetadata(map[string]string{"app": "test"}, nil))
 	kf := newTestKptfile()
 
@@ -1116,7 +1154,7 @@ func TestReconcilePackageMetadataSkipsWhenSourceRenderPending(t *testing.T) {
 
 func TestReconcilePackageMetadataAppliesAndTriggersNewPackage(t *testing.T) {
 	mockClient := mockclient.NewMockClient(t)
-	mockContentCache := mockrepository.NewMockContentCache(t)
+	mockContentAccess := mockrepository.NewMockPackageContentAccess(t)
 	mockContent := mockrepository.NewMockPackageContent(t)
 	mockDraft := &fakeDraftSlim{}
 
@@ -1125,26 +1163,29 @@ func TestReconcilePackageMetadataAppliesAndTriggersNewPackage(t *testing.T) {
 		"Kptfile": "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: test-pkg\n",
 	}
 
-	mockContentCache.EXPECT().GetPackageContent(mock.Anything, repoKey, "test-pkg", "v1").Return(mockContent, nil)
+	mockContentAccess.EXPECT().GetPackageContent(mock.Anything, repoKey, "test-pkg", "v1").Return(mockContent, nil)
 	mockContent.EXPECT().GetResourceContents(mock.Anything).Return(resources, nil)
-	mockContentCache.EXPECT().CreateDraftFromExisting(mock.Anything, repoKey, "test-pkg", "v1").Return(mockDraft, nil)
-	mockContentCache.EXPECT().CloseDraft(mock.Anything, repoKey, mockDraft, 0).Return(nil)
+	mockContentAccess.EXPECT().CreateDraftFromExisting(mock.Anything, repoKey, "test-pkg", "v1").Return(mockDraft, nil)
+	mockContentAccess.EXPECT().CloseDraft(mock.Anything, repoKey, mockDraft, 0).Return(nil)
 
-	r := &PackageRevisionReconciler{Client: mockClient, ContentCache: mockContentCache}
+	r := &PackageRevisionReconciler{Client: mockClient, ContentAccess: mockContentAccess}
 	pr := newTestPR(withLifecycle(porchv1alpha2.PackageRevisionLifecycleDraft), withMetadata(map[string]string{"app": "test"}, nil),
 		func(pr *porchv1alpha2.PackageRevision) {
 			pr.Spec.Source = &porchv1alpha2.PackageSource{Init: &porchv1alpha2.PackageInitSpec{}}
 		})
 
+	r.apiReader = freshReader(t, pr)
+	recorded := expectSyncedHashRecorded(t, mockClient)
 	result, err := r.reconcilePackageMetadata(t.Context(), pr, repoKey)
 	assert.NoError(t, err)
 	assert.Nil(t, result) // new package: no requeue, source trigger renders it
 	assert.Equal(t, "metadata-sync", mockDraft.commitMsg)
+	assert.Equal(t, packageMetadataHash(pr.Spec.PackageMetadata), *recorded, "the written spec is recorded as synced")
 }
 
 func TestReconcilePackageMetadataAppliesAndTriggersRerender(t *testing.T) {
 	mockClient := mockclient.NewMockClient(t)
-	mockContentCache := mockrepository.NewMockContentCache(t)
+	mockContentAccess := mockrepository.NewMockPackageContentAccess(t)
 	mockContent := mockrepository.NewMockPackageContent(t)
 	mockDraft := &fakeDraftSlim{}
 
@@ -1153,35 +1194,38 @@ func TestReconcilePackageMetadataAppliesAndTriggersRerender(t *testing.T) {
 		"Kptfile": "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: test-pkg\n",
 	}
 
-	mockContentCache.EXPECT().GetPackageContent(mock.Anything, repoKey, "test-pkg", "v1").Return(mockContent, nil)
+	mockContentAccess.EXPECT().GetPackageContent(mock.Anything, repoKey, "test-pkg", "v1").Return(mockContent, nil)
 	mockContent.EXPECT().GetResourceContents(mock.Anything).Return(resources, nil)
-	mockContentCache.EXPECT().CreateDraftFromExisting(mock.Anything, repoKey, "test-pkg", "v1").Return(mockDraft, nil)
-	mockContentCache.EXPECT().CloseDraft(mock.Anything, repoKey, mockDraft, 0).Return(nil)
+	mockContentAccess.EXPECT().CreateDraftFromExisting(mock.Anything, repoKey, "test-pkg", "v1").Return(mockDraft, nil)
+	mockContentAccess.EXPECT().CloseDraft(mock.Anything, repoKey, mockDraft, 0).Return(nil)
 	mockClient.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything).Return(nil)
 
-	r := &PackageRevisionReconciler{Client: mockClient, ContentCache: mockContentCache}
+	r := &PackageRevisionReconciler{Client: mockClient, ContentAccess: mockContentAccess}
 	pr := newTestPR(
 		withLifecycle(porchv1alpha2.PackageRevisionLifecycleDraft),
 		withMetadata(map[string]string{"app": "test"}, nil),
 		withConditions(metav1.Condition{Type: porchv1alpha2.ConditionRendered, Status: metav1.ConditionTrue}),
 	)
 
+	r.apiReader = freshReader(t, pr)
+	recorded := expectSyncedHashRecorded(t, mockClient)
 	result, err := r.reconcilePackageMetadata(t.Context(), pr, repoKey)
 	assert.NoError(t, err)
 	require.NotNil(t, result)
 	assert.True(t, result.Requeue)
+	assert.Equal(t, packageMetadataHash(pr.Spec.PackageMetadata), *recorded, "the written spec is recorded as synced")
 }
 
 // --- applyAndWriteMetadata error paths ---
 
 func TestApplyAndWriteMetadataUpdateResourcesError(t *testing.T) {
-	mockContentCache := mockrepository.NewMockContentCache(t)
+	mockContentAccess := mockrepository.NewMockPackageContentAccess(t)
 	repoKey := key.RepositoryKey{Name: "test-repo", Namespace: "default"}
 
 	badDraft := &fakeDraftSlim{updateErr: assert.AnError}
-	mockContentCache.EXPECT().CreateDraftFromExisting(mock.Anything, repoKey, "test-pkg", "v1").Return(badDraft, nil)
+	mockContentAccess.EXPECT().CreateDraftFromExisting(mock.Anything, repoKey, "test-pkg", "v1").Return(badDraft, nil)
 
-	r := &PackageRevisionReconciler{ContentCache: mockContentCache}
+	r := &PackageRevisionReconciler{ContentAccess: mockContentAccess}
 	pr := newTestPR(withMetadata(map[string]string{"app": "test"}, nil))
 
 	synced, err := r.applyAndWriteMetadata(t.Context(), repoKey, pr,
@@ -1192,14 +1236,14 @@ func TestApplyAndWriteMetadataUpdateResourcesError(t *testing.T) {
 }
 
 func TestApplyAndWriteMetadataCloseDraftError(t *testing.T) {
-	mockContentCache := mockrepository.NewMockContentCache(t)
+	mockContentAccess := mockrepository.NewMockPackageContentAccess(t)
 	repoKey := key.RepositoryKey{Name: "test-repo", Namespace: "default"}
 
 	mockDraft := &fakeDraftSlim{}
-	mockContentCache.EXPECT().CreateDraftFromExisting(mock.Anything, repoKey, "test-pkg", "v1").Return(mockDraft, nil)
-	mockContentCache.EXPECT().CloseDraft(mock.Anything, repoKey, mockDraft, 0).Return(assert.AnError)
+	mockContentAccess.EXPECT().CreateDraftFromExisting(mock.Anything, repoKey, "test-pkg", "v1").Return(mockDraft, nil)
+	mockContentAccess.EXPECT().CloseDraft(mock.Anything, repoKey, mockDraft, 0).Return(assert.AnError)
 
-	r := &PackageRevisionReconciler{ContentCache: mockContentCache}
+	r := &PackageRevisionReconciler{ContentAccess: mockContentAccess}
 	pr := newTestPR(withMetadata(map[string]string{"app": "test"}, nil))
 
 	synced, err := r.applyAndWriteMetadata(t.Context(), repoKey, pr,
@@ -1210,14 +1254,14 @@ func TestApplyAndWriteMetadataCloseDraftError(t *testing.T) {
 }
 
 func TestApplyAndWriteMetadataSuccessReturnsTrue(t *testing.T) {
-	mockContentCache := mockrepository.NewMockContentCache(t)
+	mockContentAccess := mockrepository.NewMockPackageContentAccess(t)
 	repoKey := key.RepositoryKey{Name: "test-repo", Namespace: "default"}
 
 	mockDraft := &fakeDraftSlim{}
-	mockContentCache.EXPECT().CreateDraftFromExisting(mock.Anything, repoKey, "test-pkg", "v1").Return(mockDraft, nil)
-	mockContentCache.EXPECT().CloseDraft(mock.Anything, repoKey, mockDraft, 0).Return(nil)
+	mockContentAccess.EXPECT().CreateDraftFromExisting(mock.Anything, repoKey, "test-pkg", "v1").Return(mockDraft, nil)
+	mockContentAccess.EXPECT().CloseDraft(mock.Anything, repoKey, mockDraft, 0).Return(nil)
 
-	r := &PackageRevisionReconciler{ContentCache: mockContentCache}
+	r := &PackageRevisionReconciler{ContentAccess: mockContentAccess}
 	pr := newTestPR(withMetadata(map[string]string{"app": "test"}, nil))
 
 	synced, err := r.applyAndWriteMetadata(t.Context(), repoKey, pr,
@@ -1225,4 +1269,186 @@ func TestApplyAndWriteMetadataSuccessReturnsTrue(t *testing.T) {
 		kptfilev1.KptFile{})
 	assert.NoError(t, err)
 	assert.True(t, synced)
+}
+
+// --- spec.packageMetadata change tracking (stale copy must not overwrite the Kptfile) ---
+
+func TestPackageMetadataHash(t *testing.T) {
+	a := &porchv1alpha2.PackageMetadata{Labels: map[string]string{"a": "1", "b": "2"}, Annotations: map[string]string{"x": "y"}}
+	sameAsA := &porchv1alpha2.PackageMetadata{Labels: map[string]string{"b": "2", "a": "1"}, Annotations: map[string]string{"x": "y"}}
+	other := &porchv1alpha2.PackageMetadata{Labels: map[string]string{"a": "1"}}
+
+	assert.Equal(t, "", packageMetadataHash(nil), "nil has no hash")
+	assert.NotEmpty(t, packageMetadataHash(&porchv1alpha2.PackageMetadata{}), "empty but non-nil metadata still hashes")
+	assert.Equal(t, packageMetadataHash(a), packageMetadataHash(sameAsA), "map order does not matter")
+	assert.NotEqual(t, packageMetadataHash(a), packageMetadataHash(other))
+	assert.NotEqual(t,
+		packageMetadataHash(&porchv1alpha2.PackageMetadata{Labels: map[string]string{"k": "v"}}),
+		packageMetadataHash(&porchv1alpha2.PackageMetadata{Annotations: map[string]string{"k": "v"}}),
+		"a label and an annotation with the same key and value differ")
+	assert.NotEqual(t,
+		packageMetadataHash(&porchv1alpha2.PackageMetadata{Labels: map[string]string{"k": "v"}}),
+		packageMetadataHash(&porchv1alpha2.PackageMetadata{Labels: map[string]string{"k": "v"}, Annotations: map[string]string{}}),
+		"nil (unmanaged) and empty (clear) annotations differ")
+	assert.NotEqual(t,
+		packageMetadataHash(&porchv1alpha2.PackageMetadata{}),
+		packageMetadataHash(&porchv1alpha2.PackageMetadata{Labels: map[string]string{}}),
+		"nil and empty labels differ")
+}
+
+// Clearing annotations with {} after a sync that left them unmanaged is an edit.
+func TestPackageMetadataEditedClearToEmpty(t *testing.T) {
+	pr := newTestPR(
+		withLifecycle(porchv1alpha2.PackageRevisionLifecycleDraft),
+		withMetadata(map[string]string{"k": "v"}, nil),
+		withSyncedMetadata(),
+	)
+	pr.Spec.PackageMetadata.Annotations = map[string]string{}
+
+	assert.True(t, packageMetadataEdited(pr))
+	assert.True(t, packageMetadataSyncDue(t.Context(), pr))
+}
+
+func TestPackageMetadataEdited(t *testing.T) {
+	pr := newTestPR(withMetadata(map[string]string{"k": "v"}, nil))
+	assert.True(t, packageMetadataEdited(pr), "never synced counts as an edit")
+
+	withSyncedMetadata()(pr)
+	assert.False(t, packageMetadataEdited(pr))
+
+	pr.Spec.PackageMetadata.Labels["k"] = "changed"
+	assert.True(t, packageMetadataEdited(pr), "a spec change after the sync is an edit")
+}
+
+// Regression for kptdev/porch#1433. The bare reconciler panics on any re-read or write.
+func TestReconcilePackageMetadataLeavesSyncedCopyAlone(t *testing.T) {
+	r := &PackageRevisionReconciler{}
+	pr := newTestPR(
+		withLifecycle(porchv1alpha2.PackageRevisionLifecycleDraft),
+		withMetadata(nil, map[string]string{"config.kubernetes.io/local-config": "true"}),
+		withSyncedMetadata(),
+	)
+
+	result, err := r.reconcilePackageMetadata(t.Context(), pr, key.RepositoryKey{Name: "test-repo", Namespace: "default"})
+	assert.NoError(t, err)
+	assert.Nil(t, result)
+}
+
+func TestReconcilePackageMetadataStaleCacheSkipsWrite(t *testing.T) {
+	mockClient := mockclient.NewMockClient(t)
+	mockContentAccess := mockrepository.NewMockPackageContentAccess(t) // no expectations: any call fails the test
+
+	r := &PackageRevisionReconciler{Client: mockClient, ContentAccess: mockContentAccess}
+	cached := newTestPR(withLifecycle(porchv1alpha2.PackageRevisionLifecycleDraft), withMetadata(map[string]string{"app": "old"}, nil))
+	served := cached.DeepCopy()
+	withSyncedMetadata()(served)
+	r.apiReader = freshReader(t, served)
+
+	result, err := r.reconcilePackageMetadata(t.Context(), cached, key.RepositoryKey{Name: "test-repo", Namespace: "default"})
+	assert.NoError(t, err)
+	assert.Nil(t, result)
+	assert.Empty(t, cached.Status.SyncedPackageMetadataHash, "a skipped sync leaves the caller's object alone")
+}
+
+func TestReconcilePackageMetadataFreshReadRenderPendingSkipsWrite(t *testing.T) {
+	mockContentAccess := mockrepository.NewMockPackageContentAccess(t)
+
+	r := &PackageRevisionReconciler{ContentAccess: mockContentAccess}
+	cached := newTestPR(withLifecycle(porchv1alpha2.PackageRevisionLifecycleDraft), withMetadata(map[string]string{"app": "x"}, nil))
+	served := cached.DeepCopy()
+	served.Annotations[porchv1alpha2.AnnotationRenderRequest] = "rv-2"
+	r.apiReader = freshReader(t, served)
+
+	result, err := r.reconcilePackageMetadata(t.Context(), cached, key.RepositoryKey{Name: "test-repo", Namespace: "default"})
+	assert.NoError(t, err)
+	assert.Nil(t, result)
+}
+
+func TestReconcilePackageMetadataFreshReadErrorRequeues(t *testing.T) {
+	mockContentAccess := mockrepository.NewMockPackageContentAccess(t)
+	reader := mockclient.NewMockReader(t)
+	reader.EXPECT().Get(mock.Anything, mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision")).Return(fmt.Errorf("apiserver unavailable"))
+
+	r := &PackageRevisionReconciler{ContentAccess: mockContentAccess, apiReader: reader}
+	pr := newTestPR(withLifecycle(porchv1alpha2.PackageRevisionLifecycleDraft), withMetadata(map[string]string{"app": "x"}, nil))
+
+	result, err := r.reconcilePackageMetadata(t.Context(), pr, key.RepositoryKey{Name: "test-repo", Namespace: "default"})
+	assert.NoError(t, err)
+	require.NotNil(t, result)
+	assert.Equal(t, reconciledRetryInterval, result.RequeueAfter)
+}
+
+func TestReconcilePackageMetadataAdoptsFreshObject(t *testing.T) {
+	mockClient := mockclient.NewMockClient(t)
+	mockContentAccess := mockrepository.NewMockPackageContentAccess(t)
+	mockContent := mockrepository.NewMockPackageContent(t)
+	mockDraft := &fakeDraftSlim{}
+
+	repoKey := key.RepositoryKey{Name: "test-repo", Namespace: "default"}
+	mockContentAccess.EXPECT().GetPackageContent(mock.Anything, repoKey, "test-pkg", "v1").Return(mockContent, nil)
+	mockContent.EXPECT().GetResourceContents(mock.Anything).Return(map[string]string{
+		"Kptfile": "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: test-pkg\n",
+	}, nil)
+	mockContentAccess.EXPECT().CreateDraftFromExisting(mock.Anything, repoKey, "test-pkg", "v1").Return(mockDraft, nil)
+	mockContentAccess.EXPECT().CloseDraft(mock.Anything, repoKey, mockDraft, 0).Return(nil)
+	mockClient.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything).Return(nil)
+	recorded := expectSyncedHashRecorded(t, mockClient)
+
+	r := &PackageRevisionReconciler{Client: mockClient, ContentAccess: mockContentAccess}
+	cached := newTestPR(
+		withLifecycle(porchv1alpha2.PackageRevisionLifecycleDraft),
+		withMetadata(map[string]string{"app": "old"}, nil),
+		withConditions(metav1.Condition{Type: porchv1alpha2.ConditionRendered, Status: metav1.ConditionTrue}),
+	)
+	served := cached.DeepCopy()
+	served.Spec.PackageMetadata.Labels["app"] = "new"
+	r.apiReader = freshReader(t, served)
+
+	_, err := r.reconcilePackageMetadata(t.Context(), cached, repoKey)
+	assert.NoError(t, err)
+	assert.Equal(t, "new", cached.Spec.PackageMetadata.Labels["app"], "the sync writes the API server's value, not the cached one")
+	assert.Equal(t, packageMetadataHash(served.Spec.PackageMetadata), *recorded)
+}
+
+func TestReconcilePackageMetadataHashWriteFailureIsNotFatal(t *testing.T) {
+	mockClient := mockclient.NewMockClient(t)
+	mockContentAccess := mockrepository.NewMockPackageContentAccess(t)
+	mockContent := mockrepository.NewMockPackageContent(t)
+	mockDraft := &fakeDraftSlim{}
+
+	repoKey := key.RepositoryKey{Name: "test-repo", Namespace: "default"}
+	mockContentAccess.EXPECT().GetPackageContent(mock.Anything, repoKey, "test-pkg", "v1").Return(mockContent, nil)
+	mockContent.EXPECT().GetResourceContents(mock.Anything).Return(map[string]string{
+		"Kptfile": "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: test-pkg\n",
+	}, nil)
+	mockContentAccess.EXPECT().CreateDraftFromExisting(mock.Anything, repoKey, "test-pkg", "v1").Return(mockDraft, nil)
+	mockContentAccess.EXPECT().CloseDraft(mock.Anything, repoKey, mockDraft, 0).Return(nil)
+	mockClient.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything).Return(nil)
+	statusWriter := mockclient.NewMockSubResourceWriter(t)
+	statusWriter.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything, mock.Anything).
+		Return(fmt.Errorf("conflict")).Once()
+	mockClient.EXPECT().Status().Return(statusWriter).Once()
+
+	r := &PackageRevisionReconciler{Client: mockClient, ContentAccess: mockContentAccess}
+	pr := newTestPR(
+		withLifecycle(porchv1alpha2.PackageRevisionLifecycleDraft),
+		withMetadata(map[string]string{"app": "test"}, nil),
+		withConditions(metav1.Condition{Type: porchv1alpha2.ConditionRendered, Status: metav1.ConditionTrue}),
+	)
+	r.apiReader = freshReader(t, pr)
+
+	result, err := r.reconcilePackageMetadata(t.Context(), pr, repoKey)
+	assert.NoError(t, err)
+	require.NotNil(t, result)
+	assert.True(t, result.Requeue, "the render is still triggered")
+	assert.Empty(t, pr.Status.SyncedPackageMetadataHash)
+}
+
+func TestRecordSyncedPackageMetadataSkips(t *testing.T) {
+	// No Status() expectation: writing would fail the test.
+	r := &PackageRevisionReconciler{Client: mockclient.NewMockClient(t)}
+
+	pr := newTestPR(withMetadata(map[string]string{"k": "v"}, nil), withSyncedMetadata())
+	r.recordSyncedPackageMetadata(t.Context(), pr, pr.Spec.PackageMetadata) // already recorded
+	r.recordSyncedPackageMetadata(t.Context(), pr, nil)                     // nothing to record
 }

@@ -51,7 +51,7 @@ func (r *PackageRevisionReconciler) finalizeDraftAndUpdateStatus(
 	}
 
 	// Lock info for status; a failed read-back is filled in on a later reconcile.
-	content, err := r.ContentCache.GetPackageContent(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
+	content, err := r.ContentAccess.GetPackageContent(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
 	if err != nil {
 		log.FromContext(ctx).Error(err, "failed to read back package content after source execution", "name", pr.Name)
 	}
@@ -69,7 +69,7 @@ func (r *PackageRevisionReconciler) commitDraft(ctx context.Context, repoKey key
 	if err := draft.UpdateResources(ctx, resources, commitMessage); err != nil {
 		return pkgerrors.Wrapf(err, "update resources")
 	}
-	if err := r.ContentCache.CloseDraft(ctx, repoKey, draft, 0); err != nil {
+	if err := r.ContentAccess.CloseDraft(ctx, repoKey, draft, 0); err != nil {
 		return pkgerrors.Wrapf(err, "close draft")
 	}
 	return nil
@@ -85,9 +85,9 @@ func (r *PackageRevisionReconciler) handleCompletionNotConfirmed(
 	err error) (*ctrl.Result, error) {
 	log := log.FromContext(ctx)
 
-	if pendingExpired(pr, r.TransientErrorRetryDeadline) {
+	if pendingExpired(pr, r.Cfg.TransientErrorRetryDeadline) {
 		log.Error(err, "completion-status confirmation still failing past deadline; marking failed",
-			"name", pr.Name, "operation", operationType, "deadline", r.TransientErrorRetryDeadline)
+			"name", pr.Name, "operation", operationType, "deadline", r.Cfg.TransientErrorRetryDeadline)
 		return nil, r.setFailedConditionsAndLog(ctx, pr, operationType,
 			pkgerrors.Wrap(err, "completion status not confirmed"))
 	}

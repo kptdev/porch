@@ -23,6 +23,7 @@ import (
 	kptfilev1 "github.com/kptdev/kpt/api/kptfile/v1"
 	"github.com/kptdev/porch/api/porch/key"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
+	configtypes "github.com/kptdev/porch/config/types"
 	mockclient "github.com/kptdev/porch/test/mockery/mocks/external/sigs.k8s.io/controller-runtime/pkg/client"
 	mockrepository "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/repository"
 	"github.com/stretchr/testify/assert"
@@ -681,8 +682,8 @@ func TestReconcileSubpackageOperationInvalidSubpackageDir(t *testing.T) {
 	mockClient.EXPECT().Status().Return(mockStatusWriter)
 
 	r := &PackageRevisionReconciler{
-		Client:       mockClient,
-		ContentCache: mockrepository.NewMockContentCache(t),
+		Client:        mockClient,
+		ContentAccess: mockrepository.NewMockPackageContentAccess(t),
 	}
 	pr := &porchv1alpha2.PackageRevision{
 		ObjectMeta: readyObjectMeta("test-pr", "default", "my-repo"),
@@ -714,8 +715,8 @@ func TestReconcileSubpackageOperationComposeNameError(t *testing.T) {
 	mockClient.EXPECT().Status().Return(mockStatusWriter)
 
 	r := &PackageRevisionReconciler{
-		Client:       mockClient,
-		ContentCache: mockrepository.NewMockContentCache(t),
+		Client:        mockClient,
+		ContentAccess: mockrepository.NewMockPackageContentAccess(t),
 	}
 
 	pr := &porchv1alpha2.PackageRevision{
@@ -786,7 +787,7 @@ func TestReconcileSubpackageOperationSuccessfulClone(t *testing.T) {
 
 	mockDraft := &fakeDraftSlim{}
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	// Get upstream package content
 	mockCache.EXPECT().GetPackageContent(mock.Anything, key.RepositoryKey{Namespace: "default", Name: "my-repo"}, "upstream-pkg", "v1").Return(upstreamContent, nil)
 	// Get parent resources
@@ -805,8 +806,8 @@ func TestReconcileSubpackageOperationSuccessfulClone(t *testing.T) {
 	mockClient.EXPECT().Status().Return(mockStatusWriter).Times(2)
 
 	r := &PackageRevisionReconciler{
-		Client:       mockClient,
-		ContentCache: mockCache,
+		Client:        mockClient,
+		ContentAccess: mockCache,
 	}
 
 	pr := &porchv1alpha2.PackageRevision{
@@ -882,7 +883,7 @@ func TestReconcileSubpackageOperationCreateDraftFails(t *testing.T) {
 		"Kptfile": "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: my-pkg\n",
 	}, nil)
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().GetPackageContent(mock.Anything, key.RepositoryKey{Namespace: "default", Name: "my-repo"}, "upstream-pkg", "v1").Return(upstreamContent, nil)
 	mockCache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(parentContent, nil)
 	mockCache.EXPECT().CreateDraftFromExisting(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(nil, errors.New("draft creation failed"))
@@ -892,8 +893,8 @@ func TestReconcileSubpackageOperationCreateDraftFails(t *testing.T) {
 	mockClient.EXPECT().Status().Return(mockStatusWriter)
 
 	r := &PackageRevisionReconciler{
-		Client:       mockClient,
-		ContentCache: mockCache,
+		Client:        mockClient,
+		ContentAccess: mockCache,
 	}
 
 	pr := &porchv1alpha2.PackageRevision{
@@ -943,7 +944,7 @@ func TestReconcileSubpackageOperationReadParentResourcesFails(t *testing.T) {
 	}, nil)
 	upstreamContent.EXPECT().GetLock(mock.Anything).Return(kptfilev1.Upstream{}, kptfilev1.Locator{}, nil)
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().GetPackageContent(mock.Anything, key.RepositoryKey{Namespace: "default", Name: "my-repo"}, "upstream-pkg", "v1").Return(upstreamContent, nil)
 	// Reading parent fails
 	mockCache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(nil, errors.New("cache unavailable"))
@@ -953,8 +954,8 @@ func TestReconcileSubpackageOperationReadParentResourcesFails(t *testing.T) {
 	mockClient.EXPECT().Status().Return(mockStatusWriter)
 
 	r := &PackageRevisionReconciler{
-		Client:       mockClient,
-		ContentCache: mockCache,
+		Client:        mockClient,
+		ContentAccess: mockCache,
 	}
 
 	pr := &porchv1alpha2.PackageRevision{
@@ -1006,7 +1007,7 @@ func TestReconcileSubpackageOperationKptfileParseError(t *testing.T) {
 	}, nil)
 	upstreamContent.EXPECT().GetLock(mock.Anything).Return(kptfilev1.Upstream{}, kptfilev1.Locator{}, nil)
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().GetPackageContent(mock.Anything, key.RepositoryKey{Namespace: "default", Name: "my-repo"}, "upstream-pkg", "v1").Return(upstreamContent, nil)
 
 	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
@@ -1014,8 +1015,8 @@ func TestReconcileSubpackageOperationKptfileParseError(t *testing.T) {
 	mockClient.EXPECT().Status().Return(mockStatusWriter)
 
 	r := &PackageRevisionReconciler{
-		Client:       mockClient,
-		ContentCache: mockCache,
+		Client:        mockClient,
+		ContentAccess: mockCache,
 	}
 
 	pr := &porchv1alpha2.PackageRevision{
@@ -1080,7 +1081,7 @@ func TestReconcileSubpackageOperationSuccessWritesHash(t *testing.T) {
 
 	mockDraft := &fakeDraftSlim{}
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().GetPackageContent(mock.Anything, key.RepositoryKey{Namespace: "default", Name: "my-repo"}, "upstream-pkg", "v1").Return(upstreamContent, nil)
 	mockCache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(parentContent, nil).Once()
 	mockCache.EXPECT().CreateDraftFromExisting(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(mockDraft, nil)
@@ -1100,8 +1101,8 @@ func TestReconcileSubpackageOperationSuccessWritesHash(t *testing.T) {
 	mockClient.EXPECT().Status().Return(mockStatusWriter).Times(2)
 
 	r := &PackageRevisionReconciler{
-		Client:       mockClient,
-		ContentCache: mockCache,
+		Client:        mockClient,
+		ContentAccess: mockCache,
 	}
 
 	pr := &porchv1alpha2.PackageRevision{
@@ -1177,7 +1178,7 @@ func TestReconcileSubpackageOperationStatusNotConfirmedRequeues(t *testing.T) {
 
 	mockDraft := &fakeDraftSlim{}
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().GetPackageContent(mock.Anything, key.RepositoryKey{Namespace: "default", Name: "my-repo"}, "upstream-pkg", "v1").Return(upstreamContent, nil)
 	mockCache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(parentContent, nil).Once()
 	mockCache.EXPECT().CreateDraftFromExisting(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(mockDraft, nil)
@@ -1198,8 +1199,8 @@ func TestReconcileSubpackageOperationStatusNotConfirmedRequeues(t *testing.T) {
 		}).Return(nil)
 
 	r := &PackageRevisionReconciler{
-		Client:       mockClient,
-		ContentCache: mockCache,
+		Client:        mockClient,
+		ContentAccess: mockCache,
 	}
 
 	pr := &porchv1alpha2.PackageRevision{
@@ -1269,7 +1270,7 @@ func TestReconcileSubpackageOperationStatusNotConfirmedMarksFailedPastDeadline(t
 
 	mockDraft := &fakeDraftSlim{}
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().GetPackageContent(mock.Anything, key.RepositoryKey{Namespace: "default", Name: "my-repo"}, "upstream-pkg", "v1").Return(upstreamContent, nil)
 	mockCache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(parentContent, nil).Once()
 	mockCache.EXPECT().CreateDraftFromExisting(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(mockDraft, nil)
@@ -1287,9 +1288,11 @@ func TestReconcileSubpackageOperationStatusNotConfirmedMarksFailedPastDeadline(t
 		}).Return(nil)
 
 	r := &PackageRevisionReconciler{
-		Client:                      mockClient,
-		ContentCache:                mockCache,
-		TransientErrorRetryDeadline: defaultTransientErrorRetryDeadline,
+		Client:        mockClient,
+		ContentAccess: mockCache,
+		Cfg: configtypes.PackageRevisionController{
+			TransientErrorRetryDeadline: defaultTransientErrorRetryDeadline,
+		},
 	}
 
 	pr := &porchv1alpha2.PackageRevision{
@@ -1313,7 +1316,7 @@ func TestReconcileSubpackageOperationStatusNotConfirmedMarksFailedPastDeadline(t
 				Type:               porchv1alpha2.ConditionReady,
 				Status:             metav1.ConditionFalse,
 				Reason:             transientRetryReasonInternal,
-				LastTransitionTime: metav1.NewTime(time.Now().Add(-2 * defaultTransientErrorRetryDeadline)),
+				LastTransitionTime: metav1.NewTime(time.Now().Add(-2 * defaultTransientErrorRetryDeadline.Duration)),
 			}},
 		},
 	}
@@ -1357,7 +1360,7 @@ func TestReconcileSubpackageOperationConflictWithExistingContent(t *testing.T) {
 		"my-subpkg/existing.yaml": "existing content",
 	}, nil)
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().GetPackageContent(mock.Anything, key.RepositoryKey{Namespace: "default", Name: "my-repo"}, "upstream-pkg", "v1").Return(upstreamContent, nil)
 	mockCache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(parentContent, nil)
 
@@ -1366,8 +1369,8 @@ func TestReconcileSubpackageOperationConflictWithExistingContent(t *testing.T) {
 	mockClient.EXPECT().Status().Return(mockStatusWriter)
 
 	r := &PackageRevisionReconciler{
-		Client:       mockClient,
-		ContentCache: mockCache,
+		Client:        mockClient,
+		ContentAccess: mockCache,
 	}
 
 	pr := &porchv1alpha2.PackageRevision{
@@ -1401,8 +1404,8 @@ func TestReconcileSubpackageOperationNoFieldsSetFails(t *testing.T) {
 	mockClient.EXPECT().Status().Return(mockStatusWriter)
 
 	r := &PackageRevisionReconciler{
-		Client:       mockClient,
-		ContentCache: mockrepository.NewMockContentCache(t),
+		Client:        mockClient,
+		ContentAccess: mockrepository.NewMockPackageContentAccess(t),
 	}
 	pr := &porchv1alpha2.PackageRevision{
 		ObjectMeta: readyObjectMeta("test-pr", "default", "my-repo"),

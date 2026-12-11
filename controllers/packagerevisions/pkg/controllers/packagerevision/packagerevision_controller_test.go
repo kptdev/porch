@@ -8,6 +8,8 @@ import (
 
 	kptfilev1 "github.com/kptdev/kpt/api/kptfile/v1"
 	"github.com/kptdev/porch/api/porch/key"
+	"github.com/kptdev/porch/config/loader"
+	configtypes "github.com/kptdev/porch/config/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -20,10 +22,12 @@ import (
 
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
-	"github.com/kptdev/porch/pkg/lifecycle"
 	mockclient "github.com/kptdev/porch/test/mockery/mocks/external/sigs.k8s.io/controller-runtime/pkg/client"
+	mockprrstore "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/prrstore"
 	mockrepository "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/repository"
 )
+
+var defaultTransientErrorRetryDeadline = configtypes.DurationFrom(1 * time.Minute)
 
 // setupMockContentDefaults adds common Maybe() expectations for PackageContent methods
 // that updateStatus may call.
@@ -65,13 +69,34 @@ func mockMainContent(t *testing.T) *mockrepository.MockPackageContent {
 	return m
 }
 
-func newTestReconciler(mockClient *mockclient.MockClient, cache *mockrepository.MockContentCache) *PackageRevisionReconciler {
+func newTestReconciler(t *testing.T, mockClient *mockclient.MockClient, cache *mockrepository.MockPackageContentAccess) *PackageRevisionReconciler {
+	t.Helper()
+
+	cfg := configtypes.PackageRevisionController{}
+	gcfg := configtypes.Global{}
+	require.NoError(t, loader.ApplyDefaults(&cfg))
+	require.NoError(t, loader.ApplyDefaults(&gcfg))
+	cfg.TransientErrorRetryDeadline = defaultTransientErrorRetryDeadline
+	gcfg.LifecyclePolicy.AllowDirectPublicationFromDraft = true
+
 	return &PackageRevisionReconciler{
-		Client:                      mockClient,
-		ContentCache:                cache,
-		TransientErrorRetryDeadline: defaultTransientErrorRetryDeadline,
-		LifecyclePolicy:             lifecycle.Options{AllowDirectPublicationFromDraft: true},
+		Client:        mockClient,
+		ContentAccess: cache,
+		Cfg:           cfg,
+		GCfg:          gcfg,
 	}
+}
+
+// newMockPRRStore creates a mock PRRStore that accepts WriteResources and GetResources calls.
+func newMockPRRStore(t *testing.T) *mockprrstore.MockPRRStore {
+	m := mockprrstore.NewMockPRRStore(t)
+	m.EXPECT().WriteResources(mock.Anything, mock.Anything, mock.Anything).Return("v1", nil).Maybe()
+	m.EXPECT().WriteResourcesIfUnchanged(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return("v1", false, nil).Maybe()
+	m.EXPECT().GetResourceVersion(mock.Anything, mock.Anything).Return("", nil).Maybe()
+	// GetResources returns resources so the code path does NOT fallback to the content-access facade.
+	// This simulates the normal path where PRRStore has the package resources.
+	m.EXPECT().GetResources(mock.Anything, mock.Anything).Return(map[string]string{}, nil).Maybe()
+	return m
 }
 
 // readyObjectMeta returns a standard ObjectMeta with finalizer and ownerReference already set,
@@ -108,7 +133,7 @@ func TestReconcileNotFound(t *testing.T) {
 	mockClient.EXPECT().Get(mock.Anything, req.NamespacedName, &porchv1alpha2.PackageRevision{}).
 		Return(apierrors.NewNotFound(schema.GroupResource{}, "missing-pr"))
 
-	r := newTestReconciler(mockClient, mockrepository.NewMockContentCache(t))
+	r := newTestReconciler(t, mockClient, mockrepository.NewMockPackageContentAccess(t))
 	result, err := r.Reconcile(ctx, req)
 
 	assert.NoError(t, err)
@@ -123,7 +148,7 @@ func TestReconcileGetError(t *testing.T) {
 	mockClient.EXPECT().Get(mock.Anything, req.NamespacedName, &porchv1alpha2.PackageRevision{}).
 		Return(errors.New("api server unavailable"))
 
-	r := newTestReconciler(mockClient, mockrepository.NewMockContentCache(t))
+	r := newTestReconciler(t, mockClient, mockrepository.NewMockPackageContentAccess(t))
 	_, err := r.Reconcile(ctx, req)
 
 	assert.Error(t, err)
@@ -167,7 +192,7 @@ func TestReconcileFinalizerAddedWhenMissing(t *testing.T) {
 			assert.True(t, *pr.OwnerReferences[0].BlockOwnerDeletion)
 		}).Return(nil)
 
-	r := newTestReconciler(mockClient, mockrepository.NewMockContentCache(t))
+	r := newTestReconciler(t, mockClient, mockrepository.NewMockPackageContentAccess(t))
 	result, err := r.Reconcile(ctx, req)
 
 	assert.NoError(t, err)
@@ -201,7 +226,7 @@ func TestReconcileFinalizerAddPatchFails(t *testing.T) {
 		}).Return(nil)
 	mockClient.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("conflict"))
 
-	r := newTestReconciler(mockClient, mockrepository.NewMockContentCache(t))
+	r := newTestReconciler(t, mockClient, mockrepository.NewMockPackageContentAccess(t))
 	_, err := r.Reconcile(ctx, req)
 
 	assert.Error(t, err)
@@ -241,7 +266,7 @@ func TestReconcileDeletionBlockedWhenPublishedAndRepoExists(t *testing.T) {
 		}).Return(nil)
 	// No Patch expected — finalizer must NOT be removed.
 
-	r := newTestReconciler(mockClient, mockrepository.NewMockContentCache(t))
+	r := newTestReconciler(t, mockClient, mockrepository.NewMockPackageContentAccess(t))
 	result, err := r.Reconcile(ctx, req)
 
 	assert.NoError(t, err)
@@ -281,10 +306,10 @@ func TestReconcileDeletionAllowedWhenPublishedButRepoGone(t *testing.T) {
 		}).Return(nil)
 	// No List expected — updateLatestRevisionLabels is skipped when repo is gone.
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().DeletePackage(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
-	r := newTestReconciler(mockClient, mockCache)
+	r := newTestReconciler(t, mockClient, mockCache)
 	result, err := r.Reconcile(ctx, req)
 
 	assert.NoError(t, err)
@@ -323,10 +348,10 @@ func TestReconcileDeletionAllowedForDraft(t *testing.T) {
 	// updateLatestRevisionLabels is called after finalizer removal
 	mockClient.EXPECT().List(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevisionList"), mock.Anything, mock.Anything).Return(nil)
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().DeletePackage(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
-	r := newTestReconciler(mockClient, mockCache)
+	r := newTestReconciler(t, mockClient, mockCache)
 	result, err := r.Reconcile(ctx, req)
 
 	assert.NoError(t, err)
@@ -365,10 +390,10 @@ func TestReconcileDeletionAllowedWhenDeletionProposed(t *testing.T) {
 	// updateLatestRevisionLabels is called after finalizer removal
 	mockClient.EXPECT().List(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevisionList"), mock.Anything, mock.Anything).Return(nil)
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().DeletePackage(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
-	r := newTestReconciler(mockClient, mockCache)
+	r := newTestReconciler(t, mockClient, mockCache)
 	result, err := r.Reconcile(ctx, req)
 
 	assert.NoError(t, err)
@@ -403,10 +428,10 @@ func TestReconcileDeletionRemoveFinalizerPatchFails(t *testing.T) {
 	// The finalizer-removal patch fails.
 	mockClient.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("conflict"))
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().DeletePackage(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
-	r := newTestReconciler(mockClient, mockCache)
+	r := newTestReconciler(t, mockClient, mockCache)
 	_, err := r.Reconcile(ctx, req)
 
 	assert.Error(t, err)
@@ -440,10 +465,10 @@ func TestReconcileDeletionProposedNoFinalizer(t *testing.T) {
 	// updateLatestRevisionLabels is called after finalizer removal
 	mockClient.EXPECT().List(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevisionList"), mock.Anything, mock.Anything).Return(nil)
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().DeletePackage(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
-	r := newTestReconciler(mockClient, mockCache)
+	r := newTestReconciler(t, mockClient, mockCache)
 	result, err := r.Reconcile(ctx, req)
 
 	assert.NoError(t, err)
@@ -474,10 +499,10 @@ func TestReconcileDeletionGitCleanupFailsBlocksFinalizer(t *testing.T) {
 		}).Return(nil)
 	// No Patch expected — git cleanup fails so finalizer must NOT be removed.
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().DeletePackage(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(errors.New("git push failed"))
 
-	r := newTestReconciler(mockClient, mockCache)
+	r := newTestReconciler(t, mockClient, mockCache)
 	_, err := r.Reconcile(ctx, req)
 
 	assert.Error(t, err)
@@ -516,11 +541,11 @@ func TestReconcileDeletionGitCleanupFailsBestEffortForPublishedRepoGone(t *testi
 			assert.NotContains(t, obj.GetFinalizers(), porchv1alpha2.PackageRevisionFinalizer)
 		}).Return(nil)
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	// Git cleanup fails, but since repo is gone this is best-effort — finalizer should still be removed.
 	mockCache.EXPECT().DeletePackage(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(errors.New("repo not in cache"))
 
-	r := newTestReconciler(mockClient, mockCache)
+	r := newTestReconciler(t, mockClient, mockCache)
 	result, err := r.Reconcile(ctx, req)
 
 	assert.NoError(t, err)
@@ -558,10 +583,10 @@ func TestReconcileDeletionAllowedForProposed(t *testing.T) {
 		}).Return(nil)
 	mockClient.EXPECT().List(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevisionList"), mock.Anything, mock.Anything).Return(nil)
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().DeletePackage(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
-	r := newTestReconciler(mockClient, mockCache)
+	r := newTestReconciler(t, mockClient, mockCache)
 	result, err := r.Reconcile(ctx, req)
 
 	assert.NoError(t, err)
@@ -597,13 +622,13 @@ func TestReconcileDeletionPassesCorrectRepoKey(t *testing.T) {
 	mockClient.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything).Return(nil)
 	mockClient.EXPECT().List(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevisionList"), mock.Anything, mock.Anything).Return(nil)
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().DeletePackage(mock.Anything,
 		key.RepositoryKey{Namespace: "my-ns", Name: "my-repo"},
 		"my-pkg", "ws-v1",
 	).Return(nil)
 
-	r := newTestReconciler(mockClient, mockCache)
+	r := newTestReconciler(t, mockClient, mockCache)
 	result, err := r.Reconcile(ctx, req)
 
 	assert.NoError(t, err)
@@ -639,10 +664,10 @@ func TestReconcileDeletionPRAlreadyGoneOnPatch(t *testing.T) {
 	// updateLatestRevisionLabels is called after finalizer removal
 	mockClient.EXPECT().List(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevisionList"), mock.Anything, mock.Anything).Return(nil)
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().DeletePackage(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
-	r := newTestReconciler(mockClient, mockCache)
+	r := newTestReconciler(t, mockClient, mockCache)
 	result, err := r.Reconcile(ctx, req)
 
 	assert.NoError(t, err, "NotFound on Patch should be silently ignored")
@@ -677,7 +702,7 @@ func TestReconcileDeletionPublishedTransientAPIError(t *testing.T) {
 		Return(errors.New("api server timeout"))
 	// No Patch, no DeletePackage — error should propagate.
 
-	r := newTestReconciler(mockClient, mockrepository.NewMockContentCache(t))
+	r := newTestReconciler(t, mockClient, mockrepository.NewMockPackageContentAccess(t))
 	_, err := r.Reconcile(ctx, req)
 
 	assert.Error(t, err)
@@ -714,12 +739,12 @@ func TestReconcileDeletionGitPackageNotFoundIsNoop(t *testing.T) {
 		}).Return(nil)
 	mockClient.EXPECT().List(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevisionList"), mock.Anything, mock.Anything).Return(nil)
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	// Package never existed in git — "not found" should be treated as success.
 	mockCache.EXPECT().DeletePackage(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		Return(errors.New("package revision /  not found in repository default/"))
 
-	r := newTestReconciler(mockClient, mockCache)
+	r := newTestReconciler(t, mockClient, mockCache)
 	result, err := r.Reconcile(ctx, req)
 
 	assert.NoError(t, err)
@@ -762,7 +787,7 @@ func TestReconcileOwnerRefAlreadySet(t *testing.T) {
 	// No Patch, no repo Get — finalizer, ownerRef, repository label, and
 	// latest-revision label already present.
 
-	r := newTestReconciler(mockClient, mockrepository.NewMockContentCache(t))
+	r := newTestReconciler(t, mockClient, mockrepository.NewMockPackageContentAccess(t))
 	result, err := r.Reconcile(ctx, req)
 
 	assert.NoError(t, err)
@@ -818,7 +843,7 @@ func TestReconcileOwnerRefIncompleteGetsUpdated(t *testing.T) {
 			assert.True(t, *ref.BlockOwnerDeletion)
 		}).Return(nil)
 
-	r := newTestReconciler(mockClient, mockrepository.NewMockContentCache(t))
+	r := newTestReconciler(t, mockClient, mockrepository.NewMockPackageContentAccess(t))
 	result, err := r.Reconcile(ctx, req)
 
 	assert.NoError(t, err)
@@ -876,7 +901,7 @@ func TestReconcileOwnerRefWrongAPIVersionGetsUpdated(t *testing.T) {
 			assert.True(t, *ref.BlockOwnerDeletion)
 		}).Return(nil)
 
-	r := newTestReconciler(mockClient, mockrepository.NewMockContentCache(t))
+	r := newTestReconciler(t, mockClient, mockrepository.NewMockPackageContentAccess(t))
 	result, err := r.Reconcile(ctx, req)
 
 	assert.NoError(t, err)
@@ -934,7 +959,7 @@ func TestReconcileOwnerRefEmptyUIDGetsUpdated(t *testing.T) {
 			assert.True(t, *ref.BlockOwnerDeletion)
 		}).Return(nil)
 
-	r := newTestReconciler(mockClient, mockrepository.NewMockContentCache(t))
+	r := newTestReconciler(t, mockClient, mockrepository.NewMockPackageContentAccess(t))
 	result, err := r.Reconcile(ctx, req)
 
 	assert.NoError(t, err)
@@ -965,7 +990,7 @@ func TestReconcileOwnerRefRepoLookupFails(t *testing.T) {
 			assert.Empty(t, pr.OwnerReferences, "ownerRef should not be set when repo lookup fails")
 		}).Return(nil)
 
-	r := newTestReconciler(mockClient, mockrepository.NewMockContentCache(t))
+	r := newTestReconciler(t, mockClient, mockrepository.NewMockPackageContentAccess(t))
 	result, err := r.Reconcile(ctx, req)
 
 	assert.NoError(t, err)
@@ -1004,7 +1029,7 @@ func TestReconcileEmptyLifecycle(t *testing.T) {
 			*obj.(*porchv1alpha2.PackageRevision) = *pr
 		}).Return(nil)
 
-	r := newTestReconciler(mockClient, mockrepository.NewMockContentCache(t))
+	r := newTestReconciler(t, mockClient, mockrepository.NewMockPackageContentAccess(t))
 	result, err := r.Reconcile(ctx, req)
 
 	assert.NoError(t, err)
@@ -1056,7 +1081,7 @@ func TestReconcileBackfillsLatestRevisionLabel(t *testing.T) {
 			assert.Equal(t, "false", obj.(*porchv1alpha2.PackageRevision).Labels[porchv1alpha2.LatestPackageRevisionKey])
 		}).Return(nil).Once()
 
-	r := newTestReconciler(mockClient, mockrepository.NewMockContentCache(t))
+	r := newTestReconciler(t, mockClient, mockrepository.NewMockPackageContentAccess(t))
 	result, err := r.Reconcile(ctx, req)
 
 	assert.NoError(t, err)
@@ -1099,7 +1124,7 @@ func TestReconcileBackfillLabelErrorRequeues(t *testing.T) {
 	mockClient.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything).
 		Return(assert.AnError).Once()
 
-	r := newTestReconciler(mockClient, mockrepository.NewMockContentCache(t))
+	r := newTestReconciler(t, mockClient, mockrepository.NewMockPackageContentAccess(t))
 	_, err := r.Reconcile(ctx, req)
 
 	assert.Error(t, err)
@@ -1127,7 +1152,7 @@ func TestCreateMainPackageRevisionDoesNotStompDeletionProposed(t *testing.T) {
 
 	mainContent := mockMainContent(t)
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().GetMainPackageContent(mock.Anything, repoKey, "my-pkg", "ws-1").Return(mainContent, nil)
 
 	mockClient := mockclient.NewMockClient(t)
@@ -1149,7 +1174,7 @@ func TestCreateMainPackageRevisionDoesNotStompDeletionProposed(t *testing.T) {
 	// No Create, no Patch, no Status() expectations — the main CR must be untouched.
 	// Any such call would be an unexpected mock call and fail the test.
 
-	r := newTestReconciler(mockClient, mockCache)
+	r := newTestReconciler(t, mockClient, mockCache)
 	err := r.createMainPackageRevision(ctx, publishedPR, repoKey)
 	assert.NoError(t, err)
 }
@@ -1179,7 +1204,7 @@ func TestCreateMainPackageRevisionRefreshesWhenPublished(t *testing.T) {
 
 	mainContent := mockMainContent(t)
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().GetMainPackageContent(mock.Anything, repoKey, "my-pkg", "ws-1").Return(mainContent, nil)
 
 	mockClient := mockclient.NewMockClient(t)
@@ -1214,7 +1239,7 @@ func TestCreateMainPackageRevisionRefreshesWhenPublished(t *testing.T) {
 		}).Return(nil)
 	mockClient.EXPECT().Status().Return(mockStatusWriter)
 
-	r := newTestReconciler(mockClient, mockCache)
+	r := newTestReconciler(t, mockClient, mockCache)
 	err := r.createMainPackageRevision(ctx, publishedPR, repoKey)
 	assert.NoError(t, err)
 
@@ -1287,7 +1312,7 @@ func TestReconcileNoSource(t *testing.T) {
 	mockContent.EXPECT().Lifecycle(mock.Anything).Return("Draft")
 	setupMockContentDefaults(mockContent)
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	// No CreateNewDraft expected
 	mockCache.EXPECT().GetPackageContent(mock.Anything, mock.Anything, "my-pkg", "ws-1").Return(mockContent, nil)
 
@@ -1295,7 +1320,7 @@ func TestReconcileNoSource(t *testing.T) {
 	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 	mockClient.EXPECT().Status().Return(mockStatusWriter)
 
-	r := newTestReconciler(mockClient, mockCache)
+	r := newTestReconciler(t, mockClient, mockCache)
 	result, err := r.Reconcile(ctx, req)
 
 	assert.NoError(t, err)
@@ -1330,7 +1355,7 @@ func TestCreateMainPackageRevision_CreateNew(t *testing.T) {
 	}
 
 	mockClient := mockclient.NewMockClient(t)
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 
 	// Mock GetMainPackageContent
 	mainContent := mockMainContent(t)
@@ -1369,8 +1394,8 @@ func TestCreateMainPackageRevision_CreateNew(t *testing.T) {
 	mockClient.EXPECT().Status().Return(mockStatusWriter)
 
 	r := &PackageRevisionReconciler{
-		Client:       mockClient,
-		ContentCache: mockCache,
+		Client:        mockClient,
+		ContentAccess: mockCache,
 	}
 
 	err := r.createMainPackageRevision(ctx, publishedPR, repoKey)
@@ -1410,7 +1435,7 @@ func TestCreateMainPackageRevision_AlreadyExists(t *testing.T) {
 	}
 
 	mockClient := mockclient.NewMockClient(t)
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 
 	// Mock GetMainPackageContent
 	mainContent := mockMainContent(t)
@@ -1445,8 +1470,8 @@ func TestCreateMainPackageRevision_AlreadyExists(t *testing.T) {
 	mockClient.EXPECT().Status().Return(mockStatusWriter)
 
 	r := &PackageRevisionReconciler{
-		Client:       mockClient,
-		ContentCache: mockCache,
+		Client:        mockClient,
+		ContentAccess: mockCache,
 	}
 
 	err := r.createMainPackageRevision(ctx, publishedPR, repoKey)
@@ -1488,7 +1513,7 @@ func TestCreateMainPackageRevision_ExistingButDeleting(t *testing.T) {
 	}
 
 	mockClient := mockclient.NewMockClient(t)
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 
 	// Mock GetMainPackageContent
 	mainContent := mockMainContent(t)
@@ -1513,8 +1538,8 @@ func TestCreateMainPackageRevision_ExistingButDeleting(t *testing.T) {
 	// No status patch expected when being deleted
 
 	r := &PackageRevisionReconciler{
-		Client:       mockClient,
-		ContentCache: mockCache,
+		Client:        mockClient,
+		ContentAccess: mockCache,
 	}
 
 	err := r.createMainPackageRevision(ctx, publishedPR, repoKey)
@@ -1535,15 +1560,15 @@ func TestCreateMainPackageRevision_GetMainContentError(t *testing.T) {
 	}
 
 	mockClient := mockclient.NewMockClient(t)
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 
 	// Mock GetMainPackageContent to return error
 	mockCache.EXPECT().GetMainPackageContent(mock.Anything, repoKey, "my-pkg", mock.Anything).
 		Return(nil, errors.New("content cache error"))
 
 	r := &PackageRevisionReconciler{
-		Client:       mockClient,
-		ContentCache: mockCache,
+		Client:        mockClient,
+		ContentAccess: mockCache,
 	}
 
 	err := r.createMainPackageRevision(ctx, publishedPR, repoKey)
@@ -1642,4 +1667,178 @@ func TestPatchMainStatus_PatchError(t *testing.T) {
 		kptfilev1.Locator{}, kptfilev1.Locator{}, false, 0)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "patch failed")
+}
+
+// A failed final status write must be retried with backoff: status-only changes are filtered from
+// the watch, so nothing else would wake the revision. Successful writes do not requeue.
+func TestReconcileLifecycleStatusWriteFailureRequeues(t *testing.T) {
+	tests := []struct {
+		name     string
+		current  string
+		desired  porchv1alpha2.PackageRevisionLifecycle
+		patchErr error
+		want     ctrl.Result
+	}{
+		{"transition, write fails", "Draft", porchv1alpha2.PackageRevisionLifecycleProposed, errors.New("apiserver unavailable"), ctrl.Result{RequeueAfter: reconciledRetryInterval}},
+		{"transition, write succeeds", "Draft", porchv1alpha2.PackageRevisionLifecycleProposed, nil, ctrl.Result{}},
+		{"lifecycle matches, write fails", "Draft", porchv1alpha2.PackageRevisionLifecycleDraft, errors.New("apiserver unavailable"), ctrl.Result{RequeueAfter: reconciledRetryInterval}},
+		{"lifecycle matches, write succeeds", "Draft", porchv1alpha2.PackageRevisionLifecycleDraft, nil, ctrl.Result{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "test-pr", Namespace: "default"}}
+			pr := &porchv1alpha2.PackageRevision{
+				ObjectMeta: readyObjectMeta("test-pr", "default", "my-repo"),
+				Spec: porchv1alpha2.PackageRevisionSpec{
+					PackageName: "my-pkg", RepositoryName: "my-repo", WorkspaceName: "ws-1", Lifecycle: tt.desired,
+				},
+			}
+
+			mockClient := mockclient.NewMockClient(t)
+			mockClient.EXPECT().Get(mock.Anything, req.NamespacedName, mock.AnythingOfType("*v1alpha2.PackageRevision")).
+				Run(func(_ context.Context, _ types.NamespacedName, obj client.Object, _ ...client.GetOption) {
+					*obj.(*porchv1alpha2.PackageRevision) = *pr
+				}).Return(nil)
+
+			current := mockrepository.NewMockPackageContent(t)
+			current.EXPECT().Lifecycle(mock.Anything).Return(tt.current)
+			setupMockContentDefaults(current)
+
+			mockCache := mockrepository.NewMockPackageContentAccess(t)
+			mockCache.EXPECT().GetPackageContent(mock.Anything, mock.Anything, "my-pkg", "ws-1").Return(current, nil)
+			if tt.current != string(tt.desired) {
+				updated := mockrepository.NewMockPackageContent(t)
+				updated.EXPECT().Lifecycle(mock.Anything).Return(string(tt.desired)).Maybe()
+				setupMockContentDefaults(updated)
+				mockCache.EXPECT().UpdateLifecycle(mock.Anything, mock.Anything, "my-pkg", "ws-1", string(tt.desired)).Return(updated, nil)
+			}
+
+			mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+			mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(tt.patchErr)
+			mockClient.EXPECT().Status().Return(mockStatusWriter)
+
+			r := newTestReconciler(t, mockClient, mockCache)
+			result, err := r.Reconcile(t.Context(), req)
+
+			assert.NoError(t, err)
+			assert.Equal(t, tt.want, result)
+		})
+	}
+}
+
+// readPackageResources reads content through the content-access facade, which is
+// PRRStore-backed in production (single source of truth, no git fallback).
+func TestReadPackageResourcesRender_FromContentFacade(t *testing.T) {
+	ctx := context.Background()
+	repoKey := key.RepositoryKey{Namespace: "default", Name: "my-repo"}
+	pkg := "path/to/my-package"
+	workspace := "v1"
+
+	expectedResources := map[string]string{
+		"Kptfile":       "apiVersion: kpt.dev/v1\nkind: Kptfile",
+		"resource.yaml": "apiVersion: v1\nkind: ConfigMap",
+	}
+
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	mockContent := mockrepository.NewMockPackageContent(t)
+	mockContent.EXPECT().GetResourceContents(ctx).Return(expectedResources, nil)
+	mockCache.EXPECT().GetPackageContent(ctx, repoKey, pkg, workspace).Return(mockContent, nil)
+
+	r := &PackageRevisionReconciler{
+		ContentAccess: mockCache,
+	}
+
+	resources, err := r.readPackageResources(ctx, repoKey, pkg, workspace)
+
+	assert.NoError(t, err)
+	assert.Equal(t, expectedResources, resources)
+}
+
+// Test writeRenderedResources - uses mockery PRRStore mock
+func TestWriteRenderedResourcesRender_ToPRRStore(t *testing.T) {
+	ctx := context.Background()
+	repoKey := key.RepositoryKey{Namespace: "default", Name: "my-repo"}
+	pkg := "path/to/my-package"
+	workspace := "v1"
+
+	resources := map[string]string{
+		"rendered.yaml": "apiVersion: v1\nkind: ConfigMap",
+	}
+
+	mockPRRStore := mockprrstore.NewMockPRRStore(t)
+	mockPRRStore.EXPECT().WriteResourcesIfUnchanged(ctx, mock.Anything, resources, "").Return("v2", false, nil)
+
+	r := &PackageRevisionReconciler{
+		PRRStore: mockPRRStore,
+	}
+
+	conflict, err := r.writeRenderedResources(ctx, repoKey, pkg, workspace, resources, "")
+
+	assert.NoError(t, err)
+	assert.False(t, conflict)
+}
+
+const renderTestKptfile = "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: my-pkg\n"
+
+// The version the render is based on must be taken before the content is read. Taken
+// after, a push landing between the two reads pairs the old content with the new version,
+// and the compare-and-swap then accepts a stale render over the push.
+func TestExecuteRenderCapturesBaseVersionBeforeReadingContent(t *testing.T) {
+	var events []string
+
+	mockContent := mockrepository.NewMockPackageContent(t)
+	mockContent.EXPECT().GetResourceContents(mock.Anything).
+		Run(func(context.Context) { events = append(events, "read content") }).
+		Return(map[string]string{"Kptfile": renderTestKptfile}, nil)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	mockCache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(mockContent, nil)
+
+	var writtenAgainst string
+	mockPRRStore := mockprrstore.NewMockPRRStore(t)
+	mockPRRStore.EXPECT().GetResourceVersion(mock.Anything, mock.Anything).
+		Run(func(context.Context, key.PackageRevisionKey) { events = append(events, "read version") }).
+		Return("v-base", nil)
+	mockPRRStore.EXPECT().WriteResourcesIfUnchanged(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		Run(func(_ context.Context, _ key.PackageRevisionKey, _ map[string]string, expected string) {
+			writtenAgainst = expected
+		}).
+		Return("v-new", false, nil)
+
+	r := &PackageRevisionReconciler{
+		Client:        mockclient.NewMockClient(t),
+		ContentAccess: mockCache,
+		Renderer:      &mockRenderer{resources: map[string]string{"Kptfile": renderTestKptfile}},
+		apiReader:     noStaleReader(t),
+		PRRStore:      mockPRRStore,
+	}
+
+	result, err := r.executeRender(t.Context(), renderTestPR("", "", "", "init", metav1.ConditionUnknown), testRepoKey)
+
+	require.NoError(t, err)
+	assert.Nil(t, result)
+	assert.Equal(t, []string{"read version", "read content"}, events)
+	assert.Equal(t, "v-base", writtenAgainst, "the write is conditional on the version the render started from")
+}
+
+// Partial output written on a render failure is held to the same rule as a complete
+// render: it is compared against the version the render started from, not the latest one,
+// and when a push has superseded that version it is discarded and its Kptfile fields are
+// not synced to the PackageRevision.
+func TestPersistAndSyncKptfileDiscardsSupersededPartialOutput(t *testing.T) {
+	var writtenAgainst string
+	mockPRRStore := mockprrstore.NewMockPRRStore(t) // no GetResourceVersion expectation: the latest version must not be fetched
+	mockPRRStore.EXPECT().WriteResourcesIfUnchanged(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		Run(func(_ context.Context, _ key.PackageRevisionKey, _ map[string]string, expected string) {
+			writtenAgainst = expected
+		}).
+		Return("", true, nil)
+
+	// A strict client: a Kptfile sync would patch the PackageRevision and fail the test.
+	r := &PackageRevisionReconciler{Client: mockclient.NewMockClient(t), PRRStore: mockPRRStore}
+	withGate := renderTestKptfile + "info:\n  readinessGates:\n  - conditionType: Test\n"
+
+	r.persistAndSyncKptfile(t.Context(), renderTestPR("", "", "", "init", metav1.ConditionUnknown), testRepoKey,
+		map[string]string{"Kptfile": withGate}, "v-base")
+
+	assert.Equal(t, "v-base", writtenAgainst)
 }

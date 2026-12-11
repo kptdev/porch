@@ -174,12 +174,12 @@ func TestApplySourceCopy(t *testing.T) {
 	mockContent := mockrepository.NewMockPackageContent(t)
 	mockContent.EXPECT().GetResourceContents(ctx).Return(map[string]string{"Kptfile": "test-content"}, nil)
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().GetPackageContent(ctx,
 		key.RepositoryKey{Namespace: "default", Name: "repo"}, "pkg", "v1",
 	).Return(mockContent, nil)
 
-	r := &PackageRevisionReconciler{Client: mc, ContentCache: mockCache}
+	r := &PackageRevisionReconciler{Client: mc, ContentAccess: mockCache}
 
 	pr := &porchv1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{Name: "repo.pkg.v2", Namespace: "default"},
@@ -336,12 +336,12 @@ func TestApplySourceCloneUpstreamRef(t *testing.T) {
 		nil,
 	)
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().GetPackageContent(ctx,
 		key.RepositoryKey{Namespace: "default", Name: "upstream-repo"}, "upstream-pkg", "v1",
 	).Return(mockContent, nil)
 
-	r := &PackageRevisionReconciler{Client: mc, ContentCache: mockCache}
+	r := &PackageRevisionReconciler{Client: mc, ContentAccess: mockCache}
 
 	pr := &porchv1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{Name: "my-repo.my-pkg.v1", Namespace: "default"},
@@ -502,12 +502,12 @@ func TestApplySourceCloneUpstreamRefGetContentError(t *testing.T) {
 			return nil
 		})
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().GetPackageContent(ctx,
 		key.RepositoryKey{Namespace: "default", Name: "upstream-repo"}, "pkg", "v1",
 	).Return(nil, assert.AnError)
 
-	r := &PackageRevisionReconciler{Client: mc, ContentCache: mockCache}
+	r := &PackageRevisionReconciler{Client: mc, ContentAccess: mockCache}
 
 	pr := &porchv1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{Name: "my-repo.pkg.v1", Namespace: "default"},
@@ -545,12 +545,12 @@ func TestApplySourceCloneUpstreamRefGetLockError(t *testing.T) {
 	mockContent.EXPECT().GetResourceContents(ctx).Return(map[string]string{"Kptfile": "test"}, nil)
 	mockContent.EXPECT().GetLock(ctx).Return(kptfilev1.Upstream{}, kptfilev1.Locator{}, assert.AnError)
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().GetPackageContent(ctx,
 		key.RepositoryKey{Namespace: "default", Name: "upstream-repo"}, "pkg", "v1",
 	).Return(mockContent, nil)
 
-	r := &PackageRevisionReconciler{Client: mc, ContentCache: mockCache}
+	r := &PackageRevisionReconciler{Client: mc, ContentAccess: mockCache}
 
 	pr := &porchv1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{Name: "my-repo.pkg.v1", Namespace: "default"},
@@ -620,12 +620,12 @@ func TestApplySourceCloneUpstreamRefGetResourcesError(t *testing.T) {
 	mockContent := mockrepository.NewMockPackageContent(t)
 	mockContent.EXPECT().GetResourceContents(ctx).Return(nil, assert.AnError)
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().GetPackageContent(ctx,
 		key.RepositoryKey{Namespace: "default", Name: "upstream-repo"}, "pkg", "v1",
 	).Return(mockContent, nil)
 
-	r := &PackageRevisionReconciler{Client: mc, ContentCache: mockCache}
+	r := &PackageRevisionReconciler{Client: mc, ContentAccess: mockCache}
 
 	pr := &porchv1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{Name: "my-repo.pkg.v1", Namespace: "default"},
@@ -734,7 +734,7 @@ func TestApplySourceUpgrade(t *testing.T) {
 		"local.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: local\n",
 	}, nil)
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().GetPackageContent(ctx,
 		key.RepositoryKey{Namespace: "default", Name: "upstream"}, "pkg", "v1",
 	).Return(oldContent, nil)
@@ -745,7 +745,7 @@ func TestApplySourceUpgrade(t *testing.T) {
 		key.RepositoryKey{Namespace: "default", Name: "downstream"}, "pkg", "v1",
 	).Return(currentContent, nil)
 
-	r := &PackageRevisionReconciler{Client: mc, ContentCache: mockCache}
+	r := &PackageRevisionReconciler{Client: mc, ContentAccess: mockCache}
 
 	pr := &porchv1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{Name: "downstream.pkg.v2", Namespace: "default"},
@@ -894,12 +894,12 @@ func TestApplySourceUpgradeReadResourcesError(t *testing.T) {
 			})
 	}
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().GetPackageContent(ctx,
 		key.RepositoryKey{Namespace: "default", Name: "upstream"}, "pkg", "v1",
 	).Return(nil, assert.AnError)
 
-	r := &PackageRevisionReconciler{Client: mc, ContentCache: mockCache}
+	r := &PackageRevisionReconciler{Client: mc, ContentAccess: mockCache}
 
 	pr := &porchv1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{Name: "downstream.pkg.v2", Namespace: "default"},
@@ -968,7 +968,7 @@ func TestApplySourceUpgradeGetLockError(t *testing.T) {
 	currentContent := mockrepository.NewMockPackageContent(t)
 	currentContent.EXPECT().GetResourceContents(ctx).Return(map[string]string{"Kptfile": kptfileContent}, nil)
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().GetPackageContent(ctx,
 		key.RepositoryKey{Namespace: "default", Name: "upstream"}, "pkg", "v1",
 	).Return(oldContent, nil)
@@ -979,7 +979,7 @@ func TestApplySourceUpgradeGetLockError(t *testing.T) {
 		key.RepositoryKey{Namespace: "default", Name: "downstream"}, "pkg", "v1",
 	).Return(currentContent, nil)
 
-	r := &PackageRevisionReconciler{Client: mc, ContentCache: mockCache}
+	r := &PackageRevisionReconciler{Client: mc, ContentAccess: mockCache}
 
 	pr := &porchv1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{Name: "downstream.pkg.v2", Namespace: "default"},
@@ -1131,7 +1131,7 @@ func TestReconcileInitSource(t *testing.T) {
 
 	mockDraft := &fakeDraftSlim{}
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().CreateNewDraft(mock.Anything, key.RepositoryKey{Namespace: "default", Name: "my-repo"}, "my-pkg", "ws-1", "Draft").Return(mockDraft, nil)
 	mockCache.EXPECT().CloseDraft(mock.Anything, key.RepositoryKey{Namespace: "default", Name: "my-repo"}, mockDraft, 0).Return(nil)
 
@@ -1158,7 +1158,7 @@ func TestReconcileInitSource(t *testing.T) {
 	// The latest-revision label is already present (readyObjectMeta), so the
 	// top-of-Reconcile backfill is a no-op and performs no label Patch.
 
-	r := newTestReconciler(mockClient, mockCache)
+	r := newTestReconciler(t, mockClient, mockCache)
 	result, err := r.Reconcile(ctx, req)
 
 	assert.NoError(t, err)
@@ -1215,7 +1215,7 @@ func TestReconcileInitSourceAlreadyCreated(t *testing.T) {
 	mockContent.EXPECT().Lifecycle(mock.Anything).Return("Draft")
 	setupMockContentDefaults(mockContent)
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	// No CreateNewDraft expected — source already applied
 	mockCache.EXPECT().GetPackageContent(mock.Anything, mock.Anything, "my-pkg", "ws-1").Return(mockContent, nil)
 
@@ -1223,7 +1223,7 @@ func TestReconcileInitSourceAlreadyCreated(t *testing.T) {
 	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 	mockClient.EXPECT().Status().Return(mockStatusWriter)
 
-	r := newTestReconciler(mockClient, mockCache)
+	r := newTestReconciler(t, mockClient, mockCache)
 	result, err := r.Reconcile(ctx, req)
 
 	assert.NoError(t, err)
@@ -1254,7 +1254,7 @@ func TestReconcileInitSourceCreateDraftFails(t *testing.T) {
 		}).Return(nil)
 	expectRepoGet(mockClient, "default", "my-repo", true)
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().CreateNewDraft(mock.Anything, mock.Anything, "my-pkg", "ws-1", "Draft").
 		Return(nil, errors.New("repo not found"))
 
@@ -1272,7 +1272,7 @@ func TestReconcileInitSourceCreateDraftFails(t *testing.T) {
 		}).Return(nil)
 	mockClient.EXPECT().Status().Return(mockStatusWriter)
 
-	r := newTestReconciler(mockClient, mockCache)
+	r := newTestReconciler(t, mockClient, mockCache)
 	result, err := r.Reconcile(ctx, req)
 
 	assert.NoError(t, err)
@@ -1306,7 +1306,7 @@ func TestSourceFailureDoesNotWriteCreationSource(t *testing.T) {
 		}).Return(nil)
 	expectRepoGet(mockClient, "default", "my-repo", true)
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().CreateNewDraft(mock.Anything, mock.Anything, "my-pkg", "ws-1", "Draft").
 		Return(nil, errors.New("transient error"))
 
@@ -1318,7 +1318,7 @@ func TestSourceFailureDoesNotWriteCreationSource(t *testing.T) {
 		}).Return(nil)
 	mockClient.EXPECT().Status().Return(mockStatusWriter)
 
-	r := newTestReconciler(mockClient, mockCache)
+	r := newTestReconciler(t, mockClient, mockCache)
 	_, err := r.Reconcile(ctx, req)
 
 	assert.NoError(t, err)
@@ -1362,7 +1362,7 @@ func TestSourceSuccessDoesNotWriteSubpackageHash(t *testing.T) {
 		}).Return(nil).Once()
 	expectRepoGet(mockClient, "default", "my-repo", true)
 
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().CreateNewDraft(mock.Anything, mock.Anything, "my-pkg", "ws-1", "Draft").Return(mockDraft, nil)
 	mockCache.EXPECT().CloseDraft(mock.Anything, mock.Anything, mockDraft, 0).Return(nil)
 
@@ -1391,7 +1391,7 @@ func TestSourceSuccessDoesNotWriteSubpackageHash(t *testing.T) {
 	// The latest-revision label is already present (readyObjectMeta), so the
 	// top-of-Reconcile backfill is a no-op and performs no label Patch.
 
-	r := newTestReconciler(mockClient, mockCache)
+	r := newTestReconciler(t, mockClient, mockCache)
 	_, err := r.Reconcile(ctx, req)
 
 	assert.NoError(t, err)
@@ -1423,14 +1423,14 @@ func TestReconcileSourceUpdateResourcesFails(t *testing.T) {
 	expectRepoGet(mockClient, "default", "my-repo", true)
 
 	badDraft := &fakeDraftSlim{updateErr: errors.New("write failed")}
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().CreateNewDraft(mock.Anything, mock.Anything, "my-pkg", "ws-1", "Draft").Return(badDraft, nil)
 
 	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
 	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 	mockClient.EXPECT().Status().Return(mockStatusWriter)
 
-	r := newTestReconciler(mockClient, mockCache)
+	r := newTestReconciler(t, mockClient, mockCache)
 	result, err := r.Reconcile(ctx, req)
 
 	assert.NoError(t, err) // error handled internally, status updated
@@ -1460,7 +1460,7 @@ func TestReconcileSourceCloseDraftFails(t *testing.T) {
 	expectRepoGet(mockClient, "default", "my-repo", true)
 
 	mockDraft := &fakeDraftSlim{}
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 	mockCache.EXPECT().CreateNewDraft(mock.Anything, mock.Anything, "my-pkg", "ws-1", "Draft").Return(mockDraft, nil)
 	mockCache.EXPECT().CloseDraft(mock.Anything, mock.Anything, mockDraft, 0).Return(errors.New("git push failed"))
 
@@ -1468,7 +1468,7 @@ func TestReconcileSourceCloseDraftFails(t *testing.T) {
 	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 	mockClient.EXPECT().Status().Return(mockStatusWriter)
 
-	r := newTestReconciler(mockClient, mockCache)
+	r := newTestReconciler(t, mockClient, mockCache)
 	result, err := r.Reconcile(ctx, req)
 
 	assert.NoError(t, err)
@@ -1508,7 +1508,7 @@ func TestVerifyRepoMigrated(t *testing.T) {
 			}
 			call.Return(tt.getErr)
 
-			r := newTestReconciler(mockClient, mockrepository.NewMockContentCache(t))
+			r := newTestReconciler(t, mockClient, mockrepository.NewMockPackageContentAccess(t))
 			err := r.verifyRepoMigrated(ctx, repoKey)
 			if tt.errContains == "" {
 				assert.NoError(t, err)
@@ -1563,9 +1563,9 @@ func TestReconcileSourceBlockedOnNonMigratedRepo(t *testing.T) {
 	mockClient.EXPECT().Status().Return(mockStatusWriter)
 
 	// mockCache with NO expectations: CreateNewDraft must never be called.
-	mockCache := mockrepository.NewMockContentCache(t)
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
 
-	r := newTestReconciler(mockClient, mockCache)
+	r := newTestReconciler(t, mockClient, mockCache)
 	result, err := r.Reconcile(ctx, req)
 
 	assert.NoError(t, err) // error handled internally via status
@@ -1598,7 +1598,7 @@ func TestReconcileSourceSkipsWithNoSideEffects(t *testing.T) {
 				pr.Status.CreationSource = "init"
 			}
 
-			r := newTestReconciler(mockclient.NewMockClient(t), mockrepository.NewMockContentCache(t))
+			r := newTestReconciler(t, mockclient.NewMockClient(t), mockrepository.NewMockPackageContentAccess(t))
 			result, err := r.reconcileSource(t.Context(), pr, testRepoKey)
 
 			assert.NoError(t, err)
@@ -1638,7 +1638,7 @@ func TestReconcileSourceEmptySourceFails(t *testing.T) {
 	mockClient.EXPECT().Status().Return(mockStatusWriter)
 
 	// No cache expectations: CreateNewDraft must never be called.
-	r := newTestReconciler(mockClient, mockrepository.NewMockContentCache(t))
+	r := newTestReconciler(t, mockClient, mockrepository.NewMockPackageContentAccess(t))
 	result, err := r.reconcileSource(t.Context(), pr, testRepoKey)
 
 	assert.Error(t, err)

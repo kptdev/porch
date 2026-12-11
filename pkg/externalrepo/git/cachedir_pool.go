@@ -19,6 +19,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/go-git/go-git/v5"
 	"k8s.io/klog/v2"
@@ -34,6 +36,26 @@ type sharedDirectory struct {
 	repo     *git.Repository
 	mutex    sync.RWMutex
 	refCount int // number of gitRepository instances using this directory
+	// lastFetch is the start time (unix nanos) of the latest successful fetch.
+	lastFetch atomic.Int64
+	// freshFetch serialises Fresh fetches so a concurrent burst shares one.
+	freshFetch sync.Mutex
+}
+
+// markFetched records a successful fetch that started at start.
+func (s *sharedDirectory) markFetched(start time.Time) {
+	for {
+		prev := s.lastFetch.Load()
+		if start.UnixNano() <= prev || s.lastFetch.CompareAndSwap(prev, start.UnixNano()) {
+			return
+		}
+	}
+}
+
+// fetchedWithin reports whether a fetch that started within maxAge has succeeded.
+func (s *sharedDirectory) fetchedWithin(maxAge time.Duration) bool {
+	last := s.lastFetch.Load()
+	return last != 0 && time.Since(time.Unix(0, last)) < maxAge
 }
 
 var globalDirectoryPool = &directoryPool{

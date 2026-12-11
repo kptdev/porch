@@ -236,15 +236,64 @@ CREATE OR REPLACE TRIGGER package_revisions_delete
    AFTER DELETE ON package_revisions FOR EACH ROW
    EXECUTE PROCEDURE check_package_revisions_delete();
 
+-- File contents of package revisions, stored once per distinct content (content addressed).
+-- content_hash is the SHA-256 of the UTF-8 bytes of value. Rows are referenced by resources.content_hash.
+-- There is deliberately no foreign key from resources: blobs shared by many package revisions would turn
+-- every write into a lock on a hot row. Orphaned blobs are removed by the periodic sweep in dbcache.
+CREATE TABLE IF NOT EXISTS resource_blobs (
+    content_hash BYTEA     PRIMARY KEY CHECK (octet_length(content_hash) = 32),
+    value        TEXT      NOT NULL,
+    created      TIMESTAMP NOT NULL DEFAULT now()
+);
+
+-- Maps each file of a package revision to its content in resource_blobs.
 CREATE TABLE IF NOT EXISTS resources (
     k8s_name_space TEXT NOT NULL CHECK (k8s_name_space != ''),
     k8s_name       TEXT NOT NULL CHECK (k8s_name != ''),
     revision       INTEGER NOT NULL,
     resource_key   TEXT NOT NULL CHECK (resource_key != ''),
-    resource_value TEXT NOT NULL,
+    content_hash   BYTEA NOT NULL,
     PRIMARY KEY (k8s_name_space, k8s_name, resource_key),
     CONSTRAINT fk_package_rev
         FOREIGN KEY (k8s_name_space, k8s_name)
         REFERENCES package_revisions (k8s_name_space, k8s_name)
         ON DELETE CASCADE
 );
+
+-- Lets the blob sweep find unreferenced blobs without scanning resources.
+CREATE INDEX IF NOT EXISTS idx_resources_content_hash ON resources (content_hash);
+
+-- v1alpha2 PackageRevisionResources content store.
+-- Coexists with legacy `resources` table (v1alpha1). No breaking changes.
+
+CREATE TABLE IF NOT EXISTS package_revision_resources (
+    k8s_name_space TEXT NOT NULL CHECK (k8s_name_space != ''),
+    k8s_name       TEXT NOT NULL CHECK (k8s_name != ''),
+    resource_key   TEXT NOT NULL CHECK (resource_key != ''),
+    resource_value TEXT NOT NULL,
+    PRIMARY KEY (k8s_name_space, k8s_name, resource_key)
+);
+
+-- Render-request coordination token per PR (not related to PackageRevision.revision field).
+-- Used as render-request annotation token in v1alpha2 render handshake.
+-- store_only_lifecycle marks an unpushed Draft or Proposed revision that exists only in
+-- this store (push-drafts-to-git disabled). NULL means git owns it. It is a marker, not
+-- a copy of the lifecycle (the CRD and git remain the record), and is cleared on publish.
+CREATE TABLE IF NOT EXISTS prr_resource_versions (
+    k8s_name_space TEXT NOT NULL CHECK (k8s_name_space != ''),
+    k8s_name       TEXT NOT NULL CHECK (k8s_name != ''),
+    resource_version TEXT NOT NULL,
+    store_only_lifecycle TEXT CHECK (store_only_lifecycle IN ('Draft', 'Proposed')),
+    PRIMARY KEY (k8s_name_space, k8s_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_prr_resources_lookup 
+    ON package_revision_resources (k8s_name_space, k8s_name);
+
+CREATE INDEX IF NOT EXISTS idx_prr_resource_versions_namespace
+    ON prr_resource_versions (k8s_name_space);
+
+-- Partial index: store-only revisions are few, so listing them stays cheap.
+CREATE INDEX IF NOT EXISTS idx_prr_resource_versions_store_only
+    ON prr_resource_versions (k8s_name_space)
+    WHERE store_only_lifecycle IS NOT NULL;

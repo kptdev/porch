@@ -28,6 +28,8 @@ import (
 	porchv1alpha1 "github.com/kptdev/porch/api/porch/v1alpha1"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
+	"github.com/kptdev/porch/config/loader"
+	configtypes "github.com/kptdev/porch/config/types"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/onsi/gomega/types"
@@ -730,6 +732,26 @@ func listGiteaRefs(repoName, refType string) []string {
 		names[i] = r.Name
 	}
 	return names
+}
+
+// controllersPushDraftsToGit reports the porch-controllers push-drafts-to-git setting.
+// It is read from the porch-config ConfigMap, the same file the controllers load at startup.
+// ok is false when the setting cannot be determined, for example when the controllers do
+// not run in-cluster.
+func controllersPushDraftsToGit(ctx context.Context) (enabled, ok bool) {
+	cm := &corev1.ConfigMap{}
+	if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: "porch-system", Name: "porch-config"}, cm); err != nil {
+		return false, false
+	}
+	section, err := loader.Section([]byte(cm.Data["porch.yaml"]), "controllers", "repository")
+	if err != nil {
+		return false, false
+	}
+	var repo configtypes.RepositoryController
+	if err := loader.Load(&repo, section, nil); err != nil {
+		return false, false
+	}
+	return repo.PushDraftsToGit, true
 }
 
 // branchExistsWithin polls gitea for a branch containing substr, returning true

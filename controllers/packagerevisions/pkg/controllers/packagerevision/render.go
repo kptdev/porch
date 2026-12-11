@@ -59,7 +59,8 @@ func (r *PackageRevisionReconciler) reconcileRender(ctx context.Context, pr *por
 	requested, annotationTrigger, sourceTrigger := renderTrigger(pr)
 	if !annotationTrigger && !sourceTrigger {
 		if r.lifecycleMatchesCache(ctx, pr, repoKey) && shouldRefreshRenderedWithoutRender(pr) {
-			r.refreshRenderedGeneration(ctx, pr)
+			// Best-effort: updateRenderStatus logs the failure.
+			_ = r.refreshRenderedGeneration(ctx, pr)
 		}
 		return nil, nil
 	}
@@ -70,9 +71,11 @@ func (r *PackageRevisionReconciler) reconcileRender(ctx context.Context, pr *por
 	log.V(3).Info("render started", "name", pr.Name,
 		"annotationTrigger", annotationTrigger, "sourceTrigger", sourceTrigger, "requested", requested)
 	// Best-effort "rendering" marker; non-fatal since render writes the terminal condition.
-	_ = r.updateRenderStatus(ctx, pr, requested, "",
-		renderedCondition(pr.Generation, metav1.ConditionUnknown, porchv1alpha2.ReasonPending, "rendering"),
-	)
+	if !renderPendingFor(pr, requested) {
+		_ = r.updateRenderStatus(ctx, pr, requested, "",
+			renderedCondition(pr.Generation, metav1.ConditionUnknown, porchv1alpha2.ReasonPending, "rendering"),
+		)
+	}
 
 	result, err := r.executeRender(ctx, pr, repoKey)
 	if err != nil {
@@ -111,14 +114,14 @@ func (r *PackageRevisionReconciler) reconcileRender(ctx context.Context, pr *por
 }
 
 func (r *PackageRevisionReconciler) lifecycleMatchesCache(ctx context.Context, pr *porchv1alpha2.PackageRevision, repoKey key.RepositoryKey) bool {
-	if r.ContentCache == nil {
+	if r.ContentAccess == nil {
 		return true
 	}
 
 	var err error
 	defer measurePkgRevGet(ctx, pr)(&err)
 
-	content, err := r.ContentCache.GetPackageContent(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
+	content, err := r.ContentAccess.GetPackageContent(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
 	if err != nil {
 		return false
 	}
@@ -176,6 +179,20 @@ func isRenderedTrue(pr *porchv1alpha2.PackageRevision) bool {
 	return false
 }
 
+// renderPendingFor reports whether Rendered already shows a pending render of requested at the current generation,
+// e.g. the "awaiting render" marker left by a source operation, so the "rendering" marker would change only its message.
+func renderPendingFor(pr *porchv1alpha2.PackageRevision, requested string) bool {
+	if pr.Status.RenderingPrrResourceVersion != requested {
+		return false
+	}
+	for _, c := range pr.Status.Conditions {
+		if c.Type == porchv1alpha2.ConditionRendered {
+			return c.Status == metav1.ConditionUnknown && c.Reason == porchv1alpha2.ReasonPending && c.ObservedGeneration == pr.Generation
+		}
+	}
+	return false
+}
+
 // renderRequestSettled reports whether a render-request annotation has been applied (or none is pending).
 func renderRequestSettled(pr *porchv1alpha2.PackageRevision) bool {
 	requested := pr.Annotations[porchv1alpha2.AnnotationRenderRequest]
@@ -208,6 +225,14 @@ func (r *PackageRevisionReconciler) executeRender(ctx context.Context, pr *porch
 
 	var err error
 	defer measurePkgRevResourcesUpdate(ctx, pr)(&err)
+
+	// Capture the PRRStore version the render is based on, before reading the content.
+	// The rendered result is written back only if this version is still current (see
+	// writeRenderedResources), so a render based on content superseded by a concurrent
+	// push/render cannot clobber the newer content. Taking the version first means a push
+	// landing between the two reads makes the version older than the content, which the
+	// write rejects; the other order would pair old content with the new version.
+	baseVersion := r.prrResourceVersion(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
 
 	resources, err := r.readPackageResources(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
 	if err != nil {
@@ -242,13 +267,14 @@ func (r *PackageRevisionReconciler) executeRender(ctx context.Context, pr *porch
 		log.Error(result.err, "render pipeline failed", "fnResults", result.results)
 		if isPushOnRenderFailure(pr) {
 			log.Info("persisting partial resources (push-on-render-failure)")
-			r.persistAndSyncKptfile(ctx, pr, repoKey, result.resources)
+			r.persistAndSyncKptfile(ctx, pr, repoKey, result.resources, baseVersion)
 		}
 		r.setRenderFailed(ctx, pr, result.err)
 		return nil, fmt.Errorf("render pipeline failed: %w", result.err)
 	}
 
-	if err = r.writeRenderedResources(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName, result.resources); err != nil {
+	conflict, err := r.writeRenderedResources(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName, result.resources, baseVersion)
+	if err != nil {
 		// Transient write errors: requeue and retry. Render already succeeded.
 		if result := r.requeueOrFailRender(ctx, pr, err, "write rendered resources"); result != nil {
 			return result, nil
@@ -256,8 +282,14 @@ func (r *PackageRevisionReconciler) executeRender(ctx context.Context, pr *porch
 		r.setRenderFailed(ctx, pr, err)
 		return nil, err
 	}
+	if conflict {
+		// A concurrent push/render advanced the content after this render read it;
+		// discard this stale result and requeue so the latest content is rendered.
+		log.Info("rendered content superseded by a newer version, requeuing", "name", pr.Name)
+		return &ctrl.Result{Requeue: true}, nil
+	}
 	log.V(1).Info("rendered resources written")
-	r.syncKptfileFields(ctx, pr, result.resources)
+	r.syncKptfileFields(ctx, pr, result.resources, repoKey)
 	log.Info("render complete")
 	return nil, nil
 }
@@ -270,9 +302,9 @@ func (r *PackageRevisionReconciler) requeueOrFailRender(ctx context.Context, pr 
 	if !repository.IsTransientError(err) {
 		return nil
 	}
-	if pendingExpired(pr, r.TransientErrorRetryDeadline) {
+	if pendingExpired(pr, r.Cfg.TransientErrorRetryDeadline) {
 		log.Error(err, "transient error persisted past deadline; failing",
-			"op", op, "deadline", r.TransientErrorRetryDeadline)
+			"op", op, "deadline", r.Cfg.TransientErrorRetryDeadline)
 		return nil
 	}
 	r.updateStatus(ctx, pr, nil, "", "", transientRetryCondition(pr, err.Error()))
@@ -288,7 +320,7 @@ func (r *PackageRevisionReconciler) renderWithConcurrencyLimit(ctx context.Conte
 		case r.renderLimiter <- struct{}{}:
 			defer func() { <-r.renderLimiter }()
 		default:
-			return nil, &ctrl.Result{RequeueAfter: r.RenderRequeueDelay}, nil
+			return nil, &ctrl.Result{RequeueAfter: r.Cfg.RenderRequeueDelay.Duration}, nil
 		}
 	}
 	result, err := r.Renderer.Render(ctx, resources)
@@ -303,20 +335,28 @@ func (r *PackageRevisionReconciler) checkRenderStale(ctx context.Context, pr *po
 	if isRenderStale(current.Annotations[porchv1alpha2.AnnotationRenderRequest], rendered) {
 		log.FromContext(ctx).Info("render stale, requeuing", "rendered", rendered,
 			"current", current.Annotations[porchv1alpha2.AnnotationRenderRequest])
-		return &ctrl.Result{Requeue: true}, nil
+		return &ctrl.Result{RequeueAfter: reconciledRetryInterval}, nil
 	}
 	return nil, nil
 }
 
-func (r *PackageRevisionReconciler) persistAndSyncKptfile(ctx context.Context, pr *porchv1alpha2.PackageRevision, repoKey key.RepositoryKey, resources map[string]string) {
-	if err := r.writeRenderedResources(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName, resources); err != nil {
+// persistAndSyncKptfile is a best-effort write of partial render output. It uses the
+// version the render was based on, like a complete render: output computed from content
+// that a push has since superseded is discarded, and its Kptfile fields are not synced.
+func (r *PackageRevisionReconciler) persistAndSyncKptfile(ctx context.Context, pr *porchv1alpha2.PackageRevision, repoKey key.RepositoryKey, resources map[string]string, baseVersion string) {
+	conflict, err := r.writeRenderedResources(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName, resources, baseVersion)
+	if err != nil {
 		log.FromContext(ctx).Error(err, "failed to write resources")
 		return
 	}
-	r.syncKptfileFields(ctx, pr, resources)
+	if conflict {
+		log.FromContext(ctx).Info("partial render output superseded by a newer version; discarding", "name", pr.Name)
+		return
+	}
+	r.syncKptfileFields(ctx, pr, resources, repoKey)
 }
 
-func (r *PackageRevisionReconciler) syncKptfileFields(ctx context.Context, pr *porchv1alpha2.PackageRevision, renderedResources map[string]string) {
+func (r *PackageRevisionReconciler) syncKptfileFields(ctx context.Context, pr *porchv1alpha2.PackageRevision, renderedResources map[string]string, repoKey key.RepositoryKey) {
 	log := log.FromContext(ctx)
 
 	// Parse Kptfile from rendered resources
@@ -335,8 +375,10 @@ func (r *PackageRevisionReconciler) syncKptfileFields(ctx context.Context, pr *p
 	r.updateKptfileFields(ctx, pr, kf)
 }
 
+// readPackageResources reads a package revision's current resources via the
+// content facade (PRRStore-backed), so pushes and renders are reflected.
 func (r *PackageRevisionReconciler) readPackageResources(ctx context.Context, repoKey key.RepositoryKey, pkg, workspace string) (map[string]string, error) {
-	content, err := r.ContentCache.GetPackageContent(ctx, repoKey, pkg, workspace)
+	content, err := r.ContentAccess.GetPackageContent(ctx, repoKey, pkg, workspace)
 	if err != nil {
 		return nil, fmt.Errorf("get content for render: %w", err)
 	}
@@ -347,18 +389,40 @@ func (r *PackageRevisionReconciler) readPackageResources(ctx context.Context, re
 	return resources, nil
 }
 
-func (r *PackageRevisionReconciler) writeRenderedResources(ctx context.Context, repoKey key.RepositoryKey, pkg, workspace string, resources map[string]string) error {
-	draft, err := r.ContentCache.CreateDraftFromExisting(ctx, repoKey, pkg, workspace)
+func (r *PackageRevisionReconciler) prrStoreKey(repoKey key.RepositoryKey, pkg, workspace string) key.PackageRevisionKey {
+	path, pkgName := key.SplitPackagePathName(pkg)
+	return key.PackageRevisionKey{
+		PkgKey: key.PackageKey{
+			RepoKey: repoKey,
+			Path:    path,
+			Package: pkgName,
+		},
+		WorkspaceName: workspace,
+	}
+}
+
+// prrResourceVersion returns the current PRRStore resourceVersion for a package
+// revision, or "" if PRRStore is unavailable or has no entry.
+func (r *PackageRevisionReconciler) prrResourceVersion(ctx context.Context, repoKey key.RepositoryKey, pkg, workspace string) string {
+	v, err := r.PRRStore.GetResourceVersion(ctx, r.prrStoreKey(repoKey, pkg, workspace))
 	if err != nil {
-		return fmt.Errorf("create draft for render: %w", err)
+		log.FromContext(ctx).V(2).Info("failed to read PRRStore resource version; proceeding without CAS guard", "error", err.Error())
+		return ""
 	}
-	if err := draft.UpdateResources(ctx, resources, "rendered"); err != nil {
-		return fmt.Errorf("write rendered resources: %w", err)
+	return v
+}
+
+// writeRenderedResources persists rendered output to PRRStore via compare-and-swap
+// on baseVersion (the version the render was based on): if the content was
+// superseded since, it returns conflict=true without writing so a stale render
+// cannot clobber newer content.
+func (r *PackageRevisionReconciler) writeRenderedResources(ctx context.Context, repoKey key.RepositoryKey, pkg, workspace string, resources map[string]string, baseVersion string) (conflict bool, err error) {
+	prKey := r.prrStoreKey(repoKey, pkg, workspace)
+	_, conflict, err = r.PRRStore.WriteResourcesIfUnchanged(ctx, prKey, resources, baseVersion)
+	if err != nil {
+		return false, fmt.Errorf("write rendered resources to PRRStore: %w", err)
 	}
-	if err := r.ContentCache.CloseDraft(ctx, repoKey, draft, 0); err != nil {
-		return fmt.Errorf("close draft after render: %w", err)
-	}
-	return nil
+	return conflict, nil
 }
 
 // renderRequestChanged fires when the render-request annotation changes.
@@ -426,7 +490,7 @@ func (r *PackageRevisionReconciler) verifyResourcesAvailable(ctx context.Context
 		}
 
 		var content repository.PackageContent
-		content, err = r.ContentCache.GetPackageContent(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
+		content, err = r.ContentAccess.GetPackageContent(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
 		if err != nil {
 			if attempt < maxRetries {
 				log.V(2).Info("package not accessible in cache, retrying", "attempt", attempt+1, "error", err)

@@ -297,6 +297,9 @@ spec:
         - message: spec.oci.registry is immutable
           rule: '!has(oldSelf.spec.oci) || !has(oldSelf.spec.oci.registry) || self.spec.oci.registry
             == oldSelf.spec.oci.registry'
+    selectableFields:
+    - jsonPath: .spec.git.repo
+    - jsonPath: .spec.git.branch
     served: true
     storage: true
     subresources:

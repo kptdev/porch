@@ -231,6 +231,9 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: selfLock
       type:
         namedType: com.github.kptdev.porch.api.porch.v1alpha2.Locator
+    - name: syncedPackageMetadataHash
+      type:
+        scalar: string
     - name: upstreamLock
       type:
         namedType: com.github.kptdev.porch.api.porch.v1alpha2.Locator

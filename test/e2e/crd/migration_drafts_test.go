@@ -755,8 +755,24 @@ status:
 		}).WithTimeout(defaultTimeout).WithPolling(defaultInterval).Should(Succeed())
 		waitForMetadataRenderSettled(env.Ctx, pr)
 
-		// The edit is now part of the expected state for later checks (incl. rollback).
-		snaps[apiMeta].pr.Spec.PackageMetadata.Labels["edited"] = "after-migration"
+		// Only v1alpha2 sees the edit: rollback restores the pre-migration state.
+		edited := v1Snapshot{pr: snaps[apiMeta].pr.DeepCopy(), resources: snaps[apiMeta].resources}
+		edited.pr.Spec.PackageMetadata.Labels["edited"] = "after-migration"
+
+		// The edit is the migrated draft's first write through git: with draft pushes on it
+		// moves to a draft branch, otherwise it stays in the PRRStore only.
+		if pushDrafts, known := controllersPushDraftsToGit(env.Ctx); known {
+			draftBranch := "drafts/" + apiMeta.pkg + "/" + apiMeta.ws
+			if pushDrafts {
+				By("verifying the migrated draft moved to a git draft branch")
+				Eventually(func() []string { return listGiteaBranches(repoName) }).
+					WithTimeout(defaultTimeout).WithPolling(defaultInterval).Should(ContainElement(draftBranch))
+			} else {
+				By("verifying the migrated draft stays out of git")
+				Consistently(func() []string { return listGiteaBranches(repoName) }).
+					WithTimeout(5 * time.Second).WithPolling(time.Second).ShouldNot(ContainElement(draftBranch))
+			}
+		}
 
 		triggerRepoSync(env.Ctx, env.Namespace, repoName)
 		waitForRepoReady(env.Ctx, env.Namespace, repoName)
@@ -764,8 +780,8 @@ status:
 		Consistently(func(g Gomega) {
 			v2 := findV2(g, env.Ctx, env.Namespace, repoName, apiMeta.pkg, apiMeta.ws)
 			g.Expect(v2).NotTo(BeNil())
-			expectV2MatchesSnapshot(g, snaps[apiMeta], v2, true)
-			expectResourcesPreserved(g, snaps[apiMeta], getPRRResourcesG(g, env.Ctx, env.Namespace, v2.Name))
+			expectV2MatchesSnapshot(g, edited, v2, true)
+			expectResourcesPreserved(g, edited, getPRRResourcesG(g, env.Ctx, env.Namespace, v2.Name))
 		}).WithTimeout(15 * time.Second).WithPolling(3 * time.Second).Should(Succeed())
 	})
 
@@ -792,6 +808,8 @@ status:
 		}).WithTimeout(defaultTimeout).WithPolling(defaultInterval).Should(Succeed())
 	})
 
+	// Rollback restores each revision as it was before migration; changes made through
+	// v1alpha2 to unpublished revisions are not carried back.
 	It("should serve every revision via v1alpha1 after rollback with no data loss", func() {
 		Eventually(func(g Gomega) {
 			repo := &configapi.Repository{}

@@ -21,18 +21,19 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/kptdev/kpt/api/runneroptions"
 	"github.com/kptdev/porch/api/porch/install"
 	porchapi "github.com/kptdev/porch/api/porch/v1alpha1"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
+	configtypes "github.com/kptdev/porch/config/types"
 	"github.com/kptdev/porch/controllers/functionconfigs"
 	repocache "github.com/kptdev/porch/controllers/repo-cache"
 	"github.com/kptdev/porch/pkg/cache"
 	cachetypes "github.com/kptdev/porch/pkg/cache/types"
 	"github.com/kptdev/porch/pkg/engine"
-	"github.com/kptdev/porch/pkg/engine/podevaluator"
-	"github.com/kptdev/porch/pkg/lifecycle"
+	"github.com/kptdev/porch/pkg/prrstore"
 	"github.com/kptdev/porch/pkg/registry/porch"
 	"github.com/kptdev/porch/pkg/renderscheduler"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
@@ -94,13 +95,6 @@ func init() {
 	)
 }
 
-type HAConfig struct {
-	LeaderElection bool
-	LeaseDuration  time.Duration
-	RenewDeadline  time.Duration
-	RetryPeriod    time.Duration
-}
-
 // ExtraConfig holds custom apiserver config
 type ExtraConfig struct {
 	CoreAPIKubeconfigPath string
@@ -108,22 +102,17 @@ type ExtraConfig struct {
 	GRPCRuntimeOptions engine.GRPCRuntimeOptions
 	CacheOptions       cachetypes.CacheOptions
 
-	PodEvaluatorOptions podevaluator.PodEvaluatorOptions
+	PodEvaluatorOptions configtypes.PodEvaluatorOptions
+	Global              configtypes.Global
 
-	ExecEvaluatorOptions engine.ExecutableEvaluatorOptions
-	HAOptions            HAConfig
+	HAOptions configtypes.HAConfig
 
 	PodNameSpace  string
 	FunctionStore *functionconfigs.FunctionConfigStore
 
 	ProbePort int
 
-	RenderWorkerNum            int
-	RenderWorkQueueSize        int
-	LargePackageThresholdBytes int64
-	MaxConcurrentLargeRenders  int
-	AsyncRendering             bool
-	LifecyclePolicy            lifecycle.Options
+	RenderOptions configtypes.RenderOptions
 }
 
 // Config defines the config for the apiserver
@@ -292,9 +281,9 @@ func (c *completedConfig) buildManager(restConfig *rest.Config, scheme *runtime.
 		Scheme:           scheme,
 		LeaderElection:   c.ExtraConfig.HAOptions.LeaderElection,
 		LeaderElectionID: LeaderElectionID,
-		LeaseDuration:    zeroToNil(c.ExtraConfig.HAOptions.LeaseDuration),
-		RenewDeadline:    zeroToNil(c.ExtraConfig.HAOptions.RenewDeadline),
-		RetryPeriod:      zeroToNil(c.ExtraConfig.HAOptions.RetryPeriod),
+		LeaseDuration:    zeroToNil(c.ExtraConfig.HAOptions.LeaseDuration.Duration),
+		RenewDeadline:    zeroToNil(c.ExtraConfig.HAOptions.RenewDeadline.Duration),
+		RetryPeriod:      zeroToNil(c.ExtraConfig.HAOptions.RetryPeriod.Duration),
 		Cache: ctrlcache.Options{
 			Scheme:   scheme,
 			ByObject: byObject,
@@ -364,8 +353,7 @@ func (c *completedConfig) registerFunctionConfigController(mgr manager.Manager) 
 	}
 
 	functionConfigStore := functionconfigs.NewFunctionConfigStore(
-		c.ExtraConfig.GRPCRuntimeOptions.DefaultImagePrefix,
-		c.ExtraConfig.ExecEvaluatorOptions.FunctionCacheDir,
+		c.ExtraConfig.Global.DefaultImagePrefix,
 	)
 
 	controller := &functionconfigs.Reconciler{
@@ -465,10 +453,10 @@ func (c *completedConfig) New(ctx context.Context) (manager.Manager, *PorchServe
 
 	// make configurable the workQueue channel buffer size
 	rendersheduler := renderscheduler.NewRenderScheduler(
-		renderscheduler.WithWorkQueueSize(c.ExtraConfig.RenderWorkQueueSize),
-		renderscheduler.WithWorkerNum(c.ExtraConfig.RenderWorkerNum),
-		renderscheduler.WithLargePackageThreshold(c.ExtraConfig.LargePackageThresholdBytes),
-		renderscheduler.WithMaxConcurrentLargeRenders(c.ExtraConfig.MaxConcurrentLargeRenders),
+		renderscheduler.WithWorkQueueSize(c.ExtraConfig.RenderOptions.RenderWorkQueueSize),
+		renderscheduler.WithWorkerNum(c.ExtraConfig.RenderOptions.RenderWorkerNum),
+		renderscheduler.WithLargePackageThreshold(c.ExtraConfig.RenderOptions.LargePackageThresholdBytes),
+		renderscheduler.WithMaxConcurrentLargeRenders(c.ExtraConfig.RenderOptions.MaxConcurrentLargeRenders),
 	)
 
 	var cacheImpl cachetypes.Cache
@@ -502,16 +490,16 @@ func (c *completedConfig) New(ctx context.Context) (manager.Manager, *PorchServe
 		return nil, nil, fmt.Errorf("error building watching client: %w", err)
 	}
 
-	porch.SetLifecyclePolicy(c.ExtraConfig.LifecyclePolicy)
+	porch.SetLifecyclePolicy(c.ExtraConfig.Global.LifecyclePolicy)
 
 	cad, err := c.deps.newEngine(
 		engine.WithCache(cacheImpl),
 		engine.WithRenderScheduler(rendersheduler),
-		engine.WithAsyncRendering(c.ExtraConfig.AsyncRendering),
-		engine.WithLifecyclePolicy(c.ExtraConfig.LifecyclePolicy),
+		engine.WithAsyncRendering(c.ExtraConfig.RenderOptions.AsyncRendering),
+		engine.WithLifecyclePolicy(c.ExtraConfig.Global.LifecyclePolicy),
 		engine.WithBuiltinFunctionRuntime(c.ExtraConfig.FunctionStore),
 		engine.WithGRPCFunctionRuntime(c.ExtraConfig.GRPCRuntimeOptions, c.ExtraConfig.FunctionStore),
-		engine.WithPodEvaluatorRuntime(ctx, c.ExtraConfig.PodEvaluatorOptions, coreClientWithoutCache, c.ExtraConfig.FunctionStore),
+		engine.WithPodEvaluatorRuntime(ctx, c.ExtraConfig.PodEvaluatorOptions, c.ExtraConfig.Global, coreClientWithoutCache, c.ExtraConfig.FunctionStore),
 		engine.WithCredentialResolver(credentialResolver),
 		engine.WithRunnerOptionsResolver(runnerOptionsResolver),
 		engine.WithReferenceResolver(referenceResolver),
@@ -524,11 +512,42 @@ func (c *completedConfig) New(ctx context.Context) (manager.Manager, *PorchServe
 		return nil, nil, err
 	}
 
+	// Initialize pgpool manager (shared by PRRStore and future components).
+	pgxConfig, err := pgxpool.ParseConfig(c.ExtraConfig.CacheOptions.DBCacheOptions.DataSource)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to parse pgxpool config: %w", err)
+	}
+	if n := c.ExtraConfig.CacheOptions.DBCacheOptions.PRRStorePoolMaxConns(); n > 0 {
+		pgxConfig.MaxConns = n
+	}
+	pgxConfig.MaxConnLifetime = c.ExtraConfig.CacheOptions.DBCacheOptions.MaxConnLifetime.Duration
+	pgxConfig.MaxConnIdleTime = time.Minute * 10
+
+	// Initialize PRRStore for v1alpha2 support.
+	// PRRStore uses pgpool manager (shared by all components in this process).
+	var prrStore prrstore.PRRStore
+	if c.ExtraConfig.CacheOptions.CacheType == cachetypes.DBCacheType {
+		prrStore, err = prrstore.NewSQLStoreWithManager(ctx, pgxConfig)
+		if err != nil {
+			return nil, nil, fmt.Errorf("initialize PRRStore for v1alpha2: %w", err)
+		}
+
+		// Wire the PRRStore into the shared cache for v1alpha2 repositories.
+		if cwp, ok := cacheImpl.(cachetypes.CacheWithPRR); ok {
+			cwp.SetPRRStore(prrStore)
+		} else {
+			klog.Warningf("cache %T does not support PRRStore; v1alpha2 repositories may not be served by the aggregated API", cacheImpl)
+		}
+
+		klog.Infof("PRRStore initialized for v1alpha2 support")
+	}
+
 	restStorageOptions := porch.RESTStorageOptions{
 		Scheme:     Scheme,
 		Codecs:     Codecs,
 		CaD:        cad,
 		CoreClient: coreClient,
+		PRRStore:   prrStore,
 	}
 	porchGroup, err := restStorageOptions.NewRESTStorage()
 	if err != nil {
@@ -551,7 +570,7 @@ func (c *completedConfig) New(ctx context.Context) (manager.Manager, *PorchServe
 		return nil, nil, fmt.Errorf("failed to register PorchServer instance to manager: %w", err)
 	}
 
-	if c.ExtraConfig.AsyncRendering {
+	if c.ExtraConfig.RenderOptions.AsyncRendering {
 		if err = mgr.Add(rendersheduler); err != nil {
 			return nil, nil, fmt.Errorf("failed to register RenderScheduler to manager: %w", err)
 		}
@@ -568,7 +587,7 @@ func (c *completedConfig) New(ctx context.Context) (manager.Manager, *PorchServe
 func (c *completedConfig) buildRunnerOptionsResolver() func(namespace string) runneroptions.RunnerOptions {
 	return func(namespace string) runneroptions.RunnerOptions {
 		runnerOptions := runneroptions.RunnerOptions{}
-		runnerOptions.InitDefaults(c.ExtraConfig.GRPCRuntimeOptions.DefaultImagePrefix)
+		runnerOptions.InitDefaults(c.ExtraConfig.Global.DefaultImagePrefix)
 
 		runnerOptions.LogOptions = runneroptions.LogOptions{
 			PkgNameSep:      ".",

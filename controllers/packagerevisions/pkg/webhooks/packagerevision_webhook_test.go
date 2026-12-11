@@ -23,7 +23,7 @@ import (
 
 	"github.com/kptdev/porch/api/porch/v1alpha2"
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
-	"github.com/kptdev/porch/pkg/lifecycle"
+	configtypes "github.com/kptdev/porch/config/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -208,7 +208,7 @@ func TestValidateRepositoryAnnotation(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			client, pr := tt.setup()
-			validator := NewPackageRevisionValidator(client, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+			validator := NewPackageRevisionValidator(client, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 			err := validator.validateRepositoryAnnotation(context.Background(), pr)
 
 			if tt.wantErr {
@@ -224,35 +224,32 @@ func TestValidateRepositoryAnnotation(t *testing.T) {
 func TestValidateLifecycleTransition(t *testing.T) {
 	tests := []struct {
 		name    string
-		policy  lifecycle.Options
+		policy  configtypes.LifecycleOptions
 		from    v1alpha2.PackageRevisionLifecycle
 		to      v1alpha2.PackageRevisionLifecycle
 		wantErr bool
 	}{
 		{
 			name:    "Draft to Proposed - valid",
-			policy:  lifecycle.Options{},
 			from:    v1alpha2.PackageRevisionLifecycleDraft,
 			to:      v1alpha2.PackageRevisionLifecycleProposed,
 			wantErr: false,
 		},
 		{
 			name:    "Draft to Published - valid when enabled",
-			policy:  lifecycle.Options{AllowDirectPublicationFromDraft: true},
+			policy:  configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true},
 			from:    v1alpha2.PackageRevisionLifecycleDraft,
 			to:      v1alpha2.PackageRevisionLifecyclePublished,
 			wantErr: false,
 		},
 		{
 			name:    "Draft to Published - invalid when disabled",
-			policy:  lifecycle.Options{},
 			from:    v1alpha2.PackageRevisionLifecycleDraft,
 			to:      v1alpha2.PackageRevisionLifecyclePublished,
 			wantErr: true,
 		},
 		{
 			name:    "Proposed to Published - valid",
-			policy:  lifecycle.Options{},
 			from:    v1alpha2.PackageRevisionLifecycleProposed,
 			to:      v1alpha2.PackageRevisionLifecyclePublished,
 			wantErr: false,
@@ -274,7 +271,7 @@ func TestValidateLifecycleTransition(t *testing.T) {
 
 // TestValidateRenderRacePrevention tests render race prevention.
 func TestValidateRenderRacePrevention(t *testing.T) {
-	validator := NewPackageRevisionValidator(nil, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(nil, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	tests := []struct {
 		name    string
@@ -320,7 +317,7 @@ func TestValidateRenderRacePrevention(t *testing.T) {
 
 // TestValidateImmutableFields tests immutable field validation.
 func TestValidateImmutableFields(t *testing.T) {
-	validator := NewPackageRevisionValidator(nil, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(nil, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 	basePR := &v1alpha2.PackageRevision{
 		Spec: v1alpha2.PackageRevisionSpec{
 			RepositoryName: "repo",
@@ -383,7 +380,7 @@ func TestHandlePackageRevisionWebhookCreate(t *testing.T) {
 		},
 	}
 	client := newFakeClientBuilder().WithScheme(scheme).WithObjects(repo).Build()
-	validator := NewPackageRevisionValidator(client, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(client, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	pr := &v1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-pr", Namespace: "default"},
@@ -414,7 +411,7 @@ func TestHandlePackageRevisionWebhookCreateMissingRepository(t *testing.T) {
 	configapi.AddToScheme(scheme)
 
 	client := newFakeClientBuilder().WithScheme(scheme).Build()
-	validator := NewPackageRevisionValidator(client, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(client, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	pr := &v1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-pr", Namespace: "default"},
@@ -464,7 +461,7 @@ func TestHandlePackageRevisionWebhookUpdate(t *testing.T) {
 	oldBytes, _ := json.Marshal(oldPR)
 	newBytes, _ := json.Marshal(newPR)
 
-	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	req := admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
@@ -494,7 +491,7 @@ func TestHandlePackageRevisionWebhookDelete(t *testing.T) {
 	}
 
 	rawBytes, _ := json.Marshal(pr)
-	validator := NewPackageRevisionValidator(newFakeClientBuilder().WithScheme(scheme).Build(), lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().WithScheme(scheme).Build(), configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	req := admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
@@ -543,7 +540,7 @@ func TestHandlePackageRevisionWebhookDeleteWithReference(t *testing.T) {
 	rawBytes, _ := json.Marshal(prToDelete)
 
 	client := newFakeClientBuilder().WithScheme(scheme).WithObjects(dependentPR).Build()
-	validator := NewPackageRevisionValidator(client, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(client, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	req := admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
@@ -594,7 +591,7 @@ func TestHandlePackageRevisionWebhookDeleteWithCopyFromDoesNotBlock(t *testing.T
 	rawBytes, _ := json.Marshal(prToDelete)
 
 	client := newFakeClientBuilder().WithScheme(scheme).WithObjects(copyPR).Build()
-	validator := NewPackageRevisionValidator(client, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(client, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	req := admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
@@ -715,6 +712,12 @@ func TestUpgradeEqual(t *testing.T) {
 			},
 			equal: true,
 		},
+		{
+			name:  "force upgrade differs",
+			u1:    &v1alpha2.PackageUpgradeSpec{OldUpstream: v1alpha2.PackageRevisionRef{Name: "old"}},
+			u2:    &v1alpha2.PackageUpgradeSpec{OldUpstream: v1alpha2.PackageRevisionRef{Name: "old"}, ForceUpgrade: true},
+			equal: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -741,7 +744,7 @@ func TestHandleCreate(t *testing.T) {
 		},
 	}
 	client := newFakeClientBuilder().WithScheme(scheme).WithObjects(repo).Build()
-	validator := NewPackageRevisionValidator(client, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(client, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	pr := &v1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-pr", Namespace: "default"},
@@ -767,7 +770,7 @@ func TestHandleCreate(t *testing.T) {
 
 // TestHandleCreateEmptyObject tests Handle rejects empty CREATE object.
 func TestHandleCreateEmptyObject(t *testing.T) {
-	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	req := admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
@@ -783,7 +786,7 @@ func TestHandleCreateEmptyObject(t *testing.T) {
 
 // TestHandleCreateMalformedJSON tests Handle rejects malformed CREATE JSON.
 func TestHandleCreateMalformedJSON(t *testing.T) {
-	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	req := admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
@@ -822,7 +825,7 @@ func TestHandleUpdate(t *testing.T) {
 	oldBytes, _ := json.Marshal(oldPR)
 	newBytes, _ := json.Marshal(newPR)
 
-	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	req := admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
@@ -843,7 +846,7 @@ func TestHandleUpdateEmptyNewObject(t *testing.T) {
 	}
 	oldBytes, _ := json.Marshal(oldPR)
 
-	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	req := admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
@@ -881,7 +884,7 @@ func TestHandleUpdateValidTransition(t *testing.T) {
 	oldBytes, _ := json.Marshal(oldPR)
 	newBytes, _ := json.Marshal(newPR)
 
-	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	req := admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
@@ -911,7 +914,7 @@ func TestHandleDelete(t *testing.T) {
 	}
 
 	rawBytes, _ := json.Marshal(pr)
-	validator := NewPackageRevisionValidator(newFakeClientBuilder().WithScheme(scheme).Build(), lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().WithScheme(scheme).Build(), configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	req := admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
@@ -926,7 +929,7 @@ func TestHandleDelete(t *testing.T) {
 
 // TestHandleDeleteEmptyObject tests Handle rejects empty DELETE object.
 func TestHandleDeleteEmptyObject(t *testing.T) {
-	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	req := admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
@@ -942,7 +945,7 @@ func TestHandleDeleteEmptyObject(t *testing.T) {
 
 // TestHandleUnknownOperation tests Handle allows unknown operations.
 func TestHandleUnknownOperation(t *testing.T) {
-	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	req := admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
@@ -957,7 +960,7 @@ func TestHandleUnknownOperation(t *testing.T) {
 
 // TestValidateCreateInvalidLifecycle tests ValidateCreate rejects invalid lifecycle for user-created packages.
 func TestValidateCreateInvalidLifecycle(t *testing.T) {
-	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	// User-created package (has Source) with invalid lifecycle
 	pr := &v1alpha2.PackageRevision{
@@ -980,7 +983,7 @@ func TestValidateCreateInvalidLifecycle(t *testing.T) {
 
 // TestValidateCreateMissingLifecycle tests ValidateCreate rejects missing lifecycle for user-created packages.
 func TestValidateCreateMissingLifecycle(t *testing.T) {
-	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	// User-created package (has Source) without lifecycle
 	pr := &v1alpha2.PackageRevision{
@@ -1016,7 +1019,7 @@ func TestValidateCreateRepoDiscoveredPublished(t *testing.T) {
 		},
 	}
 	client := newFakeClientBuilder().WithScheme(scheme).WithObjects(repo).Build()
-	validator := NewPackageRevisionValidator(client, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(client, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	// Repo-discovered package (Source=nil) with Published lifecycle
 	pr := &v1alpha2.PackageRevision{
@@ -1050,7 +1053,7 @@ func TestValidateCreateRepoDiscoveredDeletionProposed(t *testing.T) {
 		},
 	}
 	client := newFakeClientBuilder().WithScheme(scheme).WithObjects(repo).Build()
-	validator := NewPackageRevisionValidator(client, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(client, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	// Repo-discovered package (Source=nil) with DeletionProposed lifecycle
 	pr := &v1alpha2.PackageRevision{
@@ -1084,7 +1087,7 @@ func TestValidateCreateUserCreatedDraft(t *testing.T) {
 		},
 	}
 	client := newFakeClientBuilder().WithScheme(scheme).WithObjects(repo).Build()
-	validator := NewPackageRevisionValidator(client, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(client, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	// User-created package (has Source) with Draft lifecycle
 	pr := &v1alpha2.PackageRevision{
@@ -1120,7 +1123,7 @@ func TestValidateCreateUserCreatedProposed(t *testing.T) {
 		},
 	}
 	client := newFakeClientBuilder().WithScheme(scheme).WithObjects(repo).Build()
-	validator := NewPackageRevisionValidator(client, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(client, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	// User-created package (has Source) with Proposed lifecycle
 	pr := &v1alpha2.PackageRevision{
@@ -1147,7 +1150,7 @@ func TestValidateCreateUserCreatedMissingRepository(t *testing.T) {
 	configapi.AddToScheme(scheme)
 
 	client := newFakeClientBuilder().WithScheme(scheme).Build()
-	validator := NewPackageRevisionValidator(client, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(client, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	// User-created package with missing repository
 	pr := &v1alpha2.PackageRevision{
@@ -1170,7 +1173,7 @@ func TestValidateCreateUserCreatedMissingRepository(t *testing.T) {
 
 // TestValidateUpdateInvalidTransition tests ValidateUpdate rejects invalid lifecycle transition.
 func TestValidateUpdateInvalidTransition(t *testing.T) {
-	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	oldPR := &v1alpha2.PackageRevision{
 		Spec: v1alpha2.PackageRevisionSpec{Lifecycle: v1alpha2.PackageRevisionLifecyclePublished},
@@ -1186,7 +1189,7 @@ func TestValidateUpdateInvalidTransition(t *testing.T) {
 
 // TestValidateUpdateNoLifecycleChange tests ValidateUpdate allows when lifecycle unchanged.
 func TestValidateUpdateNoLifecycleChange(t *testing.T) {
-	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	oldPR := &v1alpha2.PackageRevision{
 		Spec: v1alpha2.PackageRevisionSpec{Lifecycle: v1alpha2.PackageRevisionLifecycleDraft},
@@ -1220,7 +1223,7 @@ func TestValidateWorkspaceUniqueness(t *testing.T) {
 	}
 
 	client := newFakeClientBuilder().WithScheme(scheme).WithObjects(existingPR).Build()
-	validator := NewPackageRevisionValidator(client, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(client, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	newPR := &v1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "default"},
@@ -1236,9 +1239,36 @@ func TestValidateWorkspaceUniqueness(t *testing.T) {
 	assert.Contains(t, err.Error(), "workspace")
 }
 
+// TestValidateWorkspaceUniquenessIgnoresOtherKeys verifies that PackageRevisions that
+// differ in repository, package or workspace, or live in another namespace, do not
+// trip the indexed uniqueness check.
+func TestValidateWorkspaceUniquenessIgnoresOtherKeys(t *testing.T) {
+	mk := func(name, ns, repo, pkg, ws string) *v1alpha2.PackageRevision {
+		return &v1alpha2.PackageRevision{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+			Spec:       v1alpha2.PackageRevisionSpec{RepositoryName: repo, PackageName: pkg, WorkspaceName: ws},
+		}
+	}
+
+	c := newFakeClientBuilder().WithObjects(
+		mk("other-repo", "default", "repo-b", "pkg", "ws"),
+		mk("other-pkg", "default", "repo-a", "pkg2", "ws"),
+		mk("other-ws", "default", "repo-a", "pkg", "ws2"),
+		mk("other-ns", "other", "repo-a", "pkg", "ws"),
+	).Build()
+	validator := NewPackageRevisionValidator(c, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
+
+	assert.NoError(t, validator.validateWorkspaceUniqueness(context.Background(), mk("new", "default", "repo-a", "pkg", "ws")))
+
+	// The same key in the same namespace is still rejected, but the object itself is skipped.
+	require.NoError(t, c.Create(context.Background(), mk("dup", "default", "repo-a", "pkg", "ws")))
+	assert.Error(t, validator.validateWorkspaceUniqueness(context.Background(), mk("new", "default", "repo-a", "pkg", "ws")))
+	assert.NoError(t, validator.validateWorkspaceUniqueness(context.Background(), mk("dup", "default", "repo-a", "pkg", "ws")))
+}
+
 // TestUnmarshalInto tests the unmarshalInto helper method.
 func TestUnmarshalInto(t *testing.T) {
-	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	tests := []struct {
 		name      string
@@ -1288,7 +1318,7 @@ func TestUnmarshalInto(t *testing.T) {
 
 // TestUnmarshalPackageRevision tests the unmarshalPackageRevision helper method.
 func TestUnmarshalPackageRevision(t *testing.T) {
-	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	tests := []struct {
 		name      string
@@ -1346,7 +1376,7 @@ func TestHandleCreateValid(t *testing.T) {
 		},
 	}
 	client := newFakeClientBuilder().WithScheme(scheme).WithObjects(repo).Build()
-	validator := NewPackageRevisionValidator(client, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(client, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	pr := &v1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-pr", Namespace: "default"},
@@ -1373,7 +1403,7 @@ func TestHandleCreateValid(t *testing.T) {
 // TestHandleCreateValidationFails tests handleCreate when validation fails.
 func TestHandleCreateValidationFails(t *testing.T) {
 	client := newFakeClientBuilder().Build()
-	validator := NewPackageRevisionValidator(client, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(client, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	pr := &v1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-pr", Namespace: "default"},
@@ -1422,7 +1452,7 @@ func TestHandleUpdateValid(t *testing.T) {
 	oldBytes, _ := json.Marshal(oldPR)
 	newBytes, _ := json.Marshal(newPR)
 
-	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	req := admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
@@ -1460,7 +1490,7 @@ func TestHandleUpdateImmutableFieldFails(t *testing.T) {
 	oldBytes, _ := json.Marshal(oldPR)
 	newBytes, _ := json.Marshal(newPR)
 
-	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	req := admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
@@ -1490,7 +1520,7 @@ func TestHandleDeleteValid(t *testing.T) {
 	}
 	rawBytes, _ := json.Marshal(pr)
 
-	validator := NewPackageRevisionValidator(newFakeClientBuilder().WithScheme(scheme).Build(), lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().WithScheme(scheme).Build(), configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	req := admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
@@ -1534,7 +1564,7 @@ func TestHandleDeleteWithReference(t *testing.T) {
 	rawBytes, _ := json.Marshal(prToDelete)
 
 	client := newFakeClientBuilder().WithScheme(scheme).WithObjects(dependentPR).Build()
-	validator := NewPackageRevisionValidator(client, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(client, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	req := admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
@@ -1565,7 +1595,7 @@ func TestValidateCreateWithInvalidSourceReference(t *testing.T) {
 		},
 	}
 	client := newFakeClientBuilder().WithScheme(scheme).WithObjects(repo).Build()
-	validator := NewPackageRevisionValidator(client, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(client, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	pr := &v1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-pr", Namespace: "default"},
@@ -1587,7 +1617,7 @@ func TestValidateCreateWithInvalidSourceReference(t *testing.T) {
 
 // TestValidateUpdateBlocksProposedDuringRender prevents propose when render in progress.
 func TestValidateUpdateBlocksProposedDuringRender(t *testing.T) {
-	validator := NewPackageRevisionValidator(nil, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(nil, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	oldPR := &v1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
@@ -1613,7 +1643,7 @@ func TestValidateUpdateBlocksProposedDuringRender(t *testing.T) {
 
 // TestValidateUpdateBlocksPublishWhenVersionsMismatch blocks publish when render not observed.
 func TestValidateUpdateBlocksPublishWhenVersionsMismatch(t *testing.T) {
-	validator := NewPackageRevisionValidator(nil, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(nil, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	oldPR := &v1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
@@ -1645,7 +1675,7 @@ func TestValidateUpdateBlocksPublishWhenVersionsMismatch(t *testing.T) {
 
 // TestValidateUpdateAllowsPublishWhenNoRenderInProgress allows publish when render not in progress.
 func TestValidateUpdateAllowsPublishWhenNoRenderInProgress(t *testing.T) {
-	validator := NewPackageRevisionValidator(nil, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(nil, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	oldPR := &v1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
@@ -1677,7 +1707,7 @@ func TestValidateUpdateAllowsPublishWhenNoRenderInProgress(t *testing.T) {
 
 // TestValidateUpdateSkipsRenderCheckForDraftTransitions skips render guard for draft.
 func TestValidateUpdateSkipsRenderCheckForDraftTransitions(t *testing.T) {
-	validator := NewPackageRevisionValidator(nil, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(nil, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	oldPR := &v1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
@@ -1702,7 +1732,7 @@ func TestValidateUpdateSkipsRenderCheckForDraftTransitions(t *testing.T) {
 
 // TestValidateDeleteAllowsAllOnDeletionTimestamp tests ValidateDelete allows all deletes when marked for GC.
 func TestValidateDeleteAllowsAllOnDeletionTimestamp(t *testing.T) {
-	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	now := metav1.Now()
 
@@ -1739,7 +1769,7 @@ func TestValidateDeleteAllowsAllOnDeletionTimestamp(t *testing.T) {
 func TestValidateDeleteDeletionProposedPackage(t *testing.T) {
 	scheme := runtime.NewScheme()
 	v1alpha2.AddToScheme(scheme)
-	validator := NewPackageRevisionValidator(newFakeClientBuilder().WithScheme(scheme).Build(), lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().WithScheme(scheme).Build(), configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	pr := &v1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-pr", Namespace: "default"},
@@ -1759,7 +1789,7 @@ func TestValidateDeleteDeletionProposedPackage(t *testing.T) {
 func TestValidateDeleteDraftPackage(t *testing.T) {
 	scheme := runtime.NewScheme()
 	v1alpha2.AddToScheme(scheme)
-	validator := NewPackageRevisionValidator(newFakeClientBuilder().WithScheme(scheme).Build(), lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().WithScheme(scheme).Build(), configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	pr := &v1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-pr", Namespace: "default"},
@@ -1789,7 +1819,7 @@ func TestValidateDeletePublishedPackageManualDelete(t *testing.T) {
 		},
 	}
 	client := newFakeClientBuilder().WithScheme(scheme).WithObjects(repo).Build()
-	validator := NewPackageRevisionValidator(client, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(client, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	// Published package without DeletionTimestamp - direct delete should be rejected
 	pr := &v1alpha2.PackageRevision{
@@ -1825,7 +1855,7 @@ func TestValidateDeletePublishedPackageCascadeDelete(t *testing.T) {
 		},
 	}
 	client := newFakeClientBuilder().WithScheme(scheme).WithObjects(repo).Build()
-	validator := NewPackageRevisionValidator(client, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(client, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	// Published package — should be allowed because the owner repo is being deleted (cascade)
 	pr := &v1alpha2.PackageRevision{
@@ -1853,7 +1883,7 @@ func TestValidateDeletePublishedPackageRepoGone(t *testing.T) {
 
 	// No repo object in the fake client — simulates repo already deleted
 	client := newFakeClientBuilder().WithScheme(scheme).Build()
-	validator := NewPackageRevisionValidator(client, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(client, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	// Published package whose repo no longer exists — should be allowed (orphan cleanup)
 	pr := &v1alpha2.PackageRevision{
@@ -1881,6 +1911,11 @@ func newFakeClientBuilder() *fake.ClientBuilder {
 	_ = v1alpha2.AddToScheme(clientgoscheme.Scheme)
 	// Mirrors the controller's index: names of clone and upgrade upstreams only.
 	return fake.NewClientBuilder().WithIndex(&v1alpha2.PackageRevision{},
+		WorkspaceKeyIndex,
+		func(o client.Object) []string {
+			pr := o.(*v1alpha2.PackageRevision)
+			return []string{WorkspaceKey(pr.Spec.RepositoryName, pr.Spec.PackageName, pr.Spec.WorkspaceName)}
+		}).WithIndex(&v1alpha2.PackageRevision{},
 		UpstreamNameIndex,
 		func(o client.Object) []string {
 			pr := o.(*v1alpha2.PackageRevision)
@@ -1931,7 +1966,7 @@ func TestHandlePackageRevisionWebhookDeleteWithUpgradeReference(t *testing.T) {
 
 	rawBytes, _ := json.Marshal(target)
 	base := newFakeClientBuilder().WithScheme(scheme).WithObjects(dependent).Build()
-	validator := NewPackageRevisionValidator(base, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(base, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	req := admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
@@ -1969,7 +2004,7 @@ func TestHandlePackageRevisionWebhookDeleteSelfReferenceAllowed(t *testing.T) {
 
 	rawBytes, _ := json.Marshal(self)
 	base := newFakeClientBuilder().WithScheme(scheme).WithObjects(self).Build()
-	validator := NewPackageRevisionValidator(base, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(base, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	req := admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
@@ -2006,7 +2041,7 @@ func TestHandlePackageRevisionWebhookDeleteFailsClosedOnListError(t *testing.T) 
 			return errors.New("list unavailable")
 		},
 	})
-	validator := NewPackageRevisionValidator(failing, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(failing, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	req := admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
@@ -2055,7 +2090,7 @@ func TestValidateUpdateDeletionProposedBlockedByReference(t *testing.T) {
 	}
 
 	c := newFakeClientBuilder().WithScheme(scheme).WithObjects(dependent).Build()
-	validator := NewPackageRevisionValidator(c, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(c, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	_, err := validator.ValidateUpdate(context.Background(), &base, &proposed)
 	require.Error(t, err)
@@ -2083,7 +2118,7 @@ func TestValidateUpdateDeletionProposedAllowedWithoutReference(t *testing.T) {
 	proposed.Spec.Lifecycle = v1alpha2.PackageRevisionLifecycleDeletionProposed
 
 	c := newFakeClientBuilder().WithScheme(scheme).WithObjects(&base).Build()
-	validator := NewPackageRevisionValidator(c, lifecycle.Options{AllowDirectPublicationFromDraft: true})
+	validator := NewPackageRevisionValidator(c, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
 	_, err := validator.ValidateUpdate(context.Background(), &base, &proposed)
 	assert.NoError(t, err)
@@ -2102,4 +2137,24 @@ func TestFormatBlockersCapsList(t *testing.T) {
 	assert.Contains(t, got, "... (5 more)")
 
 	assert.Equal(t, "ns/a, ns/b", formatBlockers([]string{"ns/a", "ns/b"}))
+}
+
+// TestSubpackageOperationChangedForceUpgrade checks that flipping forceUpgrade
+// on a subpackage upgrade counts as a change, so the operation runs again.
+func TestSubpackageOperationChangedForceUpgrade(t *testing.T) {
+	op := func(force bool) *v1alpha2.SubpackageOperation {
+		return &v1alpha2.SubpackageOperation{
+			SubpackageDir: "sub",
+			Upgrade: &v1alpha2.PackageUpgradeSpec{
+				OldUpstream:    v1alpha2.PackageRevisionRef{Name: "old"},
+				NewUpstream:    v1alpha2.PackageRevisionRef{Name: "new"},
+				CurrentPackage: v1alpha2.PackageRevisionRef{Name: "current"},
+				ForceUpgrade:   force,
+			},
+		}
+	}
+
+	assert.False(t, subpackageOperationChanged(op(false), op(false)))
+	assert.True(t, subpackageOperationChanged(op(false), op(true)))
+	assert.True(t, subpackageOperationChanged(op(true), op(false)))
 }

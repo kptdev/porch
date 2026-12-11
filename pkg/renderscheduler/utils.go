@@ -30,6 +30,7 @@ import (
 	"github.com/kptdev/kpt/api/runneroptions"
 	"github.com/kptdev/kpt/pkg/fn"
 	"github.com/kptdev/porch/api/porch/key"
+	"github.com/kptdev/porch/config/types/datasize"
 	"github.com/kptdev/porch/pkg/repository"
 	"github.com/kptdev/porch/pkg/util"
 	pkgerrors "github.com/pkg/errors"
@@ -219,7 +220,7 @@ func WithWorkerNum(n int) RenderSchedulerOption {
 	}
 }
 
-func WithLargePackageThreshold(bytes int64) RenderSchedulerOption {
+func WithLargePackageThreshold(bytes datasize.DataSize) RenderSchedulerOption {
 	return func(o *RenderSchedulerOptions) {
 		if bytes > 0 {
 			o.LargePackageThreshold = bytes
@@ -235,7 +236,7 @@ func WithMaxConcurrentLargeRenders(n int) RenderSchedulerOption {
 	}
 }
 
-func packageRevisionSizeBytes(ctx context.Context, pr repository.PackageRevision) int64 {
+func packageRevisionSizeBytes(ctx context.Context, pr repository.PackageRevision) datasize.DataSize {
 	if pr == nil {
 		return 0
 	}
@@ -247,7 +248,7 @@ func packageRevisionSizeBytes(ctx context.Context, pr repository.PackageRevision
 	if apiPR == nil {
 		return 0
 	}
-	return apiPR.Status.ResourcesSizeBytes
+	return datasize.DataSize(apiPR.Status.ResourcesSizeBytes)
 }
 
 func renderRequestName(req RenderExecutionRequest) string {
@@ -257,7 +258,7 @@ func renderRequestName(req RenderExecutionRequest) string {
 	return req.pr.Key().K8SName()
 }
 
-func (rs *RenderScheduler) isLarge(sizeBytes int64) bool {
+func (rs *RenderScheduler) isLarge(sizeBytes datasize.DataSize) bool {
 	return sizeBytes >= rs.largePackageBytes
 }
 

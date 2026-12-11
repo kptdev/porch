@@ -16,12 +16,12 @@ package repository
 
 import (
 	"context"
-	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	configtypes "github.com/kptdev/porch/config/types"
 	cachetypes "github.com/kptdev/porch/pkg/cache/types"
 	"github.com/kptdev/porch/pkg/repository"
 	mockclient "github.com/kptdev/porch/test/mockery/mocks/external/sigs.k8s.io/controller-runtime/pkg/client"
@@ -132,21 +132,19 @@ func TestSetupDBCacheOptionsFromEnv(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Clear all DB env vars first
-			os.Unsetenv("DB_DRIVER")
-			os.Unsetenv("DB_HOST")
-			os.Unsetenv("DB_PORT")
-			os.Unsetenv("DB_NAME")
-			os.Unsetenv("DB_USER")
-			os.Unsetenv("DB_PASSWORD")
-			os.Unsetenv("DB_SSL_MODE")
-
-			// Set test env vars
-			for k, v := range tt.envVars {
-				os.Setenv(k, v)
+			r := &RepositoryReconciler{
+				Cfg: configtypes.RepositoryController{
+					DB: configtypes.ControllerDBCacheOptions{Driver: tt.envVars["DB_DRIVER"]},
+					Database: configtypes.DatabaseConnection{
+						Host:     tt.envVars["DB_HOST"],
+						Port:     tt.envVars["DB_PORT"],
+						Name:     tt.envVars["DB_NAME"],
+						User:     tt.envVars["DB_USER"],
+						Password: tt.envVars["DB_PASSWORD"],
+						SSLMode:  tt.envVars["DB_SSL_MODE"],
+					},
+				},
 			}
-
-			r := &RepositoryReconciler{}
 			opts, err := r.setupDBCacheOptionsFromEnv()
 
 			if tt.wantErr != "" {
@@ -226,7 +224,11 @@ func TestValidateCacheType(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r := &RepositoryReconciler{cacheType: tt.cacheType}
+			r := &RepositoryReconciler{
+				Cfg: configtypes.RepositoryController{
+					CacheType: tt.cacheType,
+				},
+			}
 			err := r.validateCacheType()
 
 			if tt.expectError {
@@ -238,58 +240,16 @@ func TestValidateCacheType(t *testing.T) {
 	}
 }
 
-func TestDetermineCacheDirectory(t *testing.T) {
-	tests := []struct {
-		name           string
-		gitCacheDirEnv string
-		expectSuffix   string
-	}{
-		{
-			name:           "uses GIT_CACHE_DIR env var",
-			gitCacheDirEnv: "/custom/cache/dir",
-			expectSuffix:   "",
-		},
-		{
-			name:           "falls back to user cache dir",
-			gitCacheDirEnv: "",
-			expectSuffix:   "/porch-repo-controller",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Save and restore env var
-			oldEnv := os.Getenv("GIT_CACHE_DIR")
-			defer os.Setenv("GIT_CACHE_DIR", oldEnv)
-
-			if tt.gitCacheDirEnv != "" {
-				os.Setenv("GIT_CACHE_DIR", tt.gitCacheDirEnv)
-			} else {
-				os.Unsetenv("GIT_CACHE_DIR")
-			}
-
-			r := &RepositoryReconciler{}
-			cacheDir := r.determineCacheDirectory()
-
-			assert.NotEmpty(t, cacheDir)
-
-			if tt.gitCacheDirEnv != "" {
-				assert.Equal(t, tt.gitCacheDirEnv, cacheDir)
-			} else if tt.expectSuffix != "" {
-				assert.Contains(t, cacheDir, tt.expectSuffix)
-			}
-		})
-	}
-}
-
 func TestBuildCacheOptions(t *testing.T) {
 	r := &RepositoryReconciler{
-		cacheType:                  "DB",
-		useUserDefinedCaBundle:     true,
-		RepoOperationRetryAttempts: 3,
+		Cfg: configtypes.RepositoryController{
+			CacheType:                  "DB",
+			UseUserDefinedCaBundle:     true,
+			RepoOperationRetryAttempts: 3,
+		},
 	}
 
-	dbOptions := cachetypes.DBCacheOptions{
+	dbOptions := configtypes.DBCacheOptions{
 		Driver:     "pgx",
 		DataSource: "postgres://test",
 	}
@@ -316,4 +276,95 @@ func TestCreateCredentialResolvers(t *testing.T) {
 
 	assert.NotNil(t, credResolver)
 	assert.NotNil(t, caResolver)
+}
+
+func TestDetermineCacheDirectory_WithFlagSet(t *testing.T) {
+	r := &RepositoryReconciler{Cfg: configtypes.RepositoryController{CacheDirectory: "/flag/cache/dir"}}
+	result := r.determineCacheDirectory()
+	assert.Equal(t, "/flag/cache/dir", result)
+}
+
+func TestDetermineCacheDirectory_FallbackIncludesControllerName(t *testing.T) {
+	r := &RepositoryReconciler{}
+	result := r.determineCacheDirectory()
+
+	// Should include the porch-repo-controller suffix
+	assert.NotEmpty(t, result)
+	assert.Contains(t, result, "porch-repo-controller")
+}
+
+// Test initPRRStore - basic validation
+func TestInitPRRStore_WithNonDBCache(t *testing.T) {
+	r := &RepositoryReconciler{
+		Cfg: configtypes.RepositoryController{CacheType: "CR"},
+		CacheOptions: cachetypes.CacheOptions{
+			CacheType: cachetypes.CRCacheType,
+		},
+	}
+
+	err := r.initPRRStore(context.Background())
+	// Should return nil for non-DB cache types
+	assert.NoError(t, err)
+}
+
+func TestInitPRRStore_WithEmptyDataSource(t *testing.T) {
+	r := &RepositoryReconciler{
+		Cfg: configtypes.RepositoryController{CacheType: "DB"},
+		CacheOptions: cachetypes.CacheOptions{
+			CacheType: cachetypes.DBCacheType,
+			DBCacheOptions: configtypes.DBCacheOptions{
+				DataSource: "",
+			},
+		},
+	}
+
+	err := r.initPRRStore(context.Background())
+	// Should return nil when DataSource is empty (DB not configured)
+	assert.NoError(t, err)
+}
+
+func TestInitPRRStore_WithInvalidConnectionString(t *testing.T) {
+	r := &RepositoryReconciler{
+		Cfg: configtypes.RepositoryController{CacheType: "DB"},
+		CacheOptions: cachetypes.CacheOptions{
+			CacheType: cachetypes.DBCacheType,
+			DBCacheOptions: configtypes.DBCacheOptions{
+				DataSource: "invalid-connection-string",
+			},
+		},
+	}
+
+	err := r.initPRRStore(context.Background())
+	// Should error on invalid connection string
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to parse DB connection string")
+}
+
+// Test createCacheFromEnv - basic validation without full K8s setup
+func TestCreateCacheFromEnv_ValidateCacheTypeCheck(t *testing.T) {
+	r := &RepositoryReconciler{
+		Cfg: configtypes.RepositoryController{CacheType: "INVALID"},
+	}
+
+	err := r.validateCacheType()
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid cache type")
+}
+
+func TestCreateCacheFromEnv_ValidateDBCacheType(t *testing.T) {
+	r := &RepositoryReconciler{
+		Cfg: configtypes.RepositoryController{CacheType: "DB"},
+	}
+
+	err := r.validateCacheType()
+	assert.NoError(t, err)
+}
+
+func TestCreateCacheFromEnv_ValidateCRCacheType(t *testing.T) {
+	r := &RepositoryReconciler{
+		Cfg: configtypes.RepositoryController{CacheType: "CR"},
+	}
+
+	err := r.validateCacheType()
+	assert.NoError(t, err)
 }

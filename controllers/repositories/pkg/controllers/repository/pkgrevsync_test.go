@@ -468,6 +468,24 @@ func TestSyncPackageRevisions(t *testing.T) {
 	// Pre-build the "up to date" resource for the skip test
 	upToDatePR, _ := buildPackageRevision(ctx, repo, draftPkgRev, false)
 
+	userSource := &porchv1alpha2.PackageSource{Init: &porchv1alpha2.PackageInitSpec{}}
+	userCreatedInGitOutdated := porchv1alpha2.PackageRevision{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      draftPkgRev.KubeObjectName(),
+			Namespace: "default",
+			Labels:    map[string]string{RepositoryLabel: "my-repo"},
+		},
+		Spec: porchv1alpha2.PackageRevisionSpec{Source: userSource},
+	}
+	userCreatedNotInGit := porchv1alpha2.PackageRevision{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "user-created-pr",
+			Namespace: "default",
+			Labels:    map[string]string{RepositoryLabel: "my-repo"},
+		},
+		Spec: porchv1alpha2.PackageRevisionSpec{Source: userSource},
+	}
+
 	tests := []struct {
 		name        string
 		pkgRevs     []repository.PackageRevision
@@ -525,6 +543,30 @@ func TestSyncPackageRevisions(t *testing.T) {
 			},
 		},
 		{
+			name:    "does not update user-created PackageRevision found in git",
+			pkgRevs: []repository.PackageRevision{draftPkgRev},
+			setupMocks: func(t *testing.T, m *mockclient.MockClient) {
+				mockListReturning(m, []porchv1alpha2.PackageRevision{userCreatedInGitOutdated})
+			},
+		},
+		{
+			name:    "does not delete user-created PackageRevision missing from git",
+			pkgRevs: nil,
+			setupMocks: func(t *testing.T, m *mockclient.MockClient) {
+				mockListReturning(m, []porchv1alpha2.PackageRevision{userCreatedNotInGit})
+			},
+		},
+		{
+			name:    "deletes stale repo-owned PackageRevision but keeps user-created one",
+			pkgRevs: nil,
+			setupMocks: func(t *testing.T, m *mockclient.MockClient) {
+				mockListReturning(m, []porchv1alpha2.PackageRevision{userCreatedNotInGit, stalePR})
+				m.EXPECT().Delete(mock.Anything, mock.MatchedBy(func(obj client.Object) bool {
+					return obj.GetName() == "stale-pr"
+				})).Return(nil).Once()
+			},
+		},
+		{
 			name:    "delete error logged but sync succeeds",
 			pkgRevs: nil,
 			setupMocks: func(t *testing.T, m *mockclient.MockClient) {
@@ -557,7 +599,7 @@ func TestSyncPackageRevisions(t *testing.T) {
 			tt.setupMocks(t, mockClient)
 
 			r := &RepositoryReconciler{Client: mockClient}
-			err := r.syncPackageRevisions(ctx, repo, tt.pkgRevs)
+			err := r.syncPackageRevisions(ctx, repo, tt.pkgRevs, nil)
 
 			if tt.expectError != "" {
 				assert.ErrorContains(t, err, tt.expectError)
@@ -722,7 +764,7 @@ func TestSyncUpdatePathSkipsSeedFields(t *testing.T) {
 	sw.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
 
 	r := &RepositoryReconciler{Client: mockClient}
-	err := r.syncPackageRevisions(ctx, repo, []repository.PackageRevision{pkgRev})
+	err := r.syncPackageRevisions(ctx, repo, []repository.PackageRevision{pkgRev}, nil)
 	assert.NoError(t, err)
 }
 
@@ -839,7 +881,7 @@ func TestApplySeedFieldsWithSourceMetadata(t *testing.T) {
 		sw.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything).Return(nil).Once()
 
 		r := &RepositoryReconciler{Client: mockClient}
-		r.applySeedFields(ctx, pkgRev, crd)
+		r.applySeedFields(ctx, pkgRev, crd, metav1.ObjectMeta{})
 
 		// Verify source labels (excluding system) are in the seed apply ObjectMeta
 		require.NotNil(t, seedSpecObj)
@@ -867,7 +909,7 @@ func TestApplySeedFieldsWithSourceMetadata(t *testing.T) {
 		// Result: No patches expected because fields are already up-to-date.
 
 		r := &RepositoryReconciler{Client: mockClient}
-		r.applySeedFields(ctx, pkgRev, crd)
+		r.applySeedFields(ctx, pkgRev, crd, metav1.ObjectMeta{})
 
 		// No patches should occur with the optimization. Test passes if no mock violations.
 	})
@@ -1260,4 +1302,169 @@ func TestTimesEqual(t *testing.T) {
 			assert.Equal(t, tt.expected, result, "TimesEqual result mismatch")
 		})
 	}
+}
+
+// --- Tests: isMigrating ---
+
+func TestIsMigrating(t *testing.T) {
+	t.Run("returns false for nil repo", func(t *testing.T) {
+		assert.False(t, isMigrating(nil))
+	})
+
+	t.Run("returns false when annotations nil", func(t *testing.T) {
+		repo := &configapi.Repository{}
+		assert.False(t, isMigrating(repo))
+	})
+
+	t.Run("returns false when migration annotation not set", func(t *testing.T) {
+		repo := &configapi.Repository{
+			ObjectMeta: metav1.ObjectMeta{
+				Annotations: map[string]string{
+					"other": "value",
+				},
+			},
+		}
+		assert.False(t, isMigrating(repo))
+	})
+
+	t.Run("returns true when migration annotation enabled", func(t *testing.T) {
+		repo := &configapi.Repository{
+			ObjectMeta: metav1.ObjectMeta{
+				Annotations: map[string]string{
+					configapi.AnnotationKeyV1Alpha2Migration: configapi.AnnotationValueMigrationEnabled,
+				},
+			},
+		}
+		assert.True(t, isMigrating(repo))
+	})
+}
+
+// --- Tests: mergeMetadata ---
+
+func TestMergeMetadata(t *testing.T) {
+	t.Run("both nil returns nil", func(t *testing.T) {
+		result := mergeMetadata(nil, nil)
+		assert.Nil(t, result)
+	})
+
+	t.Run("only git metadata", func(t *testing.T) {
+		git := map[string]string{"key1": "val1"}
+		result := mergeMetadata(git, nil)
+		assert.Equal(t, map[string]string{"key1": "val1"}, result)
+	})
+
+	t.Run("only v1 metadata", func(t *testing.T) {
+		v1 := map[string]string{"key2": "val2"}
+		result := mergeMetadata(nil, v1)
+		assert.Equal(t, map[string]string{"key2": "val2"}, result)
+	})
+
+	t.Run("git takes precedence over v1", func(t *testing.T) {
+		git := map[string]string{"common": "from-git"}
+		v1 := map[string]string{"common": "from-v1", "v1-only": "val"}
+		result := mergeMetadata(git, v1)
+		assert.Equal(t, map[string]string{"common": "from-git", "v1-only": "val"}, result)
+	})
+
+	t.Run("combines non-overlapping keys", func(t *testing.T) {
+		git := map[string]string{"git": "yes"}
+		v1 := map[string]string{"v1": "yes"}
+		result := mergeMetadata(git, v1)
+		assert.Equal(t, map[string]string{"git": "yes", "v1": "yes"}, result)
+	})
+}
+
+// --- Tests: v1alpha1 metadata carry-over ---
+
+// TestApplySeedFieldsCarriesV1Alpha1Metadata checks v1alpha1 user metadata reaches the seed spec apply, with
+// git metadata winning on conflicts.
+func TestApplySeedFieldsCarriesV1Alpha1Metadata(t *testing.T) {
+	ctx := context.Background()
+	repo := newTestRepo()
+	pkgRev := newFakePkgRev("migrated-pkg", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
+	pkgRev.key.Revision = 1
+	pkgRev.meta = metav1.ObjectMeta{Labels: map[string]string{"shared": "git-value"}}
+	crd, err := buildPackageRevision(ctx, repo, pkgRev, true)
+	require.NoError(t, err)
+
+	mockClient := mockclient.NewMockClient(t)
+	var seedSpecObj *porchv1alpha2.PackageRevision
+	mockClient.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything).
+		Run(func(_ context.Context, obj client.Object, _ client.Patch, _ ...client.PatchOption) {
+			seedSpecObj = obj.(*porchv1alpha2.PackageRevision)
+		}).Return(nil).Once()
+	sw := mockclient.NewMockSubResourceWriter(t)
+	mockClient.EXPECT().Status().Return(sw)
+	sw.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything).Return(nil).Once()
+
+	r := &RepositoryReconciler{Client: mockClient}
+	r.applySeedFields(ctx, pkgRev, crd, metav1.ObjectMeta{
+		Labels:      map[string]string{"team": "networking", "shared": "v1-value", porchv1alpha2.RepositoryLabelKey: "x"},
+		Annotations: map[string]string{"contact": "team-net@example.com", "porch.kpt.dev/render-request": "1"},
+	})
+
+	require.NotNil(t, seedSpecObj)
+	assert.Equal(t, "networking", seedSpecObj.Labels["team"])
+	assert.Equal(t, "git-value", seedSpecObj.Labels["shared"])
+	assert.NotEqual(t, "x", seedSpecObj.Labels[porchv1alpha2.RepositoryLabelKey])
+	assert.Equal(t, map[string]string{"contact": "team-net@example.com"}, seedSpecObj.Annotations)
+}
+
+func TestKeepPublishedLifecycle(t *testing.T) {
+	tests := []struct {
+		name     string
+		existing porchv1alpha2.PackageRevisionLifecycle
+		desired  porchv1alpha2.PackageRevisionLifecycle
+		want     porchv1alpha2.PackageRevisionLifecycle
+	}{
+		{"deletion proposed is kept over published", porchv1alpha2.PackageRevisionLifecycleDeletionProposed, porchv1alpha2.PackageRevisionLifecyclePublished, porchv1alpha2.PackageRevisionLifecycleDeletionProposed},
+		{"published is kept over deletion proposed", porchv1alpha2.PackageRevisionLifecyclePublished, porchv1alpha2.PackageRevisionLifecycleDeletionProposed, porchv1alpha2.PackageRevisionLifecyclePublished},
+		{"published stays published", porchv1alpha2.PackageRevisionLifecyclePublished, porchv1alpha2.PackageRevisionLifecyclePublished, porchv1alpha2.PackageRevisionLifecyclePublished},
+		{"draft takes the git lifecycle", porchv1alpha2.PackageRevisionLifecycleDraft, porchv1alpha2.PackageRevisionLifecyclePublished, porchv1alpha2.PackageRevisionLifecyclePublished},
+		{"proposed takes the git lifecycle", porchv1alpha2.PackageRevisionLifecycleProposed, porchv1alpha2.PackageRevisionLifecycleDraft, porchv1alpha2.PackageRevisionLifecycleDraft},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			existing := &porchv1alpha2.PackageRevision{Spec: porchv1alpha2.PackageRevisionSpec{Lifecycle: tt.existing}}
+			desired := &porchv1alpha2.PackageRevision{Spec: porchv1alpha2.PackageRevisionSpec{Lifecycle: tt.desired}}
+			keepPublishedLifecycle(existing, desired)
+			assert.Equal(t, tt.want, desired.Spec.Lifecycle)
+		})
+	}
+}
+
+// TestSyncUpdateKeepsDeletionProposed verifies the update path does not replace a
+// DeletionProposed lifecycle with the Published lifecycle derived from git.
+func TestSyncUpdateKeepsDeletionProposed(t *testing.T) {
+	ctx := context.Background()
+	repo := newTestRepo()
+
+	pkgRev := newFakePkgRev("existing-pkg", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
+	pkgRev.selfLock = kptfilev1.Locator{
+		Type: kptfilev1.GitOrigin,
+		Git:  &kptfilev1.GitLock{Repo: "https://example.com/repo.git", Ref: "main", Directory: "existing-pkg", Commit: "new-commit"},
+	}
+
+	// The existing resource differs from git in selfLock, so the sync applies it.
+	existingPR, _ := buildPackageRevision(ctx, repo, pkgRev, true)
+	existingPR.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecycleDeletionProposed
+	existingPR.Status.SelfLock = nil
+
+	mockClient := mockclient.NewMockClient(t)
+	mockListReturning(mockClient, []porchv1alpha2.PackageRevision{*existingPR})
+
+	var specPatchObj *porchv1alpha2.PackageRevision
+	mockClient.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything, mock.Anything).
+		Run(func(_ context.Context, obj client.Object, _ client.Patch, _ ...client.PatchOption) {
+			specPatchObj = obj.(*porchv1alpha2.PackageRevision)
+		}).Return(nil).Once()
+	sw := mockclient.NewMockSubResourceWriter(t)
+	mockClient.EXPECT().Status().Return(sw).Once()
+	sw.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+
+	r := &RepositoryReconciler{Client: mockClient}
+	require.NoError(t, r.syncPackageRevisions(ctx, repo, []repository.PackageRevision{pkgRev}, nil))
+
+	require.NotNil(t, specPatchObj)
+	assert.Equal(t, porchv1alpha2.PackageRevisionLifecycleDeletionProposed, specPatchObj.Spec.Lifecycle)
 }

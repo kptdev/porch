@@ -20,8 +20,9 @@ import (
 
 	"github.com/kptdev/porch/api/porch/key"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
+	configtypes "github.com/kptdev/porch/config/types"
 	"github.com/kptdev/porch/controllers/functionconfigs"
-	"github.com/kptdev/porch/pkg/lifecycle"
+	"github.com/kptdev/porch/pkg/prrstore"
 	"github.com/kptdev/porch/pkg/repository"
 	pkgerrors "github.com/pkg/errors"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -54,24 +55,17 @@ const reconciledRetryInterval = 100 * time.Millisecond
 type PackageRevisionReconciler struct {
 	client.Client
 	Scheme                 *runtime.Scheme
-	ContentCache           repository.ContentCache
+	ContentAccess          repository.PackageContentAccess
 	ExternalPackageFetcher repository.ExternalPackageFetcher
 	FunctionConfigStore    *functionconfigs.FunctionConfigStore
-	Renderer               renderer // nil = skip rendering
+	Renderer               renderer          // nil = skip rendering
+	PRRStore               prrstore.PRRStore // required for v1alpha2; nil on init causes setup to fail
 
-	MaxConcurrentReconciles    int
-	MaxConcurrentRenders       int
-	RenderRequeueDelay         time.Duration
-	RepoOperationRetryAttempts int
-	MaxGRPCMessageSize         int
-	// TransientErrorRetryDeadline bounds how long a transient failure (content cache,
-	// lifecycle, render read) may keep requeuing before escalating to a terminal
-	// Failed condition. Measured from when the PackageRevision first went Pending.
-	TransientErrorRetryDeadline time.Duration
+	Cfg  configtypes.PackageRevisionController
+	GCfg configtypes.Global
 
-	LifecyclePolicy lifecycle.Options
-	renderLimiter   chan struct{} // bounds concurrent fn-runner calls
-	apiReader       client.Reader // bypasses informer cache for direct etcd reads
+	renderLimiter chan struct{} // bounds concurrent fn-runner calls
+	apiReader     client.Reader // bypasses informer cache for direct etcd reads
 }
 
 func (r *PackageRevisionReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -82,17 +76,6 @@ func (r *PackageRevisionReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 
 	if result, err := r.reconcileFinalizer(ctx, &pr); err != nil || result != nil {
 		return resultOrDefault(result), err
-	}
-
-	// Ensure the repository label is always correct — self-healing invariant.
-	if err := r.ensureRepositoryLabel(ctx, &pr); err != nil {
-		return ctrl.Result{}, err
-	}
-
-	// Backfill the latest-revision label if missing — self-healing (adds default
-	// "false" only; never overwrites the "true" winner).
-	if err := r.ensureLatestRevisionLabel(ctx, &pr); err != nil {
-		return ctrl.Result{}, err
 	}
 
 	desiredLifecycle := pr.Spec.Lifecycle
@@ -133,13 +116,13 @@ func (r *PackageRevisionReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	return r.reconcileLifecycle(ctx, &pr, repoKey)
 }
 
-// reconcileFinalizer ensures the finalizer/ownerReference and handles deletion
-// gating. Returns (nil, nil) when reconciliation should continue.
+// reconcileFinalizer ensures the finalizer, ownerReference and self-healing labels,
+// and handles deletion gating. Returns (nil, nil) when reconciliation should continue.
 func (r *PackageRevisionReconciler) reconcileFinalizer(ctx context.Context, pr *porchv1alpha2.PackageRevision) (*ctrl.Result, error) {
 	if !pr.DeletionTimestamp.IsZero() {
 		return r.handleDeletion(ctx, pr)
 	}
-	return nil, r.ensureFinalizerAndOwner(ctx, pr)
+	return nil, r.ensureMetadata(ctx, pr)
 }
 
 func resultOrDefault(result *ctrl.Result) ctrl.Result {
@@ -157,8 +140,8 @@ func (r *PackageRevisionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	r.Client = mgr.GetClient()
 	r.apiReader = mgr.GetAPIReader()
 
-	if r.MaxConcurrentRenders > 0 {
-		r.renderLimiter = make(chan struct{}, r.MaxConcurrentRenders)
+	if r.Cfg.MaxConcurrentRenders > 0 {
+		r.renderLimiter = make(chan struct{}, r.Cfg.MaxConcurrentRenders)
 	}
 
 	if err := setupFieldIndexes(mgr.GetFieldIndexer()); err != nil {
@@ -172,7 +155,7 @@ func (r *PackageRevisionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			renderRequestChanged(),
 		)).
 		WithOptions(controller.Options{
-			MaxConcurrentReconciles: r.MaxConcurrentReconciles,
+			MaxConcurrentReconciles: r.Cfg.MaxConcurrentReconciles,
 		}).
 		Named("packagerevision").
 		Complete(r)

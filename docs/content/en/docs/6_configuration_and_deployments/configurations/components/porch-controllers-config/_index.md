@@ -14,6 +14,7 @@ These flags apply to the controllers binary, independent of which reconcilers ar
 |  Parameter   |       Default        | Description |
 |--------------|----------------------|-------------|
 | `--cert-dir` | `/etc/webhook/certs` | Directory containing `tls.crt` and `tls.key` for the webhook server. In-cluster deployments mount these from a Secret; override for local development. |
+| `--log-verbosity` | `2` | Verbosity of the controller-runtime logger, which the webhooks and reconcilers log through. Set to `3` or higher to see `V(3)` and above log lines. This is separate from klog's `-v`, which does not affect these lines. |
 
 ## Enabling Controllers
 
@@ -137,7 +138,6 @@ args:
 | `FUNCTION_RUNNER_ADDRESS` | Optional | gRPC address of Function Runner (exec fast path). Default manifests omit this; the v1alpha2 blueprint sets it. |
 | `POD_EVALUATOR_ADDRESS` | For container functions | gRPC address of porch-server's FunctionEvaluator (`api.porch-system.svc.cluster.local:9447`). The controller sends `EvaluateFunction` the same way it previously sent requests to Function Runner. |
 | `POD_NAMESPACE` | No | Function-pod / FunctionConfig namespace (default `porch-fn-system`). |
-| `FUNCTION_CACHE_DIR` | No | On-disk FunctionConfig binary cache (default `/home/nonroot/functions`). |
 | `DEFAULT_IMAGE_PREFIX` | No | Prefix for short function image names. |
 
 **Prerequisites:**

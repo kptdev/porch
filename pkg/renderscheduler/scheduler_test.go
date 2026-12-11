@@ -13,6 +13,7 @@ import (
 	"github.com/kptdev/kpt/pkg/fn"
 	"github.com/kptdev/porch/api/porch/key"
 	porchapi "github.com/kptdev/porch/api/porch/v1alpha1"
+	"github.com/kptdev/porch/config/types/datasize"
 	"github.com/kptdev/porch/pkg/repository"
 	mockclient "github.com/kptdev/porch/test/mockery/mocks/external/sigs.k8s.io/controller-runtime/pkg/client"
 	mockrepo "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/repository"
@@ -25,7 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 )
 
-const testLargePackageThreshold int64 = 100
+const testLargePackageThreshold = 100 * datasize.B
 
 type noopTestFunctionRuntime struct{}
 
@@ -81,7 +82,7 @@ func setupMockPRExpectations(pr *mockrepo.MockPackageRevision, key key.PackageRe
 	setupMockPRExpectationsWithSize(pr, key, resourceVersion, resources, 0)
 }
 
-func setupMockPRExpectationsWithSize(pr *mockrepo.MockPackageRevision, key key.PackageRevisionKey, resourceVersion string, resources map[string]string, sizeBytes int64) {
+func setupMockPRExpectationsWithSize(pr *mockrepo.MockPackageRevision, key key.PackageRevisionKey, resourceVersion string, resources map[string]string, sizeBytes datasize.DataSize) {
 	pr.On("Key").Return(key).Maybe()
 	pr.On("GetResources", mock.Anything).Return(&porchapi.PackageRevisionResources{
 		ObjectMeta: metav1.ObjectMeta{
@@ -96,7 +97,7 @@ func setupMockPRExpectationsWithSize(pr *mockrepo.MockPackageRevision, key key.P
 	pr.On("KubeObjectNamespace").Return(key.K8SNS()).Maybe()
 	pr.On("ResourceVersion").Return(resourceVersion).Maybe()
 	pr.On("GetPackageRevision", mock.Anything).Return(&porchapi.PackageRevision{
-		Status: porchapi.PackageRevisionStatus{ResourcesSizeBytes: sizeBytes},
+		Status: porchapi.PackageRevisionStatus{ResourcesSizeBytes: int64(sizeBytes)},
 	}, nil).Maybe()
 }
 
@@ -240,7 +241,7 @@ func kptfileConditionsFromResources(t *testing.T, resources map[string]string) (
 	return renderFinishedCondition.Status, renderedCondition.Status
 }
 
-func newSizedPackageRevision(key key.PackageRevisionKey, resourceVersion string, resources map[string]string, sizeBytes int64) *mockrepo.MockPackageRevision {
+func newSizedPackageRevision(key key.PackageRevisionKey, resourceVersion string, resources map[string]string, sizeBytes datasize.DataSize) *mockrepo.MockPackageRevision {
 	pr := new(mockrepo.MockPackageRevision)
 	setupMockPRExpectationsWithSize(pr, key, resourceVersion, resources, sizeBytes)
 	return pr
@@ -259,7 +260,13 @@ func newTestRenderScheduler(t *testing.T, store map[string]map[string]string, op
 	return rs
 }
 
-func scheduleSizedRender(t *testing.T, rs *RenderScheduler, store map[string]map[string]string, packageName, resourceVersion string, sizeBytes int64, resources map[string]string) *mockrepo.MockPackageRevision {
+func scheduleSizedRender(t *testing.T,
+	rs *RenderScheduler,
+	store map[string]map[string]string,
+	packageName, resourceVersion string,
+	sizeBytes datasize.DataSize,
+	resources map[string]string,
+) *mockrepo.MockPackageRevision {
 	t.Helper()
 	key := testPackageRevisionKey("repo", packageName, "v1")
 	pr := newSizedPackageRevision(key, resourceVersion, resources, sizeBytes)

@@ -54,6 +54,22 @@ import (
 
 var tracer = otel.Tracer("git")
 
+// cacheDirHashLength is the number of hex characters of the URL hash kept in a cache
+// directory name (64 bits), enough to make collisions between URLs negligible.
+const cacheDirHashLength = 16
+
+// cacheDirName returns the cache directory name for a git repository URL.
+//
+// The readable part replaces "/" and ":" with "-". That alone is lossy: different
+// URLs such as https://host/a/b.git and https://host/a-b.git give the same name and
+// would share one clone. A hash of the exact URL is appended so every URL gets its
+// own directory, while Porch repositories that use the same URL still share one.
+func cacheDirName(repoURL string) string {
+	readable := strings.NewReplacer("/", "-", ":", "-").Replace(repoURL)
+	sum := sha256.Sum256([]byte(repoURL))
+	return readable + "-" + hex.EncodeToString(sum[:])[:cacheDirHashLength]
+}
+
 const (
 	defaultMainReferenceName plumbing.ReferenceName = "refs/heads/main"
 	originName               string                 = "origin"
@@ -157,8 +173,7 @@ func OpenRepository(ctx context.Context, name, namespace string, spec *configapi
 	start := time.Now()
 	defer func() { klog.V(4).Infof("git.go::OpenRepository (%s) took %s", spec.Repo, time.Since(start)) }()
 
-	replace := strings.NewReplacer("/", "-", ":", "-")
-	repoPath := replace.Replace(spec.Repo)
+	repoPath := cacheDirName(spec.Repo)
 	// Sanitize path to prevent traversal attacks
 	repoPath = filepath.Clean(repoPath)
 	if strings.Contains(repoPath, "..") {
@@ -208,6 +223,8 @@ func OpenRepository(ctx context.Context, name, namespace string, spec *configapi
 		cacheDir:                   dir,
 		deployment:                 deployment,
 		repoOperationRetryAttempts: opts.RepoOperationRetryAttempts,
+		skipDraftPush:              opts.SkipDraftPush,
+		skipReadFetch:              opts.SkipReadFetch,
 		sharedDir:                  sharedDir,
 	}
 
@@ -264,6 +281,9 @@ type gitRepository struct {
 	// Folder used for the local git cache.
 	cacheDir                   string
 	repoOperationRetryAttempts int
+	// skipDraftPush suppresses the remote push of Draft/Proposed branches on close.
+	skipDraftPush bool
+	skipReadFetch bool // see ExternalRepoOptions.SkipReadFetch
 
 	// deployment holds spec.deployment
 	// TODO: Better caching here, support repository spec changes
@@ -385,8 +405,15 @@ func (r *gitRepository) listPackageRevisions(ctx context.Context, filter reposit
 	defer span.End()
 
 	// Fetch remote without holding mutex - Locked in fetchRemoteRepository function
-	if err := r.fetchRemoteRepositoryWithRetry(ctx); err != nil {
-		return nil, err
+	switch {
+	case !r.skipReadFetch:
+		if err := r.fetchRemoteRepositoryWithRetry(ctx); err != nil {
+			return nil, err
+		}
+	case filter.Fresh:
+		if err := r.fetchIfStale(ctx, freshFetchMaxAge); err != nil {
+			return nil, err
+		}
 	}
 
 	var refs storer.ReferenceIter
@@ -1191,10 +1218,28 @@ func (r *gitRepository) fetchRemoteRepository(ctx context.Context) error {
 	}
 
 	if slices.Contains(allowedErrors, err) {
+		r.sharedDir.markFetched(start)
 		return nil
 	}
 
 	return fmt.Errorf("cannot fetch repository %s: %w", r.Key(), err)
+}
+
+// freshFetchMaxAge: Fresh listings reuse a fetch younger than this.
+const freshFetchMaxAge = time.Second
+
+// fetchIfStale fetches the remote unless the shared clone was fetched within maxAge.
+func (r *gitRepository) fetchIfStale(ctx context.Context, maxAge time.Duration) error {
+	if r.sharedDir.fetchedWithin(maxAge) {
+		return nil
+	}
+	r.sharedDir.freshFetch.Lock()
+	defer r.sharedDir.freshFetch.Unlock()
+	// Recheck: a fetch may have completed while waiting.
+	if r.sharedDir.fetchedWithin(maxAge) {
+		return nil
+	}
+	return r.fetchRemoteRepositoryWithRetry(ctx)
 }
 
 // Verifies repository. Repository must be fetched already.
@@ -1456,18 +1501,27 @@ func (r *gitRepository) pushAndCleanup(ctx context.Context, ph *pushRefSpecBuild
 			pctx.LogMetadataFromWithExtras(ctx, "repository", r.key.Name)...)
 	}()
 
+	// Nothing to push: go-git would turn empty refspecs into refs/heads/*:refs/heads/*.
+	if ph.isEmpty() && (commitOps == nil || len(commitOps.operations) == 0) {
+		return nil
+	}
+
 	maxRetries := r.repoOperationRetryAttempts
 	for attempt := 1; attempt <= maxRetries; attempt++ {
 		if err := r.doGitWithAuth(ctx, func(auth transport.AuthMethod) error {
 			return r.sharedDir.withLock(func(repo *git.Repository) error {
+				fetchStart := time.Now()
 				if fetchErr := repo.Fetch(&git.FetchOptions{
 					RemoteName: originName,
 					Auth:       auth,
+					Prune:      true,
 					CABundle:   r.caBundle,
 				}); fetchErr != nil && fetchErr != git.NoErrAlreadyUpToDate {
 					if attempt > 1 {
 						klog.Warningf("Failed to fetch before retry %d: %v", attempt, fetchErr)
 					}
+				} else {
+					r.sharedDir.markFetched(fetchStart)
 				}
 				// Execute commit operations with latest state - Approve and Delete
 				if commitOps != nil {
@@ -1936,32 +1990,37 @@ func (r *gitRepository) ClosePackageRevisionDraft(ctx context.Context, prd repos
 		newRef = nil
 
 	case porchapi.PackageRevisionLifecycleProposed:
-		// Push the package revision into a proposed branch.
-		refSpecs.addRefToPush(d.commit, proposedBranch.refInLocal())
+		// Push to the proposed branch unless draft pushes are skipped.
+		if !r.skipDraftPush {
+			refSpecs.addRefToPush(d.commit, proposedBranch.refInLocal())
+
+			// Delete base branch (if one exists and should be deleted)
+			switch base := d.base; {
+			case base == nil: // no branch to delete
+			case base.Name() != proposedBranch.refInLocal():
+				refSpecs.addRefToDelete(base)
+			}
+		}
 		// Set the target to the proposed branch.
 		targetBranch = string(proposedBranch)
-
-		// Delete base branch (if one exists and should be deleted)
-		switch base := d.base; {
-		case base == nil: // no branch to delete
-		case base.Name() != proposedBranch.refInLocal():
-			refSpecs.addRefToDelete(base)
-		}
 
 		// Update package reference (commit and tree hash stay the same)
 		newRef = plumbing.NewHashReference(proposedBranch.refInLocal(), d.commit)
 
 	case porchapi.PackageRevisionLifecycleDraft:
-		// Push the package revision into a draft branch.
-		refSpecs.addRefToPush(d.commit, draftBranch.refInLocal())
+		// Push to the draft branch unless draft pushes are skipped.
+		if !r.skipDraftPush {
+			refSpecs.addRefToPush(d.commit, draftBranch.refInLocal())
+
+			// Delete base branch (if one exists and should be deleted)
+			switch base := d.base; {
+			case base == nil: // no branch to delete
+			case base.Name() != draftBranch.refInLocal():
+				refSpecs.addRefToDelete(base)
+			}
+		}
 		// Set the target to the draft branch.
 		targetBranch = string(draftBranch)
-		// Delete base branch (if one exists and should be deleted)
-		switch base := d.base; {
-		case base == nil: // no branch to delete
-		case base.Name() != draftBranch.refInLocal():
-			refSpecs.addRefToDelete(base)
-		}
 
 		// Update package reference (commit and tree hash stay the same)
 		newRef = plumbing.NewHashReference(draftBranch.refInLocal(), d.commit)
