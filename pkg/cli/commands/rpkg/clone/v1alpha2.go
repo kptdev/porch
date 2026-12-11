@@ -17,6 +17,7 @@ package clone
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/kptdev/kpt/pkg/lib/errors"
@@ -114,6 +115,8 @@ func (r *v1alpha2Runner) preRunE(cmd *cobra.Command, args []string) error {
 			if err != nil {
 				return err
 			}
+			// The kpt parser prefixes directories with the local OS separator.
+			dir = filepath.ToSlash(dir)
 			if directory != "" && dir != "" && directory != dir {
 				return errors.E(op, fmt.Errorf("directory %s specified by --directory contradicts directory %s specified by SOURCE_PACKAGE",
 					directory, dir))

@@ -49,7 +49,7 @@ Args:
       * OCI: A URI to a OCI repository must be provided.
         oci://oci-repository/package-name
       * Git: A URI to a git repository must be provided.
-        https://git-repository.git/package-name
+        https://git-repository.git/path/to/package@ref
       * Package: The kubernetes name of a package revision already available in the
         repository.
         example-repo.example-package-name.example-workspace
@@ -94,7 +94,7 @@ var CloneExamples = `
 
   # clone the git repository at 'https://github.com/repo/blueprint.git' at reference 'base/v0' and in directory base. The new
   # package revision will be created in repository 'blueprint' and namespace 'default'.
-  $ porchctl rpkg clone https://github.com/repo/blueprint.git example-downstream-package --repository=blueprint --ref=base/v0 --namespace=default --directory=base
+  $ porchctl rpkg clone https://github.com/repo/blueprint.git/base@base/v0 example-downstream-package --repository=blueprint --namespace=default
 
   # Clone as an independent subpackage into a draft parent package
   $ porchctl rpkg clone upstream-repo.blueprint.v1 deployment.parent-package.v2 --subpackage-dir=path/to/subpkg --namespace=default
