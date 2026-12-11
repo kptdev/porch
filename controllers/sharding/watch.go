@@ -42,7 +42,7 @@ func (s *Sharding) CountChangeHandler(moved MovedFunc) handler.EventHandler {
 				return
 			}
 			s.SetNumShards(newN)
-			for _, req := range moved(ctx, oldN, newN) {
+			for _, req := range moved(ctx, int(oldN), int(newN)) {
 				q.Add(req)
 			}
 		},
@@ -57,10 +57,10 @@ func StatefulSetPredicate(key types.NamespacedName) predicate.Predicate {
 }
 
 // replicas returns spec.replicas of a StatefulSet; unset counts as 1, as in Prime.
-func replicas(o client.Object) int {
+func replicas(o client.Object) int32 {
 	sts, ok := o.(*appsv1.StatefulSet)
 	if !ok || sts.Spec.Replicas == nil {
 		return 1
 	}
-	return int(*sts.Spec.Replicas)
+	return *sts.Spec.Replicas
 }

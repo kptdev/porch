@@ -51,7 +51,7 @@ func (m *MembershipProvider) Prime(ctx context.Context, reader client.Reader) er
 		return fmt.Errorf("priming shard membership from %s: %w", m.stsKey, err)
 	}
 	if sts.Spec.Replicas != nil {
-		m.sharding.SetNumShards(int(*sts.Spec.Replicas))
+		m.sharding.SetNumShards(*sts.Spec.Replicas)
 	}
 	return nil
 }

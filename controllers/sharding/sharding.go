@@ -21,7 +21,6 @@ package sharding
 import (
 	"fmt"
 	"hash/fnv"
-	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -42,12 +41,9 @@ type Sharding struct {
 }
 
 // NewSharding returns a Sharding with a fixed shard id and an initial shard count.
-func NewSharding(shardID, numShards int) *Sharding {
+func NewSharding(shardID int, numShards int32) *Sharding {
 	s := &Sharding{ShardID: shardID}
-	if numShards < 0 || numShards > math.MaxInt32 {
-		numShards = 1 // disable sharding if out of bounds
-	}
-	s.numShards.Store(int32(numShards))
+	s.SetNumShards(numShards)
 	return s
 }
 
@@ -55,12 +51,10 @@ func NewSharding(shardID, numShards int) *Sharding {
 func (s *Sharding) NumShards() int { return int(s.numShards.Load()) }
 
 // SetNumShards sets the shard count. Used at startup (MembershipProvider.Prime) and by the
-// StatefulSet watch of each controller (CountChangeHandler), and in tests.
-func (s *Sharding) SetNumShards(n int) {
-	if n < 0 || n > math.MaxInt32 {
-		n = 1 // disable sharding if out of bounds
-	}
-	s.numShards.Store(int32(n))
+// StatefulSet watch of each controller (CountChangeHandler), and in tests. It takes the int32
+// of StatefulSet spec.replicas as is; a count <= 1 disables sharding.
+func (s *Sharding) SetNumShards(n int32) {
+	s.numShards.Store(n)
 }
 
 // OwnedAt reports whether this shard owns the repository when there are numShards shards.
@@ -68,7 +62,7 @@ func (s *Sharding) OwnedAt(repoNamespace, repoName string, numShards int) bool {
 	if s == nil || numShards <= 1 {
 		return true
 	}
-	return shardIndex(repoNamespace, repoName, numShards) == s.ShardID
+	return ShardIndex(repoNamespace, repoName, numShards) == s.ShardID
 }
 
 // Disabled reports whether sharding is off (nil or count <= 1).
@@ -88,10 +82,12 @@ func (s *Sharding) Owns(repoNamespace, repoName string) bool {
 	return s.OwnedAt(repoNamespace, repoName, s.NumShards())
 }
 
-func shardIndex(repoNamespace, repoName string, numShards int) int {
+// ShardIndex returns the shard (FNV-1a of "ns/name" mod numShards) that owns the repository.
+// numShards must be > 0.
+func ShardIndex(repoNamespace, repoName string, numShards int) int {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(repoNamespace + "/" + repoName))
-	return int(h.Sum32()) % numShards
+	return int(h.Sum32() % uint32(numShards))
 }
 
 // ResolveShardID returns the shard id from the pod's StatefulSet ordinal.
