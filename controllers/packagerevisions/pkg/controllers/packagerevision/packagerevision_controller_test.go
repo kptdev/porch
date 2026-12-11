@@ -3,6 +3,7 @@ package packagerevision
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -3147,6 +3148,166 @@ func TestReconcileSubpackageOperationSkippedWhenAlreadyExecuted(t *testing.T) {
 	result, err := r.reconcileSubpackageOperation(t.Context(), pr, testRepoKey)
 	assert.NoError(t, err)
 	assert.Nil(t, result)
+}
+
+func TestReconcileSubpackageOperationSkippedWhenPublished(t *testing.T) {
+	for _, lifecycle := range []porchv1alpha2.PackageRevisionLifecycle{
+		porchv1alpha2.PackageRevisionLifecyclePublished,
+		porchv1alpha2.PackageRevisionLifecycleDeletionProposed,
+	} {
+		t.Run(string(lifecycle), func(t *testing.T) {
+			r := newTestReconciler(mockclient.NewMockClient(t), mockrepository.NewMockPackageContentAccess(t))
+			pr := &porchv1alpha2.PackageRevision{
+				ObjectMeta: readyObjectMeta("test-pr", "default", "my-repo"),
+				Spec: porchv1alpha2.PackageRevisionSpec{
+					PackageName:    "my-pkg",
+					RepositoryName: "my-repo",
+					WorkspaceName:  "ws-1",
+					Lifecycle:      lifecycle,
+					SubpackageOperation: &porchv1alpha2.SubpackageOperation{
+						SubpackageDir: "my-subpkg",
+						Upgrade: &porchv1alpha2.PackageUpgradeSpec{
+							NewUpstream:    porchv1alpha2.PackageRevisionRef{Name: "upstream.pkg.v2"},
+							CurrentPackage: porchv1alpha2.PackageRevisionRef{Name: "sub.pkg.v1"},
+						},
+					},
+				},
+				Status: porchv1alpha2.PackageRevisionStatus{
+					LastSubpackageOperationHash: "sha256:hash-from-older-release",
+				},
+			}
+
+			result, err := r.reconcileSubpackageOperation(t.Context(), pr, testRepoKey)
+			assert.NoError(t, err)
+			assert.Nil(t, result)
+		})
+	}
+}
+
+func TestReconcileSubpackageOperationRunsWhenProposed(t *testing.T) {
+	mockClient := mockclient.NewMockClient(t)
+	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	mockClient.EXPECT().Status().Return(mockStatusWriter)
+
+	r := &PackageRevisionReconciler{
+		Client:        mockClient,
+		ContentAccess: mockrepository.NewMockPackageContentAccess(t),
+	}
+	pr := &porchv1alpha2.PackageRevision{
+		ObjectMeta: readyObjectMeta("test-pr", "default", "my-repo"),
+		Spec: porchv1alpha2.PackageRevisionSpec{
+			PackageName:    "my-pkg",
+			RepositoryName: "my-repo",
+			WorkspaceName:  "ws-1",
+			Lifecycle:      porchv1alpha2.PackageRevisionLifecycleProposed,
+			SubpackageOperation: &porchv1alpha2.SubpackageOperation{
+				SubpackageDir: "/absolute-path",
+				CloneFrom: &porchv1alpha2.UpstreamPackage{
+					UpstreamRef: &porchv1alpha2.PackageRevisionRef{Name: "upstream.pkg.v1"},
+				},
+			},
+		},
+	}
+
+	_, err := r.reconcileSubpackageOperation(t.Context(), pr, testRepoKey)
+	assert.ErrorContains(t, err, "invalid")
+}
+
+func TestReconcileSubpackageUpgradeOnProposedParent(t *testing.T) {
+	configMap := func(name string) string {
+		return "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: " + name + "\n"
+	}
+	for name, tc := range map[string]struct {
+		lastUpgradedTo string
+		lastHash       string
+	}{
+		"never run":              {lastUpgradedTo: "v1"},
+		"replayed after rollout": {lastUpgradedTo: "v2", lastHash: "sha256:recorded-before-rollout"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pr := &porchv1alpha2.PackageRevision{
+				ObjectMeta: readyObjectMeta("test-pr", "default", "my-repo"),
+				Spec: porchv1alpha2.PackageRevisionSpec{
+					PackageName:    "my-pkg",
+					RepositoryName: "my-repo",
+					WorkspaceName:  "ws-1",
+					Lifecycle:      porchv1alpha2.PackageRevisionLifecycleProposed,
+					SubpackageOperation: &porchv1alpha2.SubpackageOperation{
+						SubpackageDir: "my-subpkg",
+						Upgrade: &porchv1alpha2.PackageUpgradeSpec{
+							NewUpstream: porchv1alpha2.PackageRevisionRef{Name: "upstream.pkg.v2"},
+						},
+					},
+				},
+				Status: porchv1alpha2.PackageRevisionStatus{LastSubpackageOperationHash: tc.lastHash},
+			}
+			pr.Spec.SubpackageOperation.Upgrade.CurrentPackage.Name = pr.Name
+			stored := pr.DeepCopy()
+
+			mc := mockclient.NewMockClient(t)
+			mc.EXPECT().Get(mock.Anything, client.ObjectKeyFromObject(pr), mock.AnythingOfType("*v1alpha2.PackageRevision")).
+				Run(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) {
+					*obj.(*porchv1alpha2.PackageRevision) = *stored.DeepCopy()
+				}).Return(nil)
+			var conditions []metav1.Condition
+			sw := mockclient.NewMockSubResourceWriter(t)
+			sw.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+				Run(func(_ context.Context, obj client.Object, _ client.Patch, _ ...client.SubResourcePatchOption) {
+					applied := obj.(*porchv1alpha2.PackageRevision).Status
+					conditions = append(conditions, applied.Conditions...)
+					if applied.LastSubpackageOperationHash != "" {
+						stored.Status.LastSubpackageOperationHash = applied.LastSubpackageOperationHash
+					}
+				}).Return(nil)
+			mc.EXPECT().Status().Return(sw)
+
+			cache := mockrepository.NewMockPackageContentAccess(t)
+			addedIn := map[string]string{"v1": "old", "v2": "new"}
+			published := func(ws string) *mockrepository.MockPackageContent {
+				expectGetPR(mc, "upstream.pkg."+ws, "upstream", ws, porchv1alpha2.PackageRevisionLifecyclePublished)
+				return expectContent(t, cache, "upstream", ws, map[string]string{
+					"Kptfile":             upstreamKptfile,
+					addedIn[ws] + ".yaml": configMap(addedIn[ws]),
+				})
+			}
+			expectNewUpstreamLock(published("v2"))
+			if tc.lastUpgradedTo == "v1" {
+				published("v1")
+			}
+
+			parent := mockrepository.NewMockPackageContent(t)
+			parent.EXPECT().GetResourceContents(mock.Anything).Return(map[string]string{
+				"Kptfile":          renderTestKptfile,
+				"parent-only.yaml": configMap("parent"),
+				"my-subpkg/Kptfile": strings.ReplaceAll(currentKptfile,
+					"upstream.pkg.v1", "upstream.pkg."+tc.lastUpgradedTo),
+				"my-subpkg/local.yaml":                              configMap("local"),
+				"my-subpkg/" + addedIn[tc.lastUpgradedTo] + ".yaml": configMap(addedIn[tc.lastUpgradedTo]),
+			}, nil)
+			parent.EXPECT().Lifecycle(mock.Anything).Return(string(porchv1alpha2.PackageRevisionLifecycleProposed)).Maybe()
+			parent.EXPECT().GetLock(mock.Anything).Return(kptfilev1.Upstream{}, kptfilev1.Locator{}, nil).Maybe()
+			parent.EXPECT().GetUpstreamLock(mock.Anything).Return(kptfilev1.Upstream{}, kptfilev1.Locator{}, nil).Maybe()
+			cache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(parent, nil)
+			draft := &fakeDraftSlim{}
+			cache.EXPECT().CreateDraftFromExisting(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(draft, nil)
+			cache.EXPECT().CloseDraft(mock.Anything, testRepoKey, draft, 0).Return(nil)
+
+			_, err := newTestReconciler(mc, cache).Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pr)})
+			require.NoError(t, err)
+
+			for _, c := range conditions {
+				assert.NotEqual(t, porchv1alpha2.ReasonFailed, c.Reason, "%s: %s", c.Type, c.Message)
+			}
+			require.NotNil(t, draft.resources, "upgrade was not written to the package")
+			assert.Contains(t, draft.resources, "parent-only.yaml")
+			assert.Contains(t, draft.resources, "my-subpkg/local.yaml")
+			assert.Contains(t, draft.resources, "my-subpkg/new.yaml")
+			assert.NotContains(t, draft.resources, "my-subpkg/old.yaml")
+			assert.Contains(t, draft.resources["my-subpkg/Kptfile"], "name: upstream.pkg.v2")
+			assert.NotEqual(t, tc.lastHash, stored.Status.LastSubpackageOperationHash, "upgrade was not recorded as done")
+		})
+	}
 }
 
 func TestReconcileSubpackageOperationInvalidSubpackageDir(t *testing.T) {

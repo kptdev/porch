@@ -264,9 +264,6 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: newUpstream
       type:
         namedType: com.github.kptdev.porch.api.porch.v1alpha2.NameRef
-    - name: oldUpstream
-      type:
-        namedType: com.github.kptdev.porch.api.porch.v1alpha2.NameRef
     - name: strategy
       type:
         namedType: com.github.kptdev.porch.api.porch.v1alpha2.PackageMergeStrategy

@@ -547,7 +547,7 @@ var _ = Describe("Webhook Validation", Ordered, Label("validation"), func() {
 
 			By("upgrading the local package to the new upstream")
 			upgraded := newPackageRevision(env.Namespace, env.RepoName, "upg-local", "v2",
-				withUpgrade(oldUp.Name, newUp.Name, local.Name))
+				withUpgrade(newUp.Name, local.Name))
 			Expect(k8sClient.Create(env.Ctx, upgraded)).To(Succeed())
 			waitForReady(env.Ctx, upgraded)
 			DeferCleanup(deletePackage, env.Ctx, upgraded)
