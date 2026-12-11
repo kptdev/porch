@@ -216,6 +216,25 @@ func TestUpdateReturnsNotFoundWhenRepositoryIsMissing(t *testing.T) {
 	assert.True(t, apierrors.IsNotFound(err))
 }
 
+func TestUpdateReturnsBadRequestForInvalidRevisionName(t *testing.T) {
+	setupResourcesTest(t)
+	_, _, err := packagerevisionresources.Update(namespacedPRRContext(), "repo",
+		testUpdatedObjectInfo(nil), nil, nil, false, &metav1.UpdateOptions{})
+	require.True(t, apierrors.IsBadRequest(err))
+	require.ErrorContains(t, err, "package revision kubernetes resource name is invalid")
+}
+
+func TestUpdatePreservesForbiddenRepositoryLookup(t *testing.T) {
+	mockClient, _ := setupResourcesTest(t)
+	forbidden := apierrors.NewForbidden(configapi.TypeRepository.GroupResource(), "repo", errors.New("permission denied"))
+	mockClient.On("Get", mock.Anything, mock.Anything, mock.AnythingOfType("*v1alpha1.Repository"), mock.Anything).
+		Return(forbidden)
+
+	_, _, err := packagerevisionresources.Update(namespacedPRRContext(), testPRRName,
+		testUpdatedObjectInfo(nil), nil, nil, false, &metav1.UpdateOptions{})
+	require.Equal(t, forbidden, err)
+}
+
 func TestUpdateReturnsInternalErrorWhenRepositoryGetFails(t *testing.T) {
 	// given
 	mockClient, _ := setupResourcesTest(t)
