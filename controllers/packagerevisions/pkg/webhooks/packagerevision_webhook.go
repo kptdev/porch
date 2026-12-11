@@ -40,11 +40,25 @@ import (
 type PackageRevisionValidator struct {
 	client          client.Reader
 	lifecyclePolicy configtypes.LifecycleOptions
+
+	// controllerUsername is the authenticated username of the Porch controllers
+	// (for example "system:serviceaccount:porch-system:porch-controllers"). The
+	// controllers legitimately write spec.packageMetadata on non-Draft packages to
+	// mirror the Kptfile into the CR, so their requests are exempt from the
+	// packageMetadata immutability rule. Empty means nobody is exempt.
+	controllerUsername string
 }
 
 // NewPackageRevisionValidator creates a new PackageRevisionValidator.
 func NewPackageRevisionValidator(client client.Reader, policy configtypes.LifecycleOptions) *PackageRevisionValidator {
 	return &PackageRevisionValidator{client: client, lifecyclePolicy: policy}
+}
+
+// WithControllerUsername sets the username whose requests may change
+// spec.packageMetadata on non-Draft packages. It returns the validator for chaining.
+func (v *PackageRevisionValidator) WithControllerUsername(username string) *PackageRevisionValidator {
+	v.controllerUsername = username
+	return v
 }
 
 // ValidateCreate validates creation of a PackageRevision.
@@ -100,11 +114,22 @@ func (v *PackageRevisionValidator) ValidateCreate(ctx context.Context, obj *v1al
 	return nil, nil
 }
 
-// ValidateUpdate validates updates to a PackageRevision.
+// ValidateUpdate validates updates to a PackageRevision made by an unidentified
+// user, so the controller exemption for spec.packageMetadata does not apply.
 func (v *PackageRevisionValidator) ValidateUpdate(ctx context.Context, oldObj, newObj *v1alpha2.PackageRevision) (admission.Warnings, error) {
+	return v.validateUpdateAs(ctx, oldObj, newObj, "")
+}
+
+// validateUpdateAs validates updates to a PackageRevision made by username.
+func (v *PackageRevisionValidator) validateUpdateAs(ctx context.Context, oldObj, newObj *v1alpha2.PackageRevision, username string) (admission.Warnings, error) {
 	// Validate immutable fields
 	if err := v.validateImmutableFields(oldObj, newObj); err != nil {
 		return nil, fmt.Errorf("immutable field validation failed: %w", err)
+	}
+
+	// spec.packageMetadata is only persisted (to the Kptfile) while a package is a Draft.
+	if err := v.validatePackageMetadataMutable(oldObj, newObj, username); err != nil {
+		return nil, fmt.Errorf("package metadata validation failed: %w", err)
 	}
 
 	// Subpackage clone/upgrade operations are only valid on Draft packages.
@@ -254,6 +279,40 @@ func (v *PackageRevisionValidator) validateImmutableFields(oldPR, newPR *v1alpha
 		return fmt.Errorf("source field is immutable")
 	}
 	return nil
+}
+
+// validatePackageMetadataMutable rejects a change to spec.packageMetadata unless the
+// resulting package is a Draft or the request comes from the Porch controllers.
+//
+// The PR controller syncs spec.packageMetadata to the Kptfile only for Draft packages
+// (see reconcilePackageMetadata). On a Proposed, Published or DeletionProposed package
+// an accepted edit would live on the CR alone: it is not in the Kptfile, the database
+// or Git, and is silently lost when the CR is rebuilt from them. The rule keys on the
+// new lifecycle so that moving Proposed back to Draft together with a metadata edit
+// stays possible, because that edit is then synced.
+func (v *PackageRevisionValidator) validatePackageMetadataMutable(oldObj, newObj *v1alpha2.PackageRevision, username string) error {
+	if newObj.Spec.Lifecycle == v1alpha2.PackageRevisionLifecycleDraft {
+		return nil
+	}
+	if !packageMetadataChanged(oldObj.Spec.PackageMetadata, newObj.Spec.PackageMetadata) {
+		return nil
+	}
+	if v.controllerUsername != "" && username == v.controllerUsername {
+		return nil
+	}
+	return fmt.Errorf("spec.packageMetadata can only be changed while the package is a Draft, lifecycle is %s", newObj.Spec.Lifecycle)
+}
+
+// packageMetadataChanged reports whether two PackageMetadata values differ.
+// A nil value and an empty one are the same, since neither sets any label or annotation.
+func packageMetadataChanged(oldMeta, newMeta *v1alpha2.PackageMetadata) bool {
+	if oldMeta == nil {
+		oldMeta = &v1alpha2.PackageMetadata{}
+	}
+	if newMeta == nil {
+		newMeta = &v1alpha2.PackageMetadata{}
+	}
+	return !v1alpha2.PackageMetadataEqual(oldMeta, newMeta)
 }
 
 // sourceEqual compares two Source specifications for equality.
@@ -498,7 +557,7 @@ func (v *PackageRevisionValidator) handleUpdate(ctx context.Context, req admissi
 		return *errResp
 	}
 
-	_, err := v.ValidateUpdate(ctx, oldPR, newPR)
+	_, err := v.validateUpdateAs(ctx, oldPR, newPR, req.UserInfo.Username)
 	if err != nil {
 		return admission.Denied(err.Error())
 	}

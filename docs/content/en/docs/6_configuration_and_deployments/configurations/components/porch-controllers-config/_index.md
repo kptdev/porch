@@ -130,6 +130,7 @@ args:
 | `repo-operation-retry-attempts` | 3 | Retry count for git operations on transient failures |
 | `max-grpc-message-size` | 6MB | Maximum gRPC message size for function runner communication. Accepts a size with a unit (`KB`, `MB`, `GB`, in powers of 1024) or a number of bytes |
 | `allow-direct-publication-from-draft` | false | Allow Draft → Published. Requires matching `--allow-direct-publication-from-draft=true` on porch-server. Both flags default to `false` and must match. For kind/dev deploys, set `ALLOW_DIRECT_PUBLICATION_FROM_DRAFT=true`. See [Package Revision Lifecycle]({{% relref "/docs/2_concepts/package-revision-lifecycle" %}}). |
+| `controller-username` | empty | Username the controllers authenticate as, for example `system:serviceaccount:porch-system:porch-controllers`. The validating webhook lets this user change `spec.packageMetadata` on non-Draft packages, which it refuses for every other user. If empty, it is built from the pod's namespace and the service account `porch-controllers`, so set it only if you renamed the service account. See [Webhook Validation Rules]({{% relref "/docs/6_configuration_and_deployments/configurations/components/porch-webhooks/validation-rules.md" %}}). |
 
 **Environment Variables:**
 

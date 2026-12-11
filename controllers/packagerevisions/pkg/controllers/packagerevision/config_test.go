@@ -1,6 +1,8 @@
 package packagerevision
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/kptdev/porch/config/loader"
@@ -77,4 +79,17 @@ func TestInit_RendererEnabledWithPodEvaluator(t *testing.T) {
 	err := r.Init(mgr)
 	require.NoError(t, err)
 	assert.NotNil(t, r.Renderer, "Renderer should be set when POD_EVALUATOR_ADDRESS is provided")
+}
+
+func TestResolveControllerUsername(t *testing.T) {
+	nsFile := filepath.Join(t.TempDir(), "namespace")
+	require.NoError(t, os.WriteFile(nsFile, []byte("my-porch\n"), 0o600))
+
+	// An explicit value always wins.
+	assert.Equal(t, "system:serviceaccount:a:b", resolveControllerUsername("system:serviceaccount:a:b", nsFile))
+	// Otherwise it is built from the pod's namespace.
+	assert.Equal(t, "system:serviceaccount:my-porch:porch-controllers", resolveControllerUsername("", nsFile))
+	// With no namespace file it falls back to porch-system.
+	assert.Equal(t, "system:serviceaccount:porch-system:porch-controllers",
+		resolveControllerUsername("", filepath.Join(t.TempDir(), "missing")))
 }

@@ -25,6 +25,8 @@ When creating a PackageRevision, the webhook validates:
 
 **Immutable fields** (`spec.source`, `spec.packageName`, `spec.repository`, `spec.workspaceName`) cannot be changed after creation. If you need to change these, delete and recreate the PackageRevision.
 
+**Package metadata** (`spec.packageMetadata` labels and annotations) can only be changed while the package is a `Draft`. Porch writes these values to the Kptfile only for Drafts, so an edit on a `Proposed`, `Published`, or `DeletionProposed` package would exist on the CR alone and be lost when the CR is rebuilt from the database and Git. Such an edit is rejected with `spec.packageMetadata can only be changed while the package is a Draft`. Moving a `Proposed` package back to `Draft` together with a metadata change is allowed. The Porch controllers are exempt, because they mirror the Kptfile into the CR (see `--packagerevisions.controller-username`). `metadata.labels` and `metadata.annotations` are ordinary Kubernetes metadata and are not validated or persisted by Porch.
+
 **Lifecycle transitions** must follow the valid state machine: `Draft → Proposed → Published → DeletionProposed`, and `Published ↔ DeletionProposed`. By default, `Draft` cannot skip to `Published`; enable direct publication with `--allow-direct-publication-from-draft` on **porch-server** and `--packagerevisions.allow-direct-publication-from-draft` on **porch-controllers** (both must match). You cannot downgrade (e.g., `Published` back to `Draft`).
 
 **Render race prevention** blocks lifecycle changes while render is in progress or before content has been rendered. Wait for rendering to complete or push new content before changing lifecycle.
