@@ -32,10 +32,11 @@ import (
 )
 
 const (
-	fieldManagerPRController        = "packagerev-controller"
-	fieldManagerPRControllerRender  = "packagerev-controller-render"
-	fieldManagerPRControllerKptfile = "packagerev-controller-kptfile"
-	fieldManagerPRControllerLabels  = "packagerev-controller-labels"
+	fieldManagerPRController             = "packagerev-controller"
+	fieldManagerPRControllerRender       = "packagerev-controller-render"
+	fieldManagerPRControllerKptfile      = "packagerev-controller-kptfile"
+	fieldManagerPRControllerLabels       = "packagerev-controller-labels"
+	fieldManagerPRControllerMetadataSync = "packagerev-controller-metadata-sync"
 
 	// Prefix for mirrored Kptfile labels in object metadata.labels.
 	// Enables field selectors via label queries: -l porch.kpt.dev/kptfile-label__key=value
@@ -385,8 +386,13 @@ func (r *PackageRevisionReconciler) updateKptfileFields(ctx context.Context, pr 
 		hasSpecFields = true
 	}
 
+	var specErr error
 	if hasSpecFields {
-		r.applySpec(ctx, pr, spec)
+		specErr = r.applySpec(ctx, pr, spec)
+	}
+	// Record the copy so the CRD → Kptfile sync doesn't treat it as a user edit.
+	if meta != nil && specErr == nil {
+		r.recordSyncedPackageMetadata(ctx, pr, storedPackageMetadata(meta))
 	}
 
 	// Mirror Kptfile labels into object metadata.labels for field selector queries.
@@ -409,17 +415,17 @@ func (r *PackageRevisionReconciler) updateKptfileFields(ctx context.Context, pr 
 	}
 }
 
-func (r *PackageRevisionReconciler) applySpec(ctx context.Context, pr *porchv1alpha2.PackageRevision, spec porchv1alpha2.PackageRevisionSpec) {
-	log := log.FromContext(ctx)
-
+func (r *PackageRevisionReconciler) applySpec(ctx context.Context, pr *porchv1alpha2.PackageRevision, spec porchv1alpha2.PackageRevisionSpec) error {
 	obj := &porchv1alpha2.PackageRevision{
 		TypeMeta:   metav1.TypeMeta{Kind: "PackageRevision", APIVersion: porchv1alpha2.SchemeGroupVersion.Identifier()},
 		ObjectMeta: metav1.ObjectMeta{Name: pr.Name, Namespace: pr.Namespace},
 		Spec:       spec,
 	}
 	if err := r.Patch(ctx, obj, client.Apply, client.FieldOwner(fieldManagerPRControllerKptfile), client.ForceOwnership); err != nil {
-		log.Error(err, "failed to apply spec fields")
+		log.FromContext(ctx).Error(err, "failed to apply spec fields")
+		return err
 	}
+	return nil
 }
 
 func (r *PackageRevisionReconciler) applyStatus(ctx context.Context, pr *porchv1alpha2.PackageRevision, status porchv1alpha2.PackageRevisionStatus) {
@@ -611,4 +617,17 @@ func isValidLabelValueChars(value string) bool {
 // isAlphanumeric checks if a byte is alphanumeric (0-9, a-z, A-Z).
 func isAlphanumeric(ch byte) bool {
 	return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+}
+
+// storedPackageMetadata returns pm as the API server stores it after a typed patch:
+// omitempty drops empty maps, so they read back as nil.
+func storedPackageMetadata(pm *porchv1alpha2.PackageMetadata) *porchv1alpha2.PackageMetadata {
+	out := &porchv1alpha2.PackageMetadata{Labels: pm.Labels, Annotations: pm.Annotations}
+	if len(out.Labels) == 0 {
+		out.Labels = nil
+	}
+	if len(out.Annotations) == 0 {
+		out.Annotations = nil
+	}
+	return out
 }
