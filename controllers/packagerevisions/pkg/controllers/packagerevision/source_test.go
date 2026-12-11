@@ -677,8 +677,9 @@ func TestApplySourceUpgrade(t *testing.T) {
 	mc := mockclient.NewMockClient(t)
 	// oldUpstream
 	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "upstream.pkg.v1"}, &porchv1alpha2.PackageRevision{}).
-		RunAndReturn(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+		RunAndReturn(func(_ context.Context, k client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
 			pr := obj.(*porchv1alpha2.PackageRevision)
+			pr.Name = k.Name
 			pr.Namespace = "default"
 			pr.Spec.PackageName = "pkg"
 			pr.Spec.RepositoryName = "upstream"
@@ -688,8 +689,9 @@ func TestApplySourceUpgrade(t *testing.T) {
 		})
 	// newUpstream
 	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "upstream.pkg.v2"}, &porchv1alpha2.PackageRevision{}).
-		RunAndReturn(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+		RunAndReturn(func(_ context.Context, k client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
 			pr := obj.(*porchv1alpha2.PackageRevision)
+			pr.Name = k.Name
 			pr.Namespace = "default"
 			pr.Spec.PackageName = "pkg"
 			pr.Spec.RepositoryName = "upstream"
@@ -699,13 +701,15 @@ func TestApplySourceUpgrade(t *testing.T) {
 		})
 	// currentPackage
 	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "downstream.pkg.v1"}, &porchv1alpha2.PackageRevision{}).
-		RunAndReturn(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+		RunAndReturn(func(_ context.Context, k client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
 			pr := obj.(*porchv1alpha2.PackageRevision)
+			pr.Name = k.Name
 			pr.Namespace = "default"
 			pr.Spec.PackageName = "pkg"
 			pr.Spec.RepositoryName = "downstream"
 			pr.Spec.WorkspaceName = "v1"
 			pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecyclePublished
+			pr.Spec.Source = cloneSourceOf("upstream.pkg.v1")
 			return nil
 		})
 
@@ -780,10 +784,12 @@ func TestApplySourceUpgrade(t *testing.T) {
 
 func TestApplySourceUpgradeOldUpstreamNotFound(t *testing.T) {
 	mc := mockclient.NewMockClient(t)
+	cache := mockrepository.NewMockPackageContentAccess(t)
+	expectReadableCurrentPackage(t, mc, cache)
 	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "upstream.pkg.v1"}, &porchv1alpha2.PackageRevision{}).
 		Return(assert.AnError)
 
-	r := &PackageRevisionReconciler{Client: mc}
+	r := &PackageRevisionReconciler{Client: mc, ContentAccess: cache}
 
 	pr := &porchv1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{Name: "downstream.pkg.v2", Namespace: "default"},
@@ -807,6 +813,8 @@ func TestApplySourceUpgradeOldUpstreamNotFound(t *testing.T) {
 
 func TestApplySourceUpgradeNewUpstreamNotPublished(t *testing.T) {
 	mc := mockclient.NewMockClient(t)
+	cache := mockrepository.NewMockPackageContentAccess(t)
+	expectReadableCurrentPackage(t, mc, cache)
 	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "upstream.pkg.v1"}, &porchv1alpha2.PackageRevision{}).
 		RunAndReturn(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
 			obj.(*porchv1alpha2.PackageRevision).Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecyclePublished
@@ -818,7 +826,7 @@ func TestApplySourceUpgradeNewUpstreamNotPublished(t *testing.T) {
 			return nil
 		})
 
-	r := &PackageRevisionReconciler{Client: mc}
+	r := &PackageRevisionReconciler{Client: mc, ContentAccess: cache}
 
 	pr := &porchv1alpha2.PackageRevision{
 		ObjectMeta: metav1.ObjectMeta{Name: "downstream.pkg.v2", Namespace: "default"},
@@ -842,16 +850,7 @@ func TestApplySourceUpgradeNewUpstreamNotPublished(t *testing.T) {
 
 func TestApplySourceUpgradeCurrentPackageNotFound(t *testing.T) {
 	mc := mockclient.NewMockClient(t)
-	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "upstream.pkg.v1"}, &porchv1alpha2.PackageRevision{}).
-		RunAndReturn(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
-			obj.(*porchv1alpha2.PackageRevision).Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecyclePublished
-			return nil
-		})
-	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "upstream.pkg.v2"}, &porchv1alpha2.PackageRevision{}).
-		RunAndReturn(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
-			obj.(*porchv1alpha2.PackageRevision).Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecyclePublished
-			return nil
-		})
+	// The current package is looked up first, so the upstreams are never looked up.
 	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "downstream.pkg.v1"}, &porchv1alpha2.PackageRevision{}).
 		Return(assert.AnError)
 
@@ -881,10 +880,11 @@ func TestApplySourceUpgradeReadResourcesError(t *testing.T) {
 	ctx := context.Background()
 
 	mc := mockclient.NewMockClient(t)
-	for _, name := range []string{"upstream.pkg.v1", "upstream.pkg.v2", "downstream.pkg.v1"} {
+	for _, name := range []string{"upstream.pkg.v1", "upstream.pkg.v2"} {
 		mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: name}, &porchv1alpha2.PackageRevision{}).
-			RunAndReturn(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+			RunAndReturn(func(_ context.Context, k client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
 				pr := obj.(*porchv1alpha2.PackageRevision)
+				pr.Name = k.Name
 				pr.Namespace = "default"
 				pr.Spec.RepositoryName = "upstream"
 				pr.Spec.PackageName = "pkg"
@@ -895,6 +895,7 @@ func TestApplySourceUpgradeReadResourcesError(t *testing.T) {
 	}
 
 	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	expectReadableCurrentPackage(t, mc, mockCache)
 	mockCache.EXPECT().GetPackageContent(ctx,
 		key.RepositoryKey{Namespace: "default", Name: "upstream"}, "pkg", "v1",
 	).Return(nil, assert.AnError)
@@ -925,8 +926,9 @@ func TestApplySourceUpgradeGetLockError(t *testing.T) {
 
 	mc := mockclient.NewMockClient(t)
 	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "upstream.pkg.v1"}, &porchv1alpha2.PackageRevision{}).
-		RunAndReturn(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+		RunAndReturn(func(_ context.Context, k client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
 			pr := obj.(*porchv1alpha2.PackageRevision)
+			pr.Name = k.Name
 			pr.Namespace = "default"
 			pr.Spec.PackageName = "pkg"
 			pr.Spec.RepositoryName = "upstream"
@@ -935,8 +937,9 @@ func TestApplySourceUpgradeGetLockError(t *testing.T) {
 			return nil
 		})
 	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "upstream.pkg.v2"}, &porchv1alpha2.PackageRevision{}).
-		RunAndReturn(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+		RunAndReturn(func(_ context.Context, k client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
 			pr := obj.(*porchv1alpha2.PackageRevision)
+			pr.Name = k.Name
 			pr.Namespace = "default"
 			pr.Spec.PackageName = "pkg"
 			pr.Spec.RepositoryName = "upstream"
@@ -945,13 +948,15 @@ func TestApplySourceUpgradeGetLockError(t *testing.T) {
 			return nil
 		})
 	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "downstream.pkg.v1"}, &porchv1alpha2.PackageRevision{}).
-		RunAndReturn(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+		RunAndReturn(func(_ context.Context, k client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
 			pr := obj.(*porchv1alpha2.PackageRevision)
+			pr.Name = k.Name
 			pr.Namespace = "default"
 			pr.Spec.PackageName = "pkg"
 			pr.Spec.RepositoryName = "downstream"
 			pr.Spec.WorkspaceName = "v1"
 			pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecyclePublished
+			pr.Spec.Source = cloneSourceOf("upstream.pkg.v1")
 			return nil
 		})
 
@@ -1084,7 +1089,7 @@ func TestCopyResources(t *testing.T) {
 
 // runSourceAction runs the action selected for pr.Spec.Source, as reconcileSource does,
 // and returns the resulting resources. It returns nil, nil when there is no source to apply.
-func (r *PackageRevisionReconciler) runSourceAction(ctx context.Context, pr *porchv1alpha2.PackageRevision) (map[string]string, error) {
+func (r *PackageRevisionReconciler) runSourceAction(ctx context.Context, pr **porchv1alpha2.PackageRevision) (map[string]string, error) {
 	_, action := r.selectPackageSourceAction(pr)
 	if action == nil {
 		return nil, fmt.Errorf("source has no fields set")
@@ -1096,7 +1101,7 @@ func TestReconcileInitSource(t *testing.T) {
 	ctx := t.Context()
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "test-pr", Namespace: "default"}}
 
-	pr := &porchv1alpha2.PackageRevision{
+	pr := &&porchv1alpha2.PackageRevision{
 		ObjectMeta: readyObjectMeta("test-pr", "default", "my-repo"),
 		Spec: porchv1alpha2.PackageRevisionSpec{
 			PackageName:    "my-pkg",

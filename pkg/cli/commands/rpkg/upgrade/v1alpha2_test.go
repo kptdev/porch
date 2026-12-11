@@ -26,6 +26,7 @@ import (
 	kptfilev1 "github.com/kptdev/kpt/api/kptfile/v1"
 	porchapiv1alpha1 "github.com/kptdev/porch/api/porch/v1alpha1"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
+	apiutil "github.com/kptdev/porch/api/util"
 	"github.com/kptdev/porch/pkg/cli/commands/rpkg/util/fakeindex"
 	mockclient "github.com/kptdev/porch/test/mockery/mocks/external/sigs.k8s.io/controller-runtime/pkg/client"
 	"github.com/spf13/cobra"
@@ -59,6 +60,7 @@ func newUpgradeCmd() *cobra.Command {
 	cmd.Flags().String("strategy", "", "")
 	cmd.Flags().String("discover", "", "")
 	cmd.Flags().String("subpackage-dir", "", "")
+	cmd.Flags().Bool("force", false, "")
 	return cmd
 }
 
@@ -1487,4 +1489,89 @@ func TestV1Alpha2PreRunEDiscoverLoadsAll(t *testing.T) {
 	assert.NoError(t, r.preRunE(cmd, nil))
 	assert.Equal(t, []string{""}, lc.selectors)
 	assert.Len(t, r.prs, 2)
+}
+
+// TestV1Alpha2UpgradeForceFlag checks that --force on a whole-package upgrade
+// reaches spec.source.upgrade.forceUpgrade of the package revision it creates,
+// and that it defaults to false.
+func TestV1Alpha2UpgradeForceFlag(t *testing.T) {
+	ns := "ns"
+	origV1 := makeV2Pr(ns, "upstream-repo", "orig", 1, porchv1alpha2.PackageRevisionLifecyclePublished, nil)
+	origV2 := makeV2Pr(ns, "upstream-repo", "orig", 2, porchv1alpha2.PackageRevisionLifecyclePublished, nil)
+	cloned := makeV2Pr(ns, "local-repo", "clone", 1, porchv1alpha2.PackageRevisionLifecyclePublished, cloneSource(origV1.Name))
+
+	for _, force := range []bool{true, false} {
+		t.Run(fmt.Sprintf("force=%t", force), func(t *testing.T) {
+			c := newListCounter(t, origV1, origV2, cloned)
+			r := &v1alpha2Runner{ctx: context.Background(), cfg: &genericclioptions.ConfigFlags{Namespace: &ns}, client: c}
+
+			cmd := newUpgradeCmd()
+			cmd.SetOut(&bytes.Buffer{})
+			require.NoError(t, cmd.Flags().Set("workspace", "upgrade-ws"))
+			if force {
+				require.NoError(t, cmd.Flags().Set("force", "true"))
+			}
+			require.NoError(t, r.preRunE(cmd, []string{cloned.Name}))
+			require.NoError(t, r.runE(cmd, []string{cloned.Name}))
+
+			var created porchv1alpha2.PackageRevision
+			require.NoError(t, c.Get(context.Background(), client.ObjectKey{
+				Namespace: ns,
+				Name:      apiutil.ComposePkgRevObjName(cloned.Spec.RepositoryName, "", cloned.Spec.PackageName, "upgrade-ws"),
+			}, &created))
+			require.NotNil(t, created.Spec.Source)
+			require.NotNil(t, created.Spec.Source.Upgrade)
+			assert.Equal(t, force, created.Spec.Source.Upgrade.ForceUpgrade)
+		})
+	}
+}
+
+// TestV1Alpha2SubpackageUpgradeForceFlag checks that --force on a subpackage
+// upgrade reaches spec.subpackageOperation.upgrade.forceUpgrade of the parent
+// package revision, and that it defaults to false.
+func TestV1Alpha2SubpackageUpgradeForceFlag(t *testing.T) {
+	const ns = "ns"
+	scheme, err := createV1Alpha2Scheme()
+	require.NoError(t, err)
+	require.NoError(t, porchapiv1alpha1.AddToScheme(scheme))
+
+	upstreamV1 := makeV2Pr(ns, "upstream-repo", "upstream", 1, porchv1alpha2.PackageRevisionLifecyclePublished, nil)
+	upstreamV1.Status.SelfLock = &porchv1alpha2.Locator{Git: &porchv1alpha2.GitLock{
+		Repo:      "https://github.com/user/repo",
+		Directory: "packages/upstream",
+		Ref:       "packages/upstream/v1",
+	}}
+	upstreamV2 := makeV2Pr(ns, "upstream-repo", "upstream", 2, porchv1alpha2.PackageRevisionLifecyclePublished, nil)
+	subpkgKptfile := "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: my-subpkg\nupstream:\n  type: git\n  git:\n    repo: https://github.com/user/repo\n    directory: packages/upstream\n    ref: packages/upstream/v1\n"
+
+	for _, force := range []bool{true, false} {
+		t.Run(fmt.Sprintf("force=%t", force), func(t *testing.T) {
+			parentPR := makeV2Pr(ns, "repo", "parent", 0, porchv1alpha2.PackageRevisionLifecycleDraft, nil)
+			parentPR.Name = "repo.parent.draft"
+			resources := &porchapiv1alpha1.PackageRevisionResources{
+				ObjectMeta: metav1.ObjectMeta{Name: parentPR.Name, Namespace: ns},
+				Spec: porchapiv1alpha1.PackageRevisionResourcesSpec{
+					Resources: map[string]string{"my-subpkg/Kptfile": subpkgKptfile},
+				},
+			}
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(upstreamV1, upstreamV2, parentPR, resources).Build()
+			nsFlag := ns
+			r := &v1alpha2Runner{ctx: context.Background(), cfg: &genericclioptions.ConfigFlags{Namespace: &nsFlag}, client: c}
+
+			cmd := newUpgradeCmd()
+			cmd.SetOut(&bytes.Buffer{})
+			require.NoError(t, cmd.Flags().Set("subpackage-dir", "my-subpkg"))
+			if force {
+				require.NoError(t, cmd.Flags().Set("force", "true"))
+			}
+			require.NoError(t, r.preRunE(cmd, []string{parentPR.Name}))
+			require.NoError(t, r.runE(cmd, []string{parentPR.Name}))
+
+			var updated porchv1alpha2.PackageRevision
+			require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(parentPR), &updated))
+			require.NotNil(t, updated.Spec.SubpackageOperation)
+			require.NotNil(t, updated.Spec.SubpackageOperation.Upgrade)
+			assert.Equal(t, force, updated.Spec.SubpackageOperation.Upgrade.ForceUpgrade)
+		})
+	}
 }

@@ -246,9 +246,14 @@ func (r *PackageRevisionReconciler) refreshRenderedGeneration(ctx context.Contex
 // content didn't land successfully, so "not rendered" is accurate.
 func (r *PackageRevisionReconciler) setFailedConditionsAndLog(ctx context.Context, pr *porchv1alpha2.PackageRevision, operationType string, err error) error {
 	log.FromContext(ctx).Error(err, "source execution failed", "operationType", operationType)
+	// Rendered is written through the render field manager, which owns it. If the
+	// main manager wrote it here, a later apply carrying only Ready would remove the
+	// fields it owned and leave an invalid Rendered condition.
+	_ = r.updateRenderStatus(ctx, pr, pr.Status.RenderingPrrResourceVersion, "",
+		renderedCondition(pr.Generation, metav1.ConditionFalse, porchv1alpha2.ReasonFailed, err.Error()),
+	)
 	r.updateStatus(ctx, pr, nil, "", "",
 		readyCondition(pr.Generation, metav1.ConditionFalse, porchv1alpha2.ReasonFailed, err.Error()),
-		renderedCondition(pr.Generation, metav1.ConditionFalse, porchv1alpha2.ReasonFailed, err.Error()),
 	)
 	return err
 }

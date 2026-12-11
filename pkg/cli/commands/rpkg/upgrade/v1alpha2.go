@@ -49,6 +49,7 @@ type v1alpha2Runner struct {
 	strategy      string
 	discover      string
 	subpackageDir string
+	forceUpgrade  bool
 
 	workspaceChanged bool
 
@@ -75,6 +76,7 @@ func (r *v1alpha2Runner) preRunE(cmd *cobra.Command, args []string) error {
 	r.strategy, _ = cmd.Flags().GetString("strategy")
 	r.discover, _ = cmd.Flags().GetString("discover")
 	r.subpackageDir, _ = cmd.Flags().GetString("subpackage-dir")
+	r.forceUpgrade, _ = cmd.Flags().GetBool("force")
 	r.workspaceChanged = cmd.Flags().Changed("workspace")
 
 	switch r.discover {
@@ -371,6 +373,7 @@ func (r *v1alpha2Runner) doSubpackageUpgrade(parentPR *porchv1alpha2.PackageRevi
 			NewUpstream:    porchv1alpha2.PackageRevisionRef{Name: newUpstreamPr.Name},
 			CurrentPackage: porchv1alpha2.PackageRevisionRef{Name: parentPR.Name},
 			Strategy:       porchv1alpha2.PackageMergeStrategy(r.strategy),
+			ForceUpgrade:   r.forceUpgrade,
 		},
 	}
 
@@ -414,7 +417,7 @@ func (r *v1alpha2Runner) doUpgrade(pr *porchv1alpha2.PackageRevision) (*porchv1a
 		return nil, pkgerrors.Errorf("new upstream package revision %s is not published", newUpstreamPr.Name)
 	}
 
-	newPr := buildUpgradePackageRevision(pr, oldUpstreamPr, newUpstreamPr, r.workspace, r.strategy)
+	newPr := r.buildUpgradePackageRevision(pr, oldUpstreamPr, newUpstreamPr)
 	if err := r.client.Create(r.ctx, newPr); err != nil {
 		return nil, pkgerrors.Wrapf(err, "failed to create package revision %q", newPr.Name)
 	}
@@ -453,7 +456,7 @@ func (r *v1alpha2Runner) resolveNewUpstream(pkgName, repoName string) (*porchv1a
 	return pr, nil
 }
 
-func buildUpgradePackageRevision(pr, oldUpstream, newUpstream *porchv1alpha2.PackageRevision, workspace, strategy string) *porchv1alpha2.PackageRevision {
+func (r *v1alpha2Runner) buildUpgradePackageRevision(pr, oldUpstream, newUpstream *porchv1alpha2.PackageRevision) *porchv1alpha2.PackageRevision {
 	return &porchv1alpha2.PackageRevision{
 		TypeMeta: metav1.TypeMeta{
 			Kind:       "PackageRevision",
@@ -461,19 +464,20 @@ func buildUpgradePackageRevision(pr, oldUpstream, newUpstream *porchv1alpha2.Pac
 		},
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: pr.Namespace,
-			Name:      apiutil.ComposePkgRevObjName(pr.Spec.RepositoryName, "", pr.Spec.PackageName, workspace),
+			Name:      apiutil.ComposePkgRevObjName(pr.Spec.RepositoryName, "", pr.Spec.PackageName, r.workspace),
 		},
 		Spec: porchv1alpha2.PackageRevisionSpec{
 			PackageName:    pr.Spec.PackageName,
 			RepositoryName: pr.Spec.RepositoryName,
-			WorkspaceName:  workspace,
+			WorkspaceName:  r.workspace,
 			Lifecycle:      porchv1alpha2.PackageRevisionLifecycleDraft,
 			Source: &porchv1alpha2.PackageSource{
 				Upgrade: &porchv1alpha2.PackageUpgradeSpec{
 					OldUpstream:    porchv1alpha2.PackageRevisionRef{Name: oldUpstream.Name},
 					NewUpstream:    porchv1alpha2.PackageRevisionRef{Name: newUpstream.Name},
 					CurrentPackage: porchv1alpha2.PackageRevisionRef{Name: pr.Name},
-					Strategy:       porchv1alpha2.PackageMergeStrategy(strategy),
+					Strategy:       porchv1alpha2.PackageMergeStrategy(r.strategy),
+					ForceUpgrade:   r.forceUpgrade,
 				},
 			},
 		},

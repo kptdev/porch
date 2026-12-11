@@ -318,6 +318,63 @@ var _ = Describe("Clone", Ordered, Label("lifecycle"), func() {
 			Expect(readyCond).NotTo(BeNil())
 			Expect(readyCond.Message).To(ContainSubstring("old upstream"))
 		})
+
+		It("should reject upgrades whose upstreams do not belong to the package", func() {
+			By("waiting for basens/v2 and nstest/v1 discovery")
+			triggerRepoSync(env.Ctx, env.Namespace, upstreamRepo)
+			waitForDiscovery(env.Ctx, env.Namespace, crdName(upstreamRepo, "basens", "v2"))
+			waitForDiscovery(env.Ctx, env.Namespace, crdName(upstreamRepo, "nstest", "v1"))
+
+			By("cloning basens/v1 to downstream and publishing")
+			downV1 := newPackageRevision(env.Namespace, downstreamRepo, "basens", "mismatch-v1",
+				withCloneFromRef(crdName(upstreamRepo, "basens", "v1")))
+			Expect(k8sClient.Create(env.Ctx, downV1)).To(Succeed())
+			waitForReady(env.Ctx, downV1)
+			publishPackage(env.Ctx, downV1)
+
+			By("rejecting a new upstream from another package")
+			otherPkg := newPackageRevision(env.Namespace, downstreamRepo, "basens", "mismatch-other-pkg",
+				withUpgrade(crdName(upstreamRepo, "basens", "v1"), crdName(upstreamRepo, "nstest", "v1"), downV1.Name))
+			Expect(k8sClient.Create(env.Ctx, otherPkg)).To(Succeed())
+			DeferCleanup(deletePackage, env.Ctx, otherPkg)
+			waitForReadyFalseWithMessageContaining(env.Ctx, otherPkg, "invalid upstream package reference")
+			Expect(otherPkg.Status.CreationSource).To(BeEmpty())
+
+			// TODO: Relies on OldUpstream in the request; remove when OldUpstream is removed from the API.
+			By("rejecting an old upstream that is not the revision the package was cloned from")
+			wrongOld := newPackageRevision(env.Namespace, downstreamRepo, "basens", "mismatch-wrong-old",
+				withUpgrade(crdName(upstreamRepo, "basens", "v2"), crdName(upstreamRepo, "basens", "v2"), downV1.Name))
+			Expect(k8sClient.Create(env.Ctx, wrongOld)).To(Succeed())
+			DeferCleanup(deletePackage, env.Ctx, wrongOld)
+			waitForReadyFalseWithMessageContaining(env.Ctx, wrongOld, "does not match the actual (local) upstream package revision")
+		})
+
+		It("should let a forced upgrade through despite mismatched upstreams", func() {
+			By("waiting for nstest/v1 discovery")
+			triggerRepoSync(env.Ctx, env.Namespace, upstreamRepo)
+			waitForDiscovery(env.Ctx, env.Namespace, crdName(upstreamRepo, "nstest", "v1"))
+
+			By("cloning basens/v1 to downstream and publishing")
+			downV1 := newPackageRevision(env.Namespace, downstreamRepo, "basens", "forced-v1",
+				withCloneFromRef(crdName(upstreamRepo, "basens", "v1")))
+			Expect(k8sClient.Create(env.Ctx, downV1)).To(Succeed())
+			waitForReady(env.Ctx, downV1)
+			publishPackage(env.Ctx, downV1)
+
+			By("forcing an upgrade to another package")
+			forced := newPackageRevision(env.Namespace, downstreamRepo, "basens", "forced-other-pkg",
+				withUpgradeSpec(porchv1alpha2.PackageUpgradeSpec{
+					OldUpstream:    porchv1alpha2.PackageRevisionRef{Name: crdName(upstreamRepo, "basens", "v1")},
+					NewUpstream:    porchv1alpha2.PackageRevisionRef{Name: crdName(upstreamRepo, "nstest", "v1")},
+					CurrentPackage: porchv1alpha2.PackageRevisionRef{Name: downV1.Name},
+					Strategy:       porchv1alpha2.ForceDeleteReplace,
+					ForceUpgrade:   true,
+				}))
+			Expect(k8sClient.Create(env.Ctx, forced)).To(Succeed())
+			DeferCleanup(deletePackage, env.Ctx, forced)
+			waitForReady(env.Ctx, forced)
+			Expect(forced.Status.CreationSource).To(Equal("upgrade"))
+		})
 	})
 
 	It("should clone using bearer token authentication", func() {

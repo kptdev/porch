@@ -184,3 +184,23 @@ commands:
       - -o=jsonpath={.spec.source.upgrade.newUpstream.name}
     stdout: |
       git.upgrade-orig.v2
+  - args:
+    - porchctl
+    - rpkg
+    - upgrade
+    - --api-version=v1alpha2
+    - --namespace=rpkg-upgrade
+    - git.upgrade-downstream.v1
+    - --workspace=v3
+    - --force
+    stdout: |
+      git.upgrade-downstream.v1 upgraded to git.upgrade-downstream.v3
+  - args:
+      - kubectl
+      - get
+      - packagerevisions.v1alpha2.porch.kpt.dev
+      - git.upgrade-downstream.v3
+      - --namespace=rpkg-upgrade
+      - -o=jsonpath={.spec.source.upgrade.forceUpgrade}
+    stdout: |
+      true
