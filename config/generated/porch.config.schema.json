@@ -383,6 +383,10 @@
               "type": "integer",
               "default": 100
             },
+            "maxConcurrentColdOpens": {
+              "type": "integer",
+              "description": "MaxConcurrentColdOpens, when \u003e 0, limits cold-start opens separately from syncs and spreads their retries, so a shard restart or a gained batch of repositories does not flood the git server."
+            },
             "syncStaleTimeout": {
               "type": "string",
               "default": "20m"

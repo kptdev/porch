@@ -29,14 +29,18 @@ import (
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
 	configtypes "github.com/kptdev/porch/config/types"
 	"github.com/kptdev/porch/controllers/functionconfigs"
+	"github.com/kptdev/porch/controllers/sharding"
+	"github.com/kptdev/porch/internal/telemetry"
 	"github.com/kptdev/porch/pkg/lifecycle"
 	"github.com/kptdev/porch/pkg/prrstore"
 	"github.com/kptdev/porch/pkg/repository"
 	pkgerrors "github.com/pkg/errors"
+	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -75,6 +79,8 @@ type PackageRevisionReconciler struct {
 	Cfg  configtypes.PackageRevisionController
 	GCfg configtypes.Global
 
+	// Shard holds the package assignment (derived at startup from pod name and StatefulSet).
+	Shard         *sharding.Sharding
 	renderLimiter chan struct{} // bounds concurrent fn-runner calls
 	apiReader     client.Reader // bypasses informer cache for direct etcd reads
 }
@@ -83,6 +89,18 @@ func (r *PackageRevisionReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	var pr porchv1alpha2.PackageRevision
 	if err := r.Get(ctx, req.NamespacedName, &pr); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	// Only this shard acts on the PackageRevision.
+	if !r.Shard.Disabled() {
+		owned := r.Shard.Owns(pr.Namespace, pr.Spec.RepositoryName)
+		telemetry.RecordShardReconcile(telemetry.ResourcePackageRevision, r.Shard.ShardID, owned)
+		if !owned {
+			log.FromContext(ctx).V(5).Info("skipping PackageRevision: not owned by this shard",
+				"shardID", r.Shard.ShardID, "numShards", r.Shard.NumShards(),
+				"repo", pr.Namespace+"/"+pr.Spec.RepositoryName)
+			return ctrl.Result{}, nil
+		}
 	}
 
 	if result, err := r.reconcileFinalizer(ctx, &pr); err != nil || result != nil {
@@ -354,7 +372,8 @@ func (r *PackageRevisionReconciler) reconcileSource(ctx context.Context, pr *por
 	// TODO: CreateNewDraft always receives lifecycle=Draft — consider removing the lifecycle parameter from the interface.
 	draft, err := r.ContentAccess.CreateNewDraft(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName, string(porchv1alpha2.PackageRevisionLifecycleDraft))
 	if err != nil {
-		return nil, r.setFailedConditionsAndLog(ctx, pr, sourceOperationType, pkgerrors.Wrapf(err, "create draft"))
+		// The repository may not be open yet (controller just started); that is retried like applySource.
+		return r.requeueOrFailSource(ctx, pr, sourceOperationType, pkgerrors.Wrapf(err, "create draft"))
 	}
 
 	// having separate lines for assign & return ensures err is available to the deferred telemetry call above
@@ -609,7 +628,7 @@ func (r *PackageRevisionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return pkgerrors.Wrapf(err, "failed to setup field indexes")
 	}
 
-	err := ctrl.NewControllerManagedBy(mgr).
+	bld := ctrl.NewControllerManagedBy(mgr).
 		For(&porchv1alpha2.PackageRevision{}).
 		WithEventFilter(predicate.Or(
 			predicate.GenerationChangedPredicate{},
@@ -617,9 +636,13 @@ func (r *PackageRevisionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		)).
 		WithOptions(controller.Options{
 			MaxConcurrentReconciles: r.Cfg.MaxConcurrentReconciles,
-		}).
-		Named("packagerevision").
-		Complete(r)
+		})
+	if r.Shard != nil && r.Shard.StatefulSet.Name != "" {
+		// Own predicate: the controller's event filter applies to this watch too, and must not decide it.
+		bld = bld.Watches(&appsv1.StatefulSet{}, r.Shard.CountChangeHandler(r.gainedRevisionRequests),
+			builder.WithPredicates(sharding.StatefulSetPredicate(r.Shard.StatefulSet)))
+	}
+	err := bld.Named("packagerevision").Complete(r)
 
 	if err == nil {
 		log.V(1).Info("PackageRevision controller successfully registered")

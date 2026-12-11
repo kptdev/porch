@@ -300,6 +300,10 @@ type UserInfoProvider interface {
 // ErrRepositoryNotFound is returned when a repository is not open in the cache.
 var ErrRepositoryNotFound = errors.New("repository not found")
 
+// ErrContentNotReady is returned when a revision exists but its content or lock is not stored yet, for example
+// before the controller that owns its repository has synced it.
+var ErrContentNotReady = errors.New("package content not ready")
+
 // IsNotFoundError checks if an error indicates that a package or resource was not found.
 // This is used to handle cases where a package exists in cache but not in external repository.
 func IsNotFoundError(err error) bool {
@@ -342,7 +346,7 @@ func IsTransientError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, ErrRepositoryNotFound) {
+	if errors.Is(err, ErrRepositoryNotFound) || errors.Is(err, ErrContentNotReady) {
 		return true
 	}
 	errorStr := strings.ToLower(err.Error())

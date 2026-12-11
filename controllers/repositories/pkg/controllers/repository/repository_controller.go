@@ -22,7 +22,10 @@ import (
 	"time"
 
 	configtypes "github.com/kptdev/porch/config/types"
+	"github.com/kptdev/porch/controllers/sharding"
+	"github.com/kptdev/porch/internal/telemetry"
 	pctx "github.com/kptdev/porch/pkg/util/context"
+	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -53,12 +56,16 @@ type RepositoryReconciler struct {
 
 	PRRStore cachetypes.PRRStore // v1alpha2 package revision resources cache (optional)
 
+	// Shard holds the repository assignment (derived at startup from pod name and StatefulSet).
+	Shard *sharding.Sharding
+
 	// CacheOptions built during initialization (used by PR controller for PRRStore)
 	CacheOptions cachetypes.CacheOptions
 
 	// Private implementation details
-	syncLimiter    chan struct{} // Semaphore for sync concurrency
-	coldStartRepos sync.Map      // Tracks repos that have synced since startup
+	syncLimiter     chan struct{} // Semaphore for sync concurrency
+	coldOpenLimiter chan struct{} // Semaphore for cold-start opens; nil uses syncLimiter
+	coldStartRepos  sync.Map      // Tracks repos that have synced since startup
 }
 
 //go:generate go run sigs.k8s.io/controller-tools/cmd/controller-gen@v0.22.0 rbac:headerFile=../../../../../scripts/boilerplate.yaml.txt,roleName=porch-controllers-repositories,year=$YEAR_GEN webhook:headerFile=../../../../../scripts/boilerplate.yaml.txt,year=$YEAR_GEN paths="." output:rbac:artifacts:config=../../../config/rbac output:webhook:artifacts:config=../../../config/webhook
@@ -93,6 +100,19 @@ func (r *RepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if err := r.Get(ctx, req.NamespacedName, repo); err != nil {
 		log.V(1).Info("Repository not found, likely deleted")
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	// Only this shard syncs the repository.
+	if !r.Shard.Disabled() {
+		owned := r.Shard.Owns(repo.Namespace, repo.Name)
+		telemetry.RecordShardReconcile("Repository", r.Shard.ShardID, owned)
+		if !owned {
+			log.V(5).Info("skipping Repository: not owned by this shard",
+				"shardID", r.Shard.ShardID, "numShards", r.Shard.NumShards(),
+				"repo", repo.Namespace+"/"+repo.Name)
+			r.releaseRepository(ctx, repo)
+			return ctrl.Result{}, nil
+		}
 	}
 
 	// Handle deletion
@@ -154,14 +174,17 @@ func (r *RepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 func (r *RepositoryReconciler) performOpenOnly(ctx context.Context, repo *api.Repository) (ctrl.Result, error) {
 	log := log.FromContext(ctx)
 
+	limiter, retryAfter := r.syncLimiter, time.Second
+	if r.coldOpenLimiter != nil {
+		limiter, retryAfter = r.coldOpenLimiter, coldOpenRetryAfter()
+	}
 	select {
-	case r.syncLimiter <- struct{}{}:
-		defer func() { <-r.syncLimiter }()
+	case limiter <- struct{}{}:
+		defer func() { <-limiter }()
 	default:
 		// A slot frees up quickly once an in-flight open finishes, so retry soon.
-		const retryAfter = time.Second
 		log.V(4).Info("Cold-start open capacity exceeded, will retry",
-			"retryAfter", retryAfter, "maxConcurrentSyncs", r.Cfg.MaxConcurrentSyncs)
+			"retryAfter", retryAfter, "maxConcurrentSyncs", r.Cfg.MaxConcurrentSyncs, "maxConcurrentColdOpens", r.Cfg.MaxConcurrentColdOpens)
 		return ctrl.Result{RequeueAfter: retryAfter}, nil
 	}
 
@@ -388,7 +411,7 @@ func (r *RepositoryReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 	// Watch Repository CRs only
 	// Note: Predicates only filter watch events, not requeues from RequeueAfter
-	err := ctrl.NewControllerManagedBy(mgr).
+	bld := ctrl.NewControllerManagedBy(mgr).
 		For(&api.Repository{}, builder.WithPredicates(predicate.Funcs{
 			UpdateFunc: func(e event.UpdateEvent) bool {
 				// Only trigger on user-initiated spec changes (Generation increment)
@@ -405,9 +428,12 @@ func (r *RepositoryReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		})).
 		WithOptions(controller.Options{
 			MaxConcurrentReconciles: r.Cfg.MaxConcurrentReconciles,
-		}).
-		Named("repository").
-		Complete(r)
+		})
+	if r.Shard != nil && r.Shard.StatefulSet.Name != "" {
+		bld = bld.Watches(&appsv1.StatefulSet{}, r.Shard.CountChangeHandler(r.movedRepositoryRequests),
+			builder.WithPredicates(sharding.StatefulSetPredicate(r.Shard.StatefulSet)))
+	}
+	err := bld.Named("repository").Complete(r)
 
 	if err == nil {
 		log.V(1).Info("Repository controller successfully registered")

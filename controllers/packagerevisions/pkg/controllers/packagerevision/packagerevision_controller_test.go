@@ -3,6 +3,7 @@ package packagerevision
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -22,6 +23,8 @@ import (
 
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
+	"github.com/kptdev/porch/controllers/sharding"
+	"github.com/kptdev/porch/pkg/repository"
 	mockclient "github.com/kptdev/porch/test/mockery/mocks/external/sigs.k8s.io/controller-runtime/pkg/client"
 	mockprrstore "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/prrstore"
 	mockrepository "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/repository"
@@ -84,6 +87,7 @@ func newTestReconciler(t *testing.T, mockClient *mockclient.MockClient, cache *m
 		ContentAccess: cache,
 		Cfg:           cfg,
 		GCfg:          gcfg,
+		Shard:         sharding.NewSharding(0, 1), // Start with sharding disabled
 	}
 }
 
@@ -2108,6 +2112,44 @@ func TestReconcileInitSourceCreateDraftFails(t *testing.T) {
 
 	assert.NoError(t, err)
 	assert.Equal(t, ctrl.Result{}, result)
+}
+
+// A repository that is not open yet (controller just started) is retried, not failed: source errors are
+// not returned to controller-runtime and status-only changes do not re-trigger, so failing here is final.
+func TestReconcileInitSourceCreateDraftRepositoryNotOpenRequeues(t *testing.T) {
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "test-pr", Namespace: "default"}}
+	pr := &porchv1alpha2.PackageRevision{
+		ObjectMeta: readyObjectMeta("test-pr", "default", "my-repo"),
+		Spec: porchv1alpha2.PackageRevisionSpec{
+			PackageName: "my-pkg", RepositoryName: "my-repo", WorkspaceName: "ws-1",
+			Lifecycle: porchv1alpha2.PackageRevisionLifecycleDraft,
+			Source:    &porchv1alpha2.PackageSource{Init: &porchv1alpha2.PackageInitSpec{Description: "test"}},
+		},
+	}
+	mockClient := mockclient.NewMockClient(t)
+	mockClient.EXPECT().Get(mock.Anything, req.NamespacedName, mock.AnythingOfType("*v1alpha2.PackageRevision")).
+		Run(func(_ context.Context, _ types.NamespacedName, obj client.Object, _ ...client.GetOption) {
+			*obj.(*porchv1alpha2.PackageRevision) = *pr
+		}).Return(nil)
+	expectRepoGet(mockClient, "default", "my-repo", true)
+
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	mockCache.EXPECT().CreateNewDraft(mock.Anything, mock.Anything, "my-pkg", "ws-1", "Draft").
+		Return(nil, fmt.Errorf("%w: default:my-repo::", repository.ErrRepositoryNotFound))
+
+	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything, mock.Anything).
+		Run(func(_ context.Context, obj client.Object, _ client.Patch, _ ...client.SubResourcePatchOption) {
+			for _, c := range obj.(*porchv1alpha2.PackageRevision).Status.Conditions {
+				assert.NotEqual(t, porchv1alpha2.ReasonFailed, c.Reason, "%s must not be terminal", c.Type)
+			}
+		}).Return(nil)
+	mockClient.EXPECT().Status().Return(mockStatusWriter)
+
+	result, err := newTestReconciler(t, mockClient, mockCache).Reconcile(t.Context(), req)
+
+	assert.NoError(t, err)
+	assert.Equal(t, ctrl.Result{RequeueAfter: reconciledRetryInterval}, result)
 }
 
 func TestSourceFailureDoesNotWriteCreationSource(t *testing.T) {
@@ -4381,4 +4423,45 @@ func TestPersistAndSyncKptfileDiscardsSupersededPartialOutput(t *testing.T) {
 		map[string]string{"Kptfile": withGate}, "v-base")
 
 	assert.Equal(t, "v-base", writtenAgainst)
+}
+
+func handoffPR(name, repo string, generation int64, ready, rendered metav1.ConditionStatus) porchv1alpha2.PackageRevision {
+	pr := porchv1alpha2.PackageRevision{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: name, Generation: generation},
+		Spec:       porchv1alpha2.PackageRevisionSpec{RepositoryName: repo},
+	}
+	for t, st := range map[string]metav1.ConditionStatus{porchv1alpha2.ConditionReady: ready, porchv1alpha2.ConditionRendered: rendered} {
+		pr.Status.Conditions = append(pr.Status.Conditions, metav1.Condition{Type: t, Status: st, ObservedGeneration: generation})
+	}
+	return pr
+}
+
+// After a shard-count change only unsettled revisions of gained repositories are re-queued.
+func TestGainedUnsettledRevisions(t *testing.T) {
+	shard := sharding.NewSharding(0, 2)
+	var gainedRepo, keptRepo string
+	for i := 0; gainedRepo == "" || keptRepo == ""; i++ {
+		name := fmt.Sprintf("repo-%d", i)
+		switch {
+		case !shard.OwnedAt("ns", name, 2) && shard.OwnedAt("ns", name, 3):
+			gainedRepo = name
+		case shard.OwnedAt("ns", name, 2) && shard.OwnedAt("ns", name, 3):
+			keptRepo = name
+		}
+	}
+	settled := handoffPR("settled", gainedRepo, 2, metav1.ConditionTrue, metav1.ConditionTrue)
+	pending := handoffPR("pending", gainedRepo, 2, metav1.ConditionFalse, metav1.ConditionTrue)
+	stale := handoffPR("stale-generation", gainedRepo, 2, metav1.ConditionTrue, metav1.ConditionTrue)
+	stale.Generation = 3
+	deleting := handoffPR("deleting", gainedRepo, 2, metav1.ConditionTrue, metav1.ConditionTrue)
+	deleting.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+	kept := handoffPR("kept-owner", keptRepo, 2, metav1.ConditionFalse, metav1.ConditionFalse)
+
+	got := gainedUnsettledRevisions(shard, []porchv1alpha2.PackageRevision{settled, pending, stale, deleting, kept}, 2, 3)
+
+	var names []string
+	for _, pr := range got {
+		names = append(names, pr.Name)
+	}
+	assert.ElementsMatch(t, []string{"pending", "stale-generation", "deleting"}, names)
 }

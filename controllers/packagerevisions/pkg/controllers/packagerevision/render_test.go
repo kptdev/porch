@@ -837,6 +837,7 @@ func TestRenderPendingFor(t *testing.T) {
 		})
 	}
 }
+
 // The deferred recorder in verifyResourcesAvailable reads a local err variable, and the function
 // has unnamed results, so every failing return has to leave that variable set. These tests
 // check that the outcome telemetry records always agrees with the error the function returns.
