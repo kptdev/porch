@@ -72,6 +72,21 @@ infra        git    Package   */10 * * * *    true         True    https://githu
 - **BRANCH**: Git branch for package storage (git repositories only)
 - **AGE**: Time since repository was registered
 
+**Finding repositories by Git location:**
+
+To see which repositories use a given Git URL and branch, filter with field selectors on `spec.git.repo` and `spec.git.branch`:
+
+```bash
+kubectl get repositories --all-namespaces \
+  --field-selector spec.git.repo=https://github.com/example/blueprints.git,spec.git.branch=main
+```
+
+The URL must match `spec.git.repo` exactly. These two fields are the only `spec` fields that can be selected; any other, such as `spec.git.directory`, fails with `field label not supported`. The same lookup is how the admission webhook detects conflicting repositories. See [Lookups and Field Selectors]({{% relref "/docs/6_configuration_and_deployments/configurations/components/porch-webhooks/validation-rules.md#lookups-and-field-selectors" %}}).
+
+{{% alert title="Note" color="primary" %}}
+The field selectors only work if the installed Repository CRD declares them. If `kubectl` reports `field label not supported: spec.git.repo`, apply the Repository CRD that ships with your Porch version, or list all repositories and filter the output instead.
+{{% /alert %}}
+
 ---
 
 ### Get Detailed Repository Information
