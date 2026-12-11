@@ -376,6 +376,82 @@ var _ = Describe("Metadata", Ordered, Label("infra"), func() {
 				g.Expect(pr.Spec.PackageMetadata.Labels).To(HaveKeyWithValue("sync-label", "from-kptfile"))
 				g.Expect(pr.Spec.PackageMetadata.Annotations).To(HaveKeyWithValue("sync-anno", "from-kptfile"))
 			}).WithTimeout(defaultTimeout).WithPolling(defaultInterval).Should(Succeed())
+
+			By("verifying a stale spec.packageMetadata copy does not overwrite the pushed Kptfile")
+			// Regression for kptdev/porch#1433.
+			Consistently(func(g Gomega) {
+				resources := getPRRResources(env.Ctx, env.Namespace, pr.Name)
+				g.Expect(resources).To(HaveKey("Kptfile"))
+				g.Expect(resources["Kptfile"]).To(ContainSubstring("sync-anno: from-kptfile"))
+				g.Expect(resources["Kptfile"]).To(ContainSubstring("sync-label: from-kptfile"))
+			}).WithTimeout(10 * time.Second).WithPolling(defaultInterval).Should(Succeed())
+		})
+
+		It("should keep each pushed Kptfile's metadata across consecutive pushes", func() {
+			By("creating a draft package")
+			pr := newPackageRevision(env.Namespace, env.RepoName, "kpt-sync-repeat", "v1", withInit("kptfile repeat sync test"))
+			Expect(k8sClient.Create(env.Ctx, pr)).To(Succeed())
+			waitForReady(env.Ctx, pr)
+			waitForRendered(env.Ctx, pr)
+
+			kptfileWith := func(value string) string {
+				return "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: kpt-sync-repeat\n  labels:\n    sync-label: " + value +
+					"\n  annotations:\n    sync-anno: " + value + "\ninfo:\n  description: kptfile repeat sync test\n"
+			}
+
+			for _, value := range []string{"push-1", "push-2", "push-3"} {
+				By("pushing Kptfile metadata " + value)
+				updatePRRResources(env.Ctx, env.Namespace, pr.Name, map[string]string{"Kptfile": kptfileWith(value)})
+				waitForRendered(env.Ctx, pr)
+
+				By("verifying spec.packageMetadata follows the push")
+				Eventually(func(g Gomega) {
+					g.Expect(k8sClient.Get(env.Ctx, client.ObjectKeyFromObject(pr), pr)).To(Succeed())
+					g.Expect(pr.Spec.PackageMetadata).NotTo(BeNil())
+					g.Expect(pr.Spec.PackageMetadata.Labels).To(HaveKeyWithValue("sync-label", value))
+					g.Expect(pr.Spec.PackageMetadata.Annotations).To(HaveKeyWithValue("sync-anno", value))
+					g.Expect(pr.Status.SyncedPackageMetadataHash).NotTo(BeEmpty())
+				}).WithTimeout(defaultTimeout).WithPolling(defaultInterval).Should(Succeed())
+
+				By("verifying the Kptfile still holds the push")
+				Consistently(func(g Gomega) {
+					resources := getPRRResources(env.Ctx, env.Namespace, pr.Name)
+					g.Expect(resources["Kptfile"]).To(ContainSubstring("sync-anno: " + value))
+					g.Expect(resources["Kptfile"]).To(ContainSubstring("sync-label: " + value))
+				}).WithTimeout(5 * time.Second).WithPolling(defaultInterval).Should(Succeed())
+			}
+		})
+
+		It("should still sync a spec edit to the Kptfile after a Kptfile push", func() {
+			By("creating a draft package and pushing Kptfile metadata")
+			pr := newPackageRevision(env.Namespace, env.RepoName, "kpt-sync-then-edit", "v1", withInit("push then edit test"))
+			Expect(k8sClient.Create(env.Ctx, pr)).To(Succeed())
+			waitForReady(env.Ctx, pr)
+			waitForRendered(env.Ctx, pr)
+			updatePRRResources(env.Ctx, env.Namespace, pr.Name, map[string]string{
+				"Kptfile": "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: kpt-sync-then-edit\n  annotations:\n    pushed: \"yes\"\ninfo:\n  description: push then edit test\n",
+			})
+			waitForRendered(env.Ctx, pr)
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(env.Ctx, client.ObjectKeyFromObject(pr), pr)).To(Succeed())
+				g.Expect(pr.Spec.PackageMetadata).NotTo(BeNil())
+				g.Expect(pr.Spec.PackageMetadata.Annotations).To(HaveKeyWithValue("pushed", "yes"))
+			}).WithTimeout(defaultTimeout).WithPolling(defaultInterval).Should(Succeed())
+
+			By("editing spec.packageMetadata")
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(env.Ctx, client.ObjectKeyFromObject(pr), pr)).To(Succeed())
+				pr.Spec.PackageMetadata = &porchv1alpha2.PackageMetadata{
+					Annotations: map[string]string{"edited": "yes"},
+				}
+				g.Expect(k8sClient.Update(env.Ctx, pr)).To(Succeed())
+			}).WithTimeout(defaultTimeout).WithPolling(defaultInterval).Should(Succeed())
+
+			By("verifying the edit reaches the Kptfile")
+			Eventually(func(g Gomega) {
+				resources := getPRRResources(env.Ctx, env.Namespace, pr.Name)
+				g.Expect(resources["Kptfile"]).To(ContainSubstring("edited: \"yes\""))
+			}).WithTimeout(defaultTimeout).WithPolling(defaultInterval).Should(Succeed())
 		})
 	})
 

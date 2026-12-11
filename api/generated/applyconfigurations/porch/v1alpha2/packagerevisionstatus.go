@@ -59,6 +59,9 @@ type PackageRevisionStatusApplyConfiguration struct {
 	// re-execution, change any field in spec.subpackageOperation (e.g. update upstreamRef
 	// to point to a new revision).
 	LastSubpackageOperationHash *string `json:"lastSubpackageOperationHash,omitempty"`
+	// SyncedPackageMetadataHash is a hash of spec.packageMetadata as last synced with the
+	// Kptfile in either direction. A spec that no longer matches it is a user edit.
+	SyncedPackageMetadataHash *string `json:"syncedPackageMetadataHash,omitempty"`
 	// PackageConditions from Kptfile. Set by KRM functions, used for ReadinessGates.
 	PackageConditions []PackageConditionApplyConfiguration `json:"packageConditions,omitempty"`
 	// Conditions for controller state (e.g., Ready, Rendered).
@@ -158,6 +161,14 @@ func (b *PackageRevisionStatusApplyConfiguration) WithCreationSource(value strin
 // If called multiple times, the LastSubpackageOperationHash field is set to the value of the last call.
 func (b *PackageRevisionStatusApplyConfiguration) WithLastSubpackageOperationHash(value string) *PackageRevisionStatusApplyConfiguration {
 	b.LastSubpackageOperationHash = &value
+	return b
+}
+
+// WithSyncedPackageMetadataHash sets the SyncedPackageMetadataHash field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the SyncedPackageMetadataHash field is set to the value of the last call.
+func (b *PackageRevisionStatusApplyConfiguration) WithSyncedPackageMetadataHash(value string) *PackageRevisionStatusApplyConfiguration {
+	b.SyncedPackageMetadataHash = &value
 	return b
 }
 
