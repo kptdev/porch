@@ -18,6 +18,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"strings"
 
 	"github.com/go-logr/logr"
 	"github.com/kptdev/kpt/api/runneroptions"
@@ -76,7 +78,10 @@ func (r *PackageRevisionReconciler) Init(mgr ctrl.Manager) error {
 	// Register PackageRevision validating webhook.
 	// The validator implements admission.Handler interface via its Handle method.
 	// Webhook TLS certificates are mounted from Secret at /etc/webhook/certs (see deployment).
-	validator := webhooks.NewPackageRevisionValidator(coreClient, r.GCfg.LifecyclePolicy)
+	controllerUsername := resolveControllerUsername(r.Cfg.ControllerUsername, serviceAccountNamespaceFile)
+	log.Info("PackageRevision webhook trusts controller user for spec.packageMetadata", "username", controllerUsername)
+	validator := webhooks.NewPackageRevisionValidator(coreClient, r.GCfg.LifecyclePolicy).
+		WithControllerUsername(controllerUsername)
 
 	mgr.GetWebhookServer().Register(
 		"/validate-porch-kpt-dev-v1alpha2-packagerevision",
@@ -99,6 +104,29 @@ func (r *PackageRevisionReconciler) Init(mgr ctrl.Manager) error {
 	}
 
 	return nil
+}
+
+const (
+	// defaultControllerServiceAccount is the name of the service account in deployments/porch/9-controllers.yaml.
+	defaultControllerServiceAccount = "porch-controllers"
+	// serviceAccountNamespaceFile is where Kubernetes mounts the pod's own namespace.
+	serviceAccountNamespaceFile = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+	// fallbackControllerNamespace is used when the pod's namespace cannot be read.
+	fallbackControllerNamespace = "porch-system"
+)
+
+// resolveControllerUsername returns the configured username, else the pod's own service account.
+func resolveControllerUsername(configured, namespaceFile string) string {
+	if configured != "" {
+		return configured
+	}
+	namespace := fallbackControllerNamespace
+	if data, err := os.ReadFile(namespaceFile); err == nil {
+		if ns := strings.TrimSpace(string(data)); ns != "" {
+			namespace = ns
+		}
+	}
+	return "system:serviceaccount:" + namespace + ":" + defaultControllerServiceAccount
 }
 
 func (r *PackageRevisionReconciler) logConfig(log *logr.Logger) {

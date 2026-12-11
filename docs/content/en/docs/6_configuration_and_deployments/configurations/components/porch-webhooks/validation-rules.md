@@ -19,11 +19,15 @@ When creating a PackageRevision, the webhook validates:
 
 **Source** must specify exactly one of: `init` (new), `cloneFrom` (clone), `copyFrom` (copy), or `upgrade` (upgrade). You'll get an error if none or multiple are set.
 
+**Package and workspace names** must follow the same rules as in `v1alpha1`. `spec.workspaceName` must be a lowercase RFC 1123 label: lowercase letters, digits and `-`, at most 63 characters, starting and ending with a letter or digit, and no dots. `spec.packageName` must be a path of such labels separated by `/`; for packages discovered from Git, the path and the basename are each checked against the 63-character limit, as the Git layer does. A dot would make the `repository.package.workspace` object name ambiguous, and repository migration skips workspace names that break this rule. A violation is rejected with `name validation failed: spec.workspaceName "..." is invalid` (or `spec.packageName`). Existing PackageRevisions with such names are not affected, and can still be updated and deleted.
+
 **Workspace** must be unique within the package. If you receive the `workspace 'drafting' already exists for package 'example-package'` error message, choose a different name or delete the existing draft.
 
 ### UPDATE
 
 **Immutable fields** (`spec.source`, `spec.packageName`, `spec.repository`, `spec.workspaceName`) cannot be changed after creation. If you need to change these, delete and recreate the PackageRevision.
+
+**Package metadata** (`spec.packageMetadata` labels and annotations) can only be changed while the package is a `Draft`. Porch writes these values to the Kptfile only for Drafts, so an edit on a `Proposed`, `Published`, or `DeletionProposed` package would exist on the CR alone and be lost when the CR is rebuilt from the database and Git. Such an edit is rejected with `spec.packageMetadata can only be changed while the package is a Draft`. Moving a `Proposed` package back to `Draft` together with a metadata change is allowed. The Porch controllers are exempt, because they mirror the Kptfile into the CR (see `--packagerevisions.controller-username`). `metadata.labels` and `metadata.annotations` are ordinary Kubernetes metadata and are not validated or persisted by Porch.
 
 **Lifecycle transitions** must follow the valid state machine: `Draft → Proposed → Published → DeletionProposed`, and `Published ↔ DeletionProposed`. By default, `Draft` cannot skip to `Published`; enable direct publication with `--allow-direct-publication-from-draft` on **porch-server** and `--packagerevisions.allow-direct-publication-from-draft` on **porch-controllers** (both must match). You cannot downgrade (e.g., `Published` back to `Draft`).
 

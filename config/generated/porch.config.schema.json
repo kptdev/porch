@@ -506,6 +506,10 @@
             "podEvaluatorAddress": {
               "type": "string",
               "description": "PodEvaluatorAddress is POD_EVALUATOR_ADDRESS."
+            },
+            "controllerUsername": {
+              "type": "string",
+              "description": "ControllerUsername is the user the webhook lets change spec.packageMetadata on non-Draft packages. Empty means the pod's own porch-controllers service account."
             }
           },
           "additionalProperties": false
