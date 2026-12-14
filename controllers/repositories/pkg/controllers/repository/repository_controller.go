@@ -48,7 +48,7 @@ const (
 )
 
 func syncCapacityRetryInterval() time.Duration {
-	return syncCapacityRetryMin + rand.N(syncCapacityRetryJitter)
+	return syncCapacityRetryMin + rand.N(syncCapacityRetryJitter) // #nosec G404 -- retry jitter, not security-sensitive
 }
 
 // RepositoryReconciler reconciles Repository objects
