@@ -1089,7 +1089,7 @@ func TestCopyResources(t *testing.T) {
 
 // runSourceAction runs the action selected for pr.Spec.Source, as reconcileSource does,
 // and returns the resulting resources. It returns nil, nil when there is no source to apply.
-func (r *PackageRevisionReconciler) runSourceAction(ctx context.Context, pr **porchv1alpha2.PackageRevision) (map[string]string, error) {
+func (r *PackageRevisionReconciler) runSourceAction(ctx context.Context, pr *porchv1alpha2.PackageRevision) (map[string]string, error) {
 	_, action := r.selectPackageSourceAction(pr)
 	if action == nil {
 		return nil, fmt.Errorf("source has no fields set")
@@ -1101,7 +1101,7 @@ func TestReconcileInitSource(t *testing.T) {
 	ctx := t.Context()
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "test-pr", Namespace: "default"}}
 
-	pr := &&porchv1alpha2.PackageRevision{
+	pr := &porchv1alpha2.PackageRevision{
 		ObjectMeta: readyObjectMeta("test-pr", "default", "my-repo"),
 		Spec: porchv1alpha2.PackageRevisionSpec{
 			PackageName:    "my-pkg",
@@ -1264,15 +1264,27 @@ func TestReconcileInitSourceCreateDraftFails(t *testing.T) {
 		Return(nil, errors.New("repo not found"))
 
 	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	// Ready and Rendered are written by different field managers, in separate patches.
+	var applied []metav1.Condition
+	owners := map[string]client.FieldOwner{}
 	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything, mock.Anything).
-		Run(func(_ context.Context, obj client.Object, _ client.Patch, _ ...client.SubResourcePatchOption) {
+		Run(func(_ context.Context, obj client.Object, _ client.Patch, opts ...client.SubResourcePatchOption) {
 			pr := obj.(*porchv1alpha2.PackageRevision)
 			// Should have both Ready=False and Rendered=False
 			assert.Len(t, pr.Status.Conditions, 2)
+
+			var owner client.FieldOwner
+			for _, o := range opts {
+				if fo, ok := o.(client.FieldOwner); ok {
+					owner = fo
+				}
+			}
 			for _, c := range pr.Status.Conditions {
 				assert.Equal(t, metav1.ConditionFalse, c.Status)
 				assert.Equal(t, porchv1alpha2.ReasonFailed, c.Reason)
 				assert.Contains(t, c.Message, "repo not found")
+				applied = append(applied, c)
+				owners[c.Type] = owner
 			}
 		}).Return(nil)
 	mockClient.EXPECT().Status().Return(mockStatusWriter)
@@ -1282,6 +1294,19 @@ func TestReconcileInitSourceCreateDraftFails(t *testing.T) {
 
 	assert.NoError(t, err)
 	assert.Equal(t, ctrl.Result{}, result)
+	// Should have both Ready=False and Rendered=False
+	require.Len(t, applied, 2)
+	assert.ElementsMatch(t, []string{porchv1alpha2.ConditionReady, porchv1alpha2.ConditionRendered},
+		[]string{applied[0].Type, applied[1].Type})
+	for _, c := range applied {
+		assert.Equal(t, metav1.ConditionFalse, c.Status)
+		assert.Equal(t, porchv1alpha2.ReasonFailed, c.Reason)
+		assert.Contains(t, c.Message, "repo not found")
+	}
+	// Each condition is written only by the field manager that owns it, so a later
+	// apply carrying only Ready cannot strip fields from Rendered.
+	assert.Equal(t, client.FieldOwner(fieldManagerPRController), owners[porchv1alpha2.ConditionReady])
+	assert.Equal(t, client.FieldOwner(fieldManagerPRControllerRender), owners[porchv1alpha2.ConditionRendered])
 }
 
 func TestSourceFailureDoesNotWriteCreationSource(t *testing.T) {

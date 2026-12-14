@@ -80,3 +80,20 @@ Performs a 3-way merge between the old upstream, new upstream, and current local
 | `copy-merge` | Copies new upstream, preserving local-only files |
 
 After merging, the Kptfile `upstream`/`upstreamLock` fields are updated to reference the new upstream version.
+
+### Upstream validation
+
+Before merging, the controller validates the upgrade spec. It rejects an upgrade unless:
+
+- the new upstream is a revision of the same package, in the same repository, as the old upstream
+- the old upstream is the revision the current package was derived from, taken from the current package's `spec.source` and meeting one of the following criteria in order of preference:
+  - `cloneFrom.upstreamRef` names it directly
+  - `upgrade.newUpstream` names it, for a package created by an earlier upgrade
+  - `copyFrom.name` is followed recursively upward to the package it was originally copied from, and that package's source is used
+  - where `spec.source` records no upstream name (a clone from a git URL, no `spec.source`, `init`, or a copy whose source has been deleted), the current package's `status.upstreamLock` matches the old upstream's `status.selfLock` on repository, package path and revision
+
+A package with no recorded upstream and no `status.upstreamLock` is rejected with `upstream source not found`.
+
+The `status.upstreamLock` comparison uses repository URLs, so after a [repository rehome]({{% relref "/docs/4_tutorials_and_how-tos/working_with_porch_repositories/repository-rehoming.md" %}}) it can reject a request where the two locks hold different URLs. Matching by name is not affected.
+
+A rejected upgrade sets `Ready=False`, with a message starting `invalid upstream package reference`. `spec.source` is immutable, so correct a rejected request by creating a new PackageRevision. Setting `forceUpgrade: true` in `spec.source.upgrade` skips these checks.

@@ -52,6 +52,38 @@ func publishedUpstream(name string) porchv1alpha2.PackageRevision {
 	}
 }
 
+// cloneSourceOf returns the source of a package cloned from the named upstream
+// package revision. Upgrade tests give it to the package being upgraded, so that
+// the upgrade's old upstream is that package's actual upstream.
+func cloneSourceOf(upstreamName string) *porchv1alpha2.PackageSource {
+	return &porchv1alpha2.PackageSource{CloneFrom: &porchv1alpha2.UpstreamPackage{
+		UpstreamRef: &porchv1alpha2.PackageRevisionRef{Name: upstreamName},
+	}}
+}
+
+// expectReadableCurrentPackage makes "downstream.pkg.v1", a published package
+// cloned from "upstream.pkg.v1", available to look up and to read. Upgrade tests
+// that fail at a later lookup use it, since the current package is read first.
+func expectReadableCurrentPackage(t *testing.T, mc *mockclient.MockClient, cache *mockrepository.MockPackageContentAccess) {
+	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "downstream.pkg.v1"}, &porchv1alpha2.PackageRevision{}).
+		RunAndReturn(func(_ context.Context, k client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+			pr := obj.(*porchv1alpha2.PackageRevision)
+			pr.Name = k.Name
+			pr.Namespace = "default"
+			pr.Spec.PackageName = "pkg"
+			pr.Spec.RepositoryName = "downstream"
+			pr.Spec.WorkspaceName = "v1"
+			pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecyclePublished
+			pr.Spec.Source = cloneSourceOf("upstream.pkg.v1")
+			return nil
+		})
+	content := mockrepository.NewMockPackageContent(t)
+	content.EXPECT().GetResourceContents(mock.Anything).Return(map[string]string{
+		"Kptfile": "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: pkg\n",
+	}, nil)
+	cache.EXPECT().GetPackageContent(mock.Anything, key.RepositoryKey{Namespace: "default", Name: "downstream"}, "pkg", "v1").Return(content, nil)
+}
+
 type sourceStepCase struct {
 	spec      porchv1alpha2.PackageRevisionSpec
 	reconcile func(*PackageRevisionReconciler, context.Context, *porchv1alpha2.PackageRevision) (*ctrl.Result, error)

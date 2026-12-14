@@ -281,11 +281,11 @@ Sets `spec.subpackageOperation.cloneFrom` on the parent `PackageRevision` and up
 
 **`rpkg upgrade --subpackage-dir` (v1alpha2)**
 
-Sets `spec.subpackageOperation.upgrade` on the parent `PackageRevision` and updates it. The controller reconciles the upgrade asynchronously. The `--workspace` flag must not be specified (it is not applicable to subpackage upgrades).
+Sets `spec.subpackageOperation.upgrade` on the parent `PackageRevision` and updates it. The controller reconciles the upgrade asynchronously. The `--workspace` flag must not be specified (it is not applicable to subpackage upgrades). `--force` sets `spec.subpackageOperation.upgrade.forceUpgrade`.
 
 **`rpkg upgrade` without `--subpackage-dir` (v1alpha2)**
 
-Creates a new `PackageRevision` with `spec.source.upgrade` populated (rather than appending an upgrade task). The `--workspace` flag is still required and names the new package revision.
+Creates a new `PackageRevision` with `spec.source.upgrade` populated (rather than appending an upgrade task). The `--workspace` flag is still required and names the new package revision. `--force` sets `spec.source.upgrade.forceUpgrade`.
 
 ---
 

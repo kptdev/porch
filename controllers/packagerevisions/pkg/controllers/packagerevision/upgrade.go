@@ -69,7 +69,6 @@ func (r *PackageRevisionReconciler) upgradePackage(ctx context.Context, pr *porc
 	if err != nil {
 		return nil, pkgerrors.Wrapf(err, "failed to read package resources for upgrade")
 	}
-	// TODO(rebase): becomes getOldUpstream(ctx, pr.Namespace, currentResources[kptfilev1.KptFileName]).
 	currentUpstreamPR, err := r.getPublishedPackageRevision(ctx, pr.Namespace, upgrade.OldUpstream.Name)
 	if err != nil {
 		return nil, pkgerrors.Wrapf(err, "old upstream")
