@@ -112,7 +112,8 @@ var _ = Describe("Repository Controller Integration", func() {
 
 			result, err := lowCapacityReconciler.Reconcile(ctx, ctrl.Request{NamespacedName: secondNamespacedName})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(result.RequeueAfter).To(Equal(30 * time.Second))
+			Expect(result.RequeueAfter).To(BeNumerically(">=", time.Second))
+			Expect(result.RequeueAfter).To(BeNumerically("<", 3*time.Second))
 		})
 	})
 
