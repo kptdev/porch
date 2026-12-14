@@ -1270,7 +1270,7 @@ func TestReconcileInitSourceCreateDraftFails(t *testing.T) {
 	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything, mock.Anything).
 		Run(func(_ context.Context, obj client.Object, _ client.Patch, opts ...client.SubResourcePatchOption) {
 			pr := obj.(*porchv1alpha2.PackageRevision)
-			// Should have both Ready=False and Rendered=False
+			// Each field manager writes its own condition in a separate patch.
 			assert.Len(t, pr.Status.Conditions, 1)
 
 			var owner client.FieldOwner
