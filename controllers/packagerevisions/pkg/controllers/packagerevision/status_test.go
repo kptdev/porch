@@ -871,6 +871,55 @@ func TestKptfileLabelsToObjectLabelsSlashEscaping(t *testing.T) {
 	assert.Equal(t, "v1", result["porch.kpt.dev/kptfile-label__kpt.dev__version"])
 }
 
+// transientStreakPR returns a PR whose Ready condition entered the transient-retry state at start.
+func transientStreakPR(start time.Time) *porchv1alpha2.PackageRevision {
+	pr := basePR()
+	pr.Status.Conditions = []metav1.Condition{{
+		Type:               porchv1alpha2.ConditionReady,
+		Status:             metav1.ConditionFalse,
+		Reason:             transientRetryReasonInternal,
+		LastTransitionTime: metav1.NewTime(start),
+	}}
+	return pr
+}
+
+func TestTransientRetryCondition(t *testing.T) {
+	streakStart := metav1.NewTime(time.Now().Add(-time.Minute).Truncate(time.Second))
+	otherPending := basePR()
+	otherPending.Status.Conditions = []metav1.Condition{{
+		Type:               porchv1alpha2.ConditionReady,
+		Status:             metav1.ConditionFalse,
+		Reason:             porchv1alpha2.ReasonPending,
+		LastTransitionTime: streakStart,
+	}}
+
+	tests := map[string]struct {
+		pr           *porchv1alpha2.PackageRevision
+		keepsStreak  bool
+		wantObserved int64
+	}{
+		"no prior condition starts a new streak": {pr: basePR(), wantObserved: 3},
+		"prior transient retry keeps its start":  {pr: transientStreakPR(streakStart.Time), keepsStreak: true, wantObserved: 3},
+		"other Pending reason starts a new one":  {pr: otherPending, wantObserved: 3},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			cond := transientRetryCondition(tc.pr, "boom")
+
+			assert.Equal(t, porchv1alpha2.ConditionReady, cond.Type)
+			assert.Equal(t, metav1.ConditionFalse, cond.Status)
+			assert.Equal(t, transientRetryReasonInternal, cond.Reason)
+			assert.Equal(t, "boom", cond.Message)
+			assert.Equal(t, tc.wantObserved, cond.ObservedGeneration)
+			if tc.keepsStreak {
+				assert.Equal(t, streakStart, cond.LastTransitionTime)
+			} else {
+				assert.WithinDuration(t, time.Now(), cond.LastTransitionTime.Time, 5*time.Second)
+			}
+		})
+	}
+}
+
 func TestKeepTransitionTimes(t *testing.T) {
 	t0 := metav1.NewTime(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
 	existing := []metav1.Condition{

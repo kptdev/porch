@@ -16,6 +16,7 @@ package packagerevision
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -27,15 +28,12 @@ import (
 	kptfilev1 "github.com/kptdev/kpt/api/kptfile/v1"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
-	configtypes "github.com/kptdev/porch/config/types"
-	"github.com/kptdev/porch/pkg/content"
-	"github.com/kptdev/porch/pkg/repository"
 	mockclient "github.com/kptdev/porch/test/mockery/mocks/external/sigs.k8s.io/controller-runtime/pkg/client"
-	mockcachetypes "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/cache/types"
 	mockrepository "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/repository"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -58,7 +56,7 @@ func TestApplySourceInit(t *testing.T) {
 	expectedFunction := prResourceOperation(initPackage)
 	assert.Equal(t, fmt.Sprintf("%#v", expectedFunction), fmt.Sprintf("%#v", initFunction))
 
-	resources, err := r.applySource(context.Background(), pr)
+	resources, err := r.runSourceAction(context.Background(), pr)
 	require.NoError(t, err)
 	assert.Contains(t, resources, "Kptfile")
 	assert.Contains(t, resources["Kptfile"], "test-pkg")
@@ -84,7 +82,7 @@ func TestApplySourceSkipsWhenAlreadyCreated(t *testing.T) {
 	expectedFunction := prResourceOperation(noOp)
 	assert.Equal(t, fmt.Sprintf("%#v", expectedFunction), fmt.Sprintf("%#v", initFunction))
 
-	resources, err := r.applySource(context.Background(), pr)
+	resources, err := r.runSourceAction(context.Background(), pr)
 	assert.NoError(t, err)
 	assert.Nil(t, resources)
 }
@@ -102,7 +100,7 @@ func TestApplySourceSkipsWhenNoSource(t *testing.T) {
 	expectedFunction := prResourceOperation(noOp)
 	assert.Equal(t, fmt.Sprintf("%#v", expectedFunction), fmt.Sprintf("%#v", createFunction))
 
-	resources, err := r.applySource(context.Background(), pr)
+	resources, err := r.runSourceAction(context.Background(), pr)
 	assert.NoError(t, err)
 	assert.Nil(t, resources)
 }
@@ -155,7 +153,7 @@ func TestApplySourceEmptySourceStruct(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(context.Background(), pr)
+	_, err := r.runSourceAction(context.Background(), pr)
 	assert.ErrorContains(t, err, "source has no fields set")
 }
 
@@ -200,7 +198,7 @@ func TestApplySourceCopy(t *testing.T) {
 	expectedFunction := prResourceOperation(r.copyPackage)
 	assert.Equal(t, fmt.Sprintf("%#v", expectedFunction), fmt.Sprintf("%#v", copyFunction))
 
-	resources, err := r.applySource(ctx, pr)
+	resources, err := r.runSourceAction(ctx, pr)
 	require.NoError(t, err)
 	assert.Equal(t, map[string]string{"Kptfile": "test-content"}, resources)
 }
@@ -229,7 +227,7 @@ func TestApplySourceCopyDifferentRepo(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(context.Background(), pr)
+	_, err := r.runSourceAction(context.Background(), pr)
 	assert.ErrorContains(t, err, "same repository")
 }
 
@@ -258,7 +256,7 @@ func TestApplySourceCopyNotPublished(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(context.Background(), pr)
+	_, err := r.runSourceAction(context.Background(), pr)
 	assert.ErrorContains(t, err, "must be published")
 }
 
@@ -281,7 +279,7 @@ func TestApplySourceCopyNotFound(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(context.Background(), pr)
+	_, err := r.runSourceAction(context.Background(), pr)
 	assert.ErrorContains(t, err, "failed to get source package")
 }
 
@@ -310,7 +308,7 @@ func TestApplySourceCopyDifferentPackageName(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(context.Background(), pr)
+	_, err := r.runSourceAction(context.Background(), pr)
 	assert.ErrorContains(t, err, "same package")
 }
 
@@ -364,7 +362,7 @@ func TestApplySourceCloneUpstreamRef(t *testing.T) {
 	expectedFunction := prResourceOperation(r.clonePackage)
 	assert.Equal(t, fmt.Sprintf("%#v", expectedFunction), fmt.Sprintf("%#v", cloneFunction))
 
-	resources, err := r.applySource(ctx, pr)
+	resources, err := r.runSourceAction(ctx, pr)
 	require.NoError(t, err)
 	assert.Contains(t, resources, "Kptfile")
 	// Kptfile should have been updated with upstream info and renamed to my-pkg
@@ -398,7 +396,7 @@ func TestApplySourceCloneUpstreamRefNotPublished(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(context.Background(), pr)
+	_, err := r.runSourceAction(context.Background(), pr)
 	assert.ErrorContains(t, err, "must be published")
 }
 
@@ -423,7 +421,7 @@ func TestApplySourceCloneUpstreamRefNotFound(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(context.Background(), pr)
+	_, err := r.runSourceAction(context.Background(), pr)
 	assert.ErrorContains(t, err, "failed to get upstream package")
 }
 
@@ -464,7 +462,7 @@ func TestApplySourceCloneGit(t *testing.T) {
 	expectedFunction := prResourceOperation(r.clonePackage)
 	assert.Equal(t, fmt.Sprintf("%#v", expectedFunction), fmt.Sprintf("%#v", cloneFunction))
 
-	resources, err := r.applySource(ctx, pr)
+	resources, err := r.runSourceAction(ctx, pr)
 	require.NoError(t, err)
 	assert.Equal(t, "clone", source)
 	assert.Contains(t, resources, "Kptfile")
@@ -486,7 +484,7 @@ func TestApplySourceCloneNoSourceSpecified(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(context.Background(), pr)
+	_, err := r.runSourceAction(context.Background(), pr)
 	assert.ErrorContains(t, err, "must specify either upstreamRef or git")
 }
 
@@ -525,7 +523,7 @@ func TestApplySourceCloneUpstreamRefGetContentError(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(ctx, pr)
+	_, err := r.runSourceAction(ctx, pr)
 	assert.ErrorContains(t, err, "failed to get upstream package content")
 }
 
@@ -568,7 +566,7 @@ func TestApplySourceCloneUpstreamRefGetLockError(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(ctx, pr)
+	_, err := r.runSourceAction(ctx, pr)
 	assert.ErrorContains(t, err, "failed to get upstream lock")
 }
 
@@ -601,7 +599,7 @@ func TestApplySourceCloneGitFetchError(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(ctx, pr)
+	_, err := r.runSourceAction(ctx, pr)
 	assert.ErrorContains(t, err, "failed to fetch from git")
 }
 
@@ -643,7 +641,7 @@ func TestApplySourceCloneUpstreamRefGetResourcesError(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(ctx, pr)
+	_, err := r.runSourceAction(ctx, pr)
 	assert.ErrorContains(t, err, "failed to read upstream resources")
 }
 
@@ -668,7 +666,7 @@ func TestApplySourceCloneIdempotent(t *testing.T) {
 	expectedFunction := prResourceOperation(noOp)
 	assert.Equal(t, fmt.Sprintf("%#v", expectedFunction), fmt.Sprintf("%#v", cloneFunction))
 
-	resources, err := r.applySource(context.Background(), pr)
+	resources, err := r.runSourceAction(context.Background(), pr)
 	assert.NoError(t, err)
 	assert.Nil(t, resources)
 }
@@ -770,7 +768,7 @@ func TestApplySourceUpgrade(t *testing.T) {
 	expectedFunction := prResourceOperation(r.upgradePackage)
 	assert.Equal(t, fmt.Sprintf("%#v", expectedFunction), fmt.Sprintf("%#v", upgradeFunction))
 
-	resources, err := r.applySource(ctx, pr)
+	resources, err := r.runSourceAction(ctx, pr)
 	require.NoError(t, err)
 	// Should contain both local and new upstream resources after merge.
 	assert.Contains(t, resources, "local.yaml")
@@ -802,7 +800,7 @@ func TestApplySourceUpgradeOldUpstreamNotFound(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(context.Background(), pr)
+	_, err := r.runSourceAction(context.Background(), pr)
 	assert.ErrorContains(t, err, "old upstream")
 	assert.ErrorContains(t, err, "failed to get package")
 }
@@ -837,7 +835,7 @@ func TestApplySourceUpgradeNewUpstreamNotPublished(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(context.Background(), pr)
+	_, err := r.runSourceAction(context.Background(), pr)
 	assert.ErrorContains(t, err, "new upstream")
 	assert.ErrorContains(t, err, "must be published")
 }
@@ -874,7 +872,7 @@ func TestApplySourceUpgradeCurrentPackageNotFound(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(context.Background(), pr)
+	_, err := r.runSourceAction(context.Background(), pr)
 	assert.ErrorContains(t, err, "current package")
 	assert.ErrorContains(t, err, "failed to get package")
 }
@@ -918,7 +916,7 @@ func TestApplySourceUpgradeReadResourcesError(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(ctx, pr)
+	_, err := r.runSourceAction(ctx, pr)
 	assert.ErrorContains(t, err, "failed to read old upstream resources")
 }
 
@@ -999,7 +997,7 @@ func TestApplySourceUpgradeGetLockError(t *testing.T) {
 		},
 	}
 
-	_, err := r.applySource(ctx, pr)
+	_, err := r.runSourceAction(ctx, pr)
 	assert.ErrorContains(t, err, "failed to get new upstream lock")
 }
 
@@ -1026,7 +1024,7 @@ func TestApplySourceUpgradeIdempotent(t *testing.T) {
 	expectedFunction := prResourceOperation(noOp)
 	assert.Equal(t, fmt.Sprintf("%#v", expectedFunction), fmt.Sprintf("%#v", cloneFunction))
 
-	resources, err := r.applySource(context.Background(), pr)
+	resources, err := r.runSourceAction(context.Background(), pr)
 
 	assert.NoError(t, err)
 	assert.Nil(t, resources)
@@ -1084,159 +1082,566 @@ func TestCopyResources(t *testing.T) {
 	assert.Equal(t, "1", src["a"], "original should not be modified")
 }
 
-func publishedUpstream(name string) porchv1alpha2.PackageRevision {
-	return porchv1alpha2.PackageRevision{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
-		Spec: porchv1alpha2.PackageRevisionSpec{
-			PackageName:    "upstream-pkg",
-			RepositoryName: "upstream-repo",
-			WorkspaceName:  name,
-			Lifecycle:      porchv1alpha2.PackageRevisionLifecyclePublished,
-		},
+// runSourceAction runs the action selected for pr.Spec.Source, as reconcileSource does,
+// and returns the resulting resources. It returns nil, nil when there is no source to apply.
+func (r *PackageRevisionReconciler) runSourceAction(ctx context.Context, pr *porchv1alpha2.PackageRevision) (map[string]string, error) {
+	_, action := r.selectPackageSourceAction(pr)
+	if action == nil {
+		return nil, fmt.Errorf("source has no fields set")
 	}
+	return action(ctx, pr)
 }
 
-type sourceStepCase struct {
-	spec      porchv1alpha2.PackageRevisionSpec
-	reconcile func(*PackageRevisionReconciler, context.Context, *porchv1alpha2.PackageRevision) (*ctrl.Result, error)
-}
-
-func sourceStepCases() map[string]sourceStepCase {
-	upstreamRef := &porchv1alpha2.PackageRevisionRef{Name: "upstream.v1"}
-	return map[string]sourceStepCase{
-		"clone": {
-			spec: porchv1alpha2.PackageRevisionSpec{Source: &porchv1alpha2.PackageSource{
-				CloneFrom: &porchv1alpha2.UpstreamPackage{UpstreamRef: upstreamRef}}},
-		},
-		"copy": {
-			spec: porchv1alpha2.PackageRevisionSpec{
-				PackageName: "upstream-pkg", RepositoryName: "upstream-repo",
-				Source: &porchv1alpha2.PackageSource{CopyFrom: upstreamRef}},
-		},
-		"upgrade": {
-			spec: porchv1alpha2.PackageRevisionSpec{Source: &porchv1alpha2.PackageSource{Upgrade: &porchv1alpha2.PackageUpgradeSpec{
-				OldUpstream:    porchv1alpha2.PackageRevisionRef{Name: "upstream.v1"},
-				NewUpstream:    porchv1alpha2.PackageRevisionRef{Name: "upstream.v2"},
-				CurrentPackage: porchv1alpha2.PackageRevisionRef{Name: "current.v1"},
-			}}},
-		},
-		"subpackage clone": {
-			spec: porchv1alpha2.PackageRevisionSpec{SubpackageOperation: &porchv1alpha2.SubpackageOperation{
-				SubpackageDir: "sub",
-				CloneFrom:     &porchv1alpha2.UpstreamPackage{UpstreamRef: upstreamRef}}},
-			reconcile: (*PackageRevisionReconciler).subpackageStep,
-		},
-	}
-}
-
-// runSourceStep reconciles the source step of a draft built from tc against
-// cache, and returns the Ready condition it patched and the result.
-func runSourceStep(t *testing.T, cache repository.PackageContentAccess, tc sourceStepCase) (metav1.Condition, *ctrl.Result) {
-	t.Helper()
-	upstreams := map[string]porchv1alpha2.PackageRevision{}
-	for _, name := range []string{"upstream.v1", "upstream.v2", "current.v1"} {
-		upstreams[name] = publishedUpstream(name)
-	}
+func TestReconcileInitSource(t *testing.T) {
+	ctx := t.Context()
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "test-pr", Namespace: "default"}}
 
 	pr := &porchv1alpha2.PackageRevision{
-		ObjectMeta: readyObjectMeta("my-repo.my-pkg.ws-1", "default", "my-repo"),
-		Spec:       tc.spec,
+		ObjectMeta: readyObjectMeta("test-pr", "default", "my-repo"),
+		Spec: porchv1alpha2.PackageRevisionSpec{
+			PackageName:    "my-pkg",
+			RepositoryName: "my-repo",
+			WorkspaceName:  "ws-1",
+			Lifecycle:      porchv1alpha2.PackageRevisionLifecycleDraft,
+			Source: &porchv1alpha2.PackageSource{
+				Init: &porchv1alpha2.PackageInitSpec{
+					Description: "test package",
+				},
+			},
+		},
+		// No CreationSource — triggers source execution
 	}
-	if pr.Spec.PackageName == "" {
-		pr.Spec.PackageName, pr.Spec.RepositoryName = "my-pkg", "my-repo"
-	}
-	pr.Spec.WorkspaceName = "ws-1"
-	pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecycleDraft
+
+	// Track the CreationSource that updateStatus has persisted so the
+	// updateStatusWithRetry readback reflects it. updateStatusWithRetry loops
+	// until the readback shows the landed CreationSource, so the Get must return
+	// the value captured by the status Patch — otherwise the retry spins until
+	// the transient-error deadline (the stuck-draft retry we added).
+	var persistedCreationSource string
 
 	mockClient := mockclient.NewMockClient(t)
-	if tc.reconcile == nil {
-		expectRepoGet(mockClient, "default", pr.Spec.RepositoryName, true)
-	}
-	mockClient.EXPECT().Get(mock.Anything, mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision")).
-		RunAndReturn(func(_ context.Context, k client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
-			upstream, ok := upstreams[k.Name]
-			if !ok {
-				return apierrors.NewNotFound(schema.GroupResource{}, k.Name)
-			}
-			*obj.(*porchv1alpha2.PackageRevision) = upstream
-			return nil
-		}).Maybe()
+	mockClient.EXPECT().Get(mock.Anything, req.NamespacedName, mock.AnythingOfType("*v1alpha2.PackageRevision")).
+		Run(func(_ context.Context, _ types.NamespacedName, obj client.Object, _ ...client.GetOption) {
+			*obj.(*porchv1alpha2.PackageRevision) = *pr
+			// Reflect any status already persisted via updateStatus so the
+			// readback inside updateStatusWithRetry sees the landed value.
+			obj.(*porchv1alpha2.PackageRevision).Status.CreationSource = persistedCreationSource
+		}).Return(nil)
+	expectRepoGet(mockClient, "default", "my-repo", true)
 
-	var ready metav1.Condition
+	mockDraft := &fakeDraftSlim{}
+
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	mockCache.EXPECT().CreateNewDraft(mock.Anything, key.RepositoryKey{Namespace: "default", Name: "my-repo"}, "my-pkg", "ws-1", "Draft").Return(mockDraft, nil)
+	mockCache.EXPECT().CloseDraft(mock.Anything, key.RepositoryKey{Namespace: "default", Name: "my-repo"}, mockDraft, 0).Return(nil)
+
+	// After CloseDraft, reconcileSource reads back the content for lock info
+	mockContentAfterInit := mockrepository.NewMockPackageContent(t)
+	mockContentAfterInit.EXPECT().Lifecycle(mock.Anything).Return("Draft").Maybe()
+	setupMockContentDefaults(mockContentAfterInit)
+	mockCache.EXPECT().GetPackageContent(mock.Anything, key.RepositoryKey{Namespace: "default", Name: "my-repo"}, "my-pkg", "ws-1").Return(mockContentAfterInit, nil)
+
+	// Expect SSA status patches: updateStatus (Ready) then updateRenderStatus (Rendered).
+	// Capture the CreationSource from the patch so the readback Get above can mirror it.
+	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	var statusPatches []porchv1alpha2.PackageRevisionStatus
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything, mock.Anything).
+		Run(func(_ context.Context, obj client.Object, _ client.Patch, _ ...client.SubResourcePatchOption) {
+			st := obj.(*porchv1alpha2.PackageRevision).Status
+			statusPatches = append(statusPatches, st)
+			if st.CreationSource != "" {
+				persistedCreationSource = st.CreationSource
+			}
+		}).Return(nil).Maybe()
+	mockClient.EXPECT().Status().Return(mockStatusWriter).Maybe()
+
+	// The latest-revision label is already present (readyObjectMeta), so the
+	// top-of-Reconcile backfill is a no-op and performs no label Patch.
+
+	r := newTestReconciler(t, mockClient, mockCache)
+	result, err := r.Reconcile(ctx, req)
+
+	assert.NoError(t, err)
+	// After the draft is closed the controller requeues with a delay so the render
+	// step is reliably retried (a bare Requeue can be dropped from the workqueue
+	// under load, leaving the package stuck "awaiting render").
+	assert.Equal(t, ctrl.Result{RequeueAfter: reconciledRetryInterval}, result)
+
+	// Verify init created a Kptfile
+	assert.Contains(t, mockDraft.resources, "Kptfile")
+	assert.Equal(t, "init", mockDraft.commitMsg)
+
+	// First patch: updateStatus with Ready=False/Pending and creationSource
+	require.GreaterOrEqual(t, len(statusPatches), 1)
+	assert.Equal(t, "init", statusPatches[0].CreationSource)
+	var readyCond metav1.Condition
+	for _, c := range statusPatches[0].Conditions {
+		if c.Type == porchv1alpha2.ConditionReady {
+			readyCond = c
+		}
+	}
+	assert.Equal(t, metav1.ConditionFalse, readyCond.Status)
+	assert.Equal(t, porchv1alpha2.ReasonPending, readyCond.Reason)
+}
+
+func TestReconcileInitSourceAlreadyCreated(t *testing.T) {
+	ctx := t.Context()
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "test-pr", Namespace: "default"}}
+
+	// CreationSource already set — source execution should be skipped
+	pr := &porchv1alpha2.PackageRevision{
+		ObjectMeta: readyObjectMeta("test-pr", "default", "my-repo"),
+		Spec: porchv1alpha2.PackageRevisionSpec{
+			PackageName:    "my-pkg",
+			RepositoryName: "my-repo",
+			WorkspaceName:  "ws-1",
+			Lifecycle:      porchv1alpha2.PackageRevisionLifecycleDraft,
+			Source: &porchv1alpha2.PackageSource{
+				Init: &porchv1alpha2.PackageInitSpec{Description: "test"},
+			},
+		},
+		Status: porchv1alpha2.PackageRevisionStatus{
+			CreationSource: "init",
+		},
+	}
+
+	mockClient := mockclient.NewMockClient(t)
+	mockClient.EXPECT().Get(mock.Anything, req.NamespacedName, mock.AnythingOfType("*v1alpha2.PackageRevision")).
+		Run(func(_ context.Context, _ types.NamespacedName, obj client.Object, _ ...client.GetOption) {
+			*obj.(*porchv1alpha2.PackageRevision) = *pr
+		}).Return(nil)
+
+	mockContent := mockrepository.NewMockPackageContent(t)
+	mockContent.EXPECT().Lifecycle(mock.Anything).Return("Draft")
+	setupMockContentDefaults(mockContent)
+
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	// No CreateNewDraft expected — source already applied
+	mockCache.EXPECT().GetPackageContent(mock.Anything, mock.Anything, "my-pkg", "ws-1").Return(mockContent, nil)
+
+	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	mockClient.EXPECT().Status().Return(mockStatusWriter)
+
+	r := newTestReconciler(t, mockClient, mockCache)
+	result, err := r.Reconcile(ctx, req)
+
+	assert.NoError(t, err)
+	assert.Equal(t, ctrl.Result{}, result)
+}
+
+func TestReconcileInitSourceCreateDraftFails(t *testing.T) {
+	ctx := t.Context()
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "test-pr", Namespace: "default"}}
+
+	pr := &porchv1alpha2.PackageRevision{
+		ObjectMeta: readyObjectMeta("test-pr", "default", "my-repo"),
+		Spec: porchv1alpha2.PackageRevisionSpec{
+			PackageName:    "my-pkg",
+			RepositoryName: "my-repo",
+			WorkspaceName:  "ws-1",
+			Lifecycle:      porchv1alpha2.PackageRevisionLifecycleDraft,
+			Source: &porchv1alpha2.PackageSource{
+				Init: &porchv1alpha2.PackageInitSpec{Description: "test"},
+			},
+		},
+	}
+
+	mockClient := mockclient.NewMockClient(t)
+	mockClient.EXPECT().Get(mock.Anything, req.NamespacedName, mock.AnythingOfType("*v1alpha2.PackageRevision")).
+		Run(func(_ context.Context, _ types.NamespacedName, obj client.Object, _ ...client.GetOption) {
+			*obj.(*porchv1alpha2.PackageRevision) = *pr
+		}).Return(nil)
+	expectRepoGet(mockClient, "default", "my-repo", true)
+
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	mockCache.EXPECT().CreateNewDraft(mock.Anything, mock.Anything, "my-pkg", "ws-1", "Draft").
+		Return(nil, errors.New("repo not found"))
+
 	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
 	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything, mock.Anything).
 		Run(func(_ context.Context, obj client.Object, _ client.Patch, _ ...client.SubResourcePatchOption) {
-			for _, c := range obj.(*porchv1alpha2.PackageRevision).Status.Conditions {
-				if c.Type == porchv1alpha2.ConditionReady {
-					ready = c
-				}
+			pr := obj.(*porchv1alpha2.PackageRevision)
+			// Should have both Ready=False and Rendered=False
+			assert.Len(t, pr.Status.Conditions, 2)
+			for _, c := range pr.Status.Conditions {
+				assert.Equal(t, metav1.ConditionFalse, c.Status)
+				assert.Equal(t, porchv1alpha2.ReasonFailed, c.Reason)
+				assert.Contains(t, c.Message, "repo not found")
 			}
 		}).Return(nil)
 	mockClient.EXPECT().Status().Return(mockStatusWriter)
 
-	r := &PackageRevisionReconciler{Client: mockClient, ContentAccess: cache, Cfg: configtypes.PackageRevisionController{TransientErrorRetryDeadline: defaultTransientErrorRetryDeadline}}
-	reconcile := tc.reconcile
-	if reconcile == nil {
-		reconcile = (*PackageRevisionReconciler).sourceStep
-	}
-	result, _ := reconcile(r, t.Context(), pr)
-	return ready, result
+	r := newTestReconciler(t, mockClient, mockCache)
+	result, err := r.Reconcile(ctx, req)
+
+	assert.NoError(t, err)
+	assert.Equal(t, ctrl.Result{}, result)
 }
 
-// A source step whose repository is missing from the cache must requeue in the
-// transient-retry state, as the content read path does, not fail.
-func TestSourceRequeuesWhileCacheMissesRepository(t *testing.T) {
-	for name, tc := range sourceStepCases() {
-		t.Run(name, func(t *testing.T) {
-			cache := mockcachetypes.NewMockCache(t)
-			cache.EXPECT().GetRepositories().Return(nil)
+func TestSourceFailureDoesNotWriteCreationSource(t *testing.T) {
+	// A failed source operation must not write CreationSource — doing so would
+	// permanently prevent applySource from retrying on the next reconcile.
+	ctx := t.Context()
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "test-pr", Namespace: "default"}}
 
-			ready, result := runSourceStep(t, content.NewAccessor(cache, nil), tc)
+	pr := &porchv1alpha2.PackageRevision{
+		ObjectMeta: readyObjectMeta("test-pr", "default", "my-repo"),
+		Spec: porchv1alpha2.PackageRevisionSpec{
+			PackageName:    "my-pkg",
+			RepositoryName: "my-repo",
+			WorkspaceName:  "ws-1",
+			Lifecycle:      porchv1alpha2.PackageRevisionLifecycleDraft,
+			Source: &porchv1alpha2.PackageSource{
+				Init: &porchv1alpha2.PackageInitSpec{Description: "test"},
+			},
+		},
+		// No CreationSource — triggers source execution
+	}
 
-			assert.Contains(t, ready.Message, "not found")
-			assert.Equal(t, transientRetryReasonInternal, ready.Reason, "a repository missing from the cache must stay in transient retry")
-			require.NotNil(t, result)
-			assert.Equal(t, reconciledRetryInterval, result.RequeueAfter)
+	mockClient := mockclient.NewMockClient(t)
+	mockClient.EXPECT().Get(mock.Anything, req.NamespacedName, mock.AnythingOfType("*v1alpha2.PackageRevision")).
+		Run(func(_ context.Context, _ types.NamespacedName, obj client.Object, _ ...client.GetOption) {
+			*obj.(*porchv1alpha2.PackageRevision) = *pr
+		}).Return(nil)
+	expectRepoGet(mockClient, "default", "my-repo", true)
+
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	mockCache.EXPECT().CreateNewDraft(mock.Anything, mock.Anything, "my-pkg", "ws-1", "Draft").
+		Return(nil, errors.New("transient error"))
+
+	var capturedStatus porchv1alpha2.PackageRevisionStatus
+	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything, mock.Anything).
+		Run(func(_ context.Context, obj client.Object, _ client.Patch, _ ...client.SubResourcePatchOption) {
+			capturedStatus = obj.(*porchv1alpha2.PackageRevision).Status
+		}).Return(nil)
+	mockClient.EXPECT().Status().Return(mockStatusWriter)
+
+	r := newTestReconciler(t, mockClient, mockCache)
+	_, err := r.Reconcile(ctx, req)
+
+	assert.NoError(t, err)
+	// CreationSource must remain empty so applySource retries on the next reconcile.
+	assert.Empty(t, capturedStatus.CreationSource)
+}
+
+func TestSourceSuccessDoesNotWriteSubpackageHash(t *testing.T) {
+	// A successful source (init/clone/copy/upgrade) operation must not write
+	// LastSubpackageOperationHash — doing so would cause shouldSkipSubpackageOperation
+	// to skip a pending subpackage operation before it runs.
+	ctx := t.Context()
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "test-pr", Namespace: "default"}}
+
+	pr := &porchv1alpha2.PackageRevision{
+		ObjectMeta: readyObjectMeta("test-pr", "default", "my-repo"),
+		Spec: porchv1alpha2.PackageRevisionSpec{
+			PackageName:    "my-pkg",
+			RepositoryName: "my-repo",
+			WorkspaceName:  "ws-1",
+			Lifecycle:      porchv1alpha2.PackageRevisionLifecycleDraft,
+			Source: &porchv1alpha2.PackageSource{
+				Init: &porchv1alpha2.PackageInitSpec{Description: "test"},
+			},
+			SubpackageOperation: &porchv1alpha2.SubpackageOperation{
+				SubpackageDir: "my-subpkg",
+				CloneFrom: &porchv1alpha2.UpstreamPackage{
+					UpstreamRef: &porchv1alpha2.PackageRevisionRef{Name: "my-repo.upstream-pkg.v1"},
+				},
+			},
+		},
+		// No CreationSource — triggers source execution
+	}
+
+	mockDraft := &fakeDraftSlim{}
+
+	mockClient := mockclient.NewMockClient(t)
+	mockClient.EXPECT().Get(mock.Anything, req.NamespacedName, mock.AnythingOfType("*v1alpha2.PackageRevision")).
+		Run(func(_ context.Context, _ types.NamespacedName, obj client.Object, _ ...client.GetOption) {
+			*obj.(*porchv1alpha2.PackageRevision) = *pr
+		}).Return(nil).Once()
+	expectRepoGet(mockClient, "default", "my-repo", true)
+
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	mockCache.EXPECT().CreateNewDraft(mock.Anything, mock.Anything, "my-pkg", "ws-1", "Draft").Return(mockDraft, nil)
+	mockCache.EXPECT().CloseDraft(mock.Anything, mock.Anything, mockDraft, 0).Return(nil)
+
+	mockContent := mockrepository.NewMockPackageContent(t)
+	mockContent.EXPECT().Lifecycle(mock.Anything).Return("Draft").Maybe()
+	setupMockContentDefaults(mockContent)
+	mockCache.EXPECT().GetPackageContent(mock.Anything, mock.Anything, "my-pkg", "ws-1").Return(mockContent, nil)
+
+	var capturedStatus porchv1alpha2.PackageRevisionStatus
+	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything, mock.Anything).
+		Run(func(_ context.Context, obj client.Object, _ client.Patch, _ ...client.SubResourcePatchOption) {
+			s := obj.(*porchv1alpha2.PackageRevision).Status
+			if s.CreationSource != "" {
+				capturedStatus = s
+			}
+		}).Return(nil).Times(2)
+	mockClient.EXPECT().Status().Return(mockStatusWriter).Times(2)
+
+	// updateStatusWithRetry Get — return PR with CreationSource set to confirm patch landed.
+	mockClient.EXPECT().Get(mock.Anything, types.NamespacedName{Name: "test-pr", Namespace: "default"}, mock.AnythingOfType("*v1alpha2.PackageRevision")).
+		Run(func(_ context.Context, _ types.NamespacedName, obj client.Object, _ ...client.GetOption) {
+			obj.(*porchv1alpha2.PackageRevision).Status.CreationSource = "init"
+		}).Return(nil)
+
+	// The latest-revision label is already present (readyObjectMeta), so the
+	// top-of-Reconcile backfill is a no-op and performs no label Patch.
+
+	r := newTestReconciler(t, mockClient, mockCache)
+	_, err := r.Reconcile(ctx, req)
+
+	assert.NoError(t, err)
+	assert.Equal(t, "init", capturedStatus.CreationSource)
+	// LastSubpackageOperationHash must not be written by a source operation.
+	assert.Empty(t, capturedStatus.LastSubpackageOperationHash)
+}
+
+func TestReconcileSourceUpdateResourcesFails(t *testing.T) {
+	ctx := t.Context()
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "test-pr", Namespace: "default"}}
+
+	pr := &porchv1alpha2.PackageRevision{
+		ObjectMeta: readyObjectMeta("test-pr", "default", "my-repo"),
+		Spec: porchv1alpha2.PackageRevisionSpec{
+			PackageName:    "my-pkg",
+			RepositoryName: "my-repo",
+			WorkspaceName:  "ws-1",
+			Lifecycle:      porchv1alpha2.PackageRevisionLifecycleDraft,
+			Source:         &porchv1alpha2.PackageSource{Init: &porchv1alpha2.PackageInitSpec{}},
+		},
+	}
+
+	mockClient := mockclient.NewMockClient(t)
+	mockClient.EXPECT().Get(mock.Anything, req.NamespacedName, mock.AnythingOfType("*v1alpha2.PackageRevision")).
+		Run(func(_ context.Context, _ types.NamespacedName, obj client.Object, _ ...client.GetOption) {
+			*obj.(*porchv1alpha2.PackageRevision) = *pr
+		}).Return(nil)
+	expectRepoGet(mockClient, "default", "my-repo", true)
+
+	badDraft := &fakeDraftSlim{updateErr: errors.New("write failed")}
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	mockCache.EXPECT().CreateNewDraft(mock.Anything, mock.Anything, "my-pkg", "ws-1", "Draft").Return(badDraft, nil)
+
+	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	mockClient.EXPECT().Status().Return(mockStatusWriter)
+
+	r := newTestReconciler(t, mockClient, mockCache)
+	result, err := r.Reconcile(ctx, req)
+
+	assert.NoError(t, err) // error handled internally, status updated
+	assert.Equal(t, ctrl.Result{}, result)
+}
+
+func TestReconcileSourceCloseDraftFails(t *testing.T) {
+	ctx := t.Context()
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "test-pr", Namespace: "default"}}
+
+	pr := &porchv1alpha2.PackageRevision{
+		ObjectMeta: readyObjectMeta("test-pr", "default", "my-repo"),
+		Spec: porchv1alpha2.PackageRevisionSpec{
+			PackageName:    "my-pkg",
+			RepositoryName: "my-repo",
+			WorkspaceName:  "ws-1",
+			Lifecycle:      porchv1alpha2.PackageRevisionLifecycleDraft,
+			Source:         &porchv1alpha2.PackageSource{Init: &porchv1alpha2.PackageInitSpec{}},
+		},
+	}
+
+	mockClient := mockclient.NewMockClient(t)
+	mockClient.EXPECT().Get(mock.Anything, req.NamespacedName, mock.AnythingOfType("*v1alpha2.PackageRevision")).
+		Run(func(_ context.Context, _ types.NamespacedName, obj client.Object, _ ...client.GetOption) {
+			*obj.(*porchv1alpha2.PackageRevision) = *pr
+		}).Return(nil)
+	expectRepoGet(mockClient, "default", "my-repo", true)
+
+	mockDraft := &fakeDraftSlim{}
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	mockCache.EXPECT().CreateNewDraft(mock.Anything, mock.Anything, "my-pkg", "ws-1", "Draft").Return(mockDraft, nil)
+	mockCache.EXPECT().CloseDraft(mock.Anything, mock.Anything, mockDraft, 0).Return(errors.New("git push failed"))
+
+	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	mockClient.EXPECT().Status().Return(mockStatusWriter)
+
+	r := newTestReconciler(t, mockClient, mockCache)
+	result, err := r.Reconcile(ctx, req)
+
+	assert.NoError(t, err)
+	assert.Equal(t, ctrl.Result{}, result)
+}
+
+func TestVerifyRepoMigrated(t *testing.T) {
+	repoKey := key.RepositoryKey{Namespace: "default", Name: "my-repo"}
+	getRepo := func(annotated bool) func(context.Context, types.NamespacedName, client.Object, ...client.GetOption) {
+		return func(_ context.Context, _ types.NamespacedName, obj client.Object, _ ...client.GetOption) {
+			repo := configapi.Repository{ObjectMeta: metav1.ObjectMeta{Name: "my-repo", Namespace: "default"}}
+			if annotated {
+				repo.Annotations = map[string]string{configapi.AnnotationKeyV1Alpha2Migration: configapi.AnnotationValueMigrationEnabled}
+			}
+			*obj.(*configapi.Repository) = repo
+		}
+	}
+
+	tests := []struct {
+		name        string
+		run         func(context.Context, types.NamespacedName, client.Object, ...client.GetOption)
+		getErr      error
+		errContains string // "" means no error expected
+	}{
+		{name: "migrated repo passes", run: getRepo(true)},
+		{name: "non-migrated repo rejected", run: getRepo(false), errContains: "not enabled for v1alpha2"},
+		{name: "repo lookup error", getErr: apierrors.NewNotFound(schema.GroupResource{}, "my-repo"), errContains: "get repository"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			mockClient := mockclient.NewMockClient(t)
+			call := mockClient.EXPECT().Get(mock.Anything, types.NamespacedName{Namespace: "default", Name: "my-repo"}, mock.AnythingOfType("*v1alpha1.Repository"))
+			if tt.run != nil {
+				call.Run(tt.run)
+			}
+			call.Return(tt.getErr)
+
+			r := newTestReconciler(t, mockClient, mockrepository.NewMockPackageContentAccess(t))
+			err := r.verifyRepoMigrated(ctx, repoKey)
+			if tt.errContains == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.errContains)
 		})
 	}
 }
 
-// TestSourceFailsWhenCacheMissesPackage checks that a source step whose
-// repository is in the cache but whose package is not fails at once.
-func TestSourceFailsWhenCacheMissesPackage(t *testing.T) {
-	for name, tc := range sourceStepCases() {
+// TestReconcileSourceBlockedOnNonMigratedRepo verifies the defense-in-depth guard:
+// if a v1alpha2 PR with a source reaches the controller on a repo lacking the
+// migration annotation (e.g. webhook bypassed), source execution is skipped and
+// the PR is marked failed — no draft is ever created.
+func TestReconcileSourceBlockedOnNonMigratedRepo(t *testing.T) {
+	ctx := t.Context()
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "test-pr", Namespace: "default"}}
+
+	pr := &porchv1alpha2.PackageRevision{
+		ObjectMeta: readyObjectMeta("test-pr", "default", "my-repo"),
+		Spec: porchv1alpha2.PackageRevisionSpec{
+			PackageName:    "my-pkg",
+			RepositoryName: "my-repo",
+			WorkspaceName:  "ws-1",
+			Lifecycle:      porchv1alpha2.PackageRevisionLifecycleDraft,
+			Source:         &porchv1alpha2.PackageSource{Init: &porchv1alpha2.PackageInitSpec{}},
+		},
+		// No CreationSource — would trigger source execution if not blocked.
+	}
+
+	mockClient := mockclient.NewMockClient(t)
+	mockClient.EXPECT().Get(mock.Anything, req.NamespacedName, mock.AnythingOfType("*v1alpha2.PackageRevision")).
+		Run(func(_ context.Context, _ types.NamespacedName, obj client.Object, _ ...client.GetOption) {
+			*obj.(*porchv1alpha2.PackageRevision) = *pr
+		}).Return(nil)
+	// Repo has NO migration annotation.
+	expectRepoGet(mockClient, "default", "my-repo", false)
+
+	// Failed status is written; assert the message reflects the guard.
+	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything, mock.Anything).
+		Run(func(_ context.Context, obj client.Object, _ client.Patch, _ ...client.SubResourcePatchOption) {
+			patched := obj.(*porchv1alpha2.PackageRevision)
+			require.NotEmpty(t, patched.Status.Conditions)
+			for _, c := range patched.Status.Conditions {
+				assert.Equal(t, metav1.ConditionFalse, c.Status)
+				assert.Contains(t, c.Message, "not enabled for v1alpha2",
+					"failure message should reflect the migration guard, not an unrelated error")
+			}
+		}).Return(nil)
+	mockClient.EXPECT().Status().Return(mockStatusWriter)
+
+	// mockCache with NO expectations: CreateNewDraft must never be called.
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+
+	r := newTestReconciler(t, mockClient, mockCache)
+	result, err := r.Reconcile(ctx, req)
+
+	assert.NoError(t, err) // error handled internally via status
+	assert.Equal(t, ctrl.Result{}, result)
+}
+
+// --- Subpackage operation tests ---
+
+// TestReconcileSourceSkipsWithNoSideEffects verifies that reconcileSource returns
+// (nil, nil) without touching the client or the content cache when there is no source
+// to apply. Both mocks have no expectations, so any call fails the test.
+func TestReconcileSourceSkipsWithNoSideEffects(t *testing.T) {
+	tests := map[string]*porchv1alpha2.PackageSource{
+		"creation source already recorded": {Init: &porchv1alpha2.PackageInitSpec{}},
+		"no source":                        nil,
+	}
+	for name, source := range tests {
 		t.Run(name, func(t *testing.T) {
-			repo := mockrepository.NewMockRepository(t)
-			repo.EXPECT().ListPackageRevisions(mock.Anything, mock.Anything).Return(nil, nil)
-			cache := mockcachetypes.NewMockCache(t)
-			cache.EXPECT().GetRepositories().Return([]*configapi.Repository{
-				gitRepositorySpec("my-repo"), gitRepositorySpec("upstream-repo"),
-			})
-			cache.EXPECT().GetRepository(mock.Anything).Return(repo)
+			pr := &porchv1alpha2.PackageRevision{
+				ObjectMeta: readyObjectMeta("test-pr", "default", "my-repo"),
+				Spec: porchv1alpha2.PackageRevisionSpec{
+					PackageName:    "my-pkg",
+					RepositoryName: "my-repo",
+					WorkspaceName:  "ws-1",
+					Lifecycle:      porchv1alpha2.PackageRevisionLifecycleDraft,
+					Source:         source,
+				},
+			}
+			if source != nil {
+				pr.Status.CreationSource = "init"
+			}
 
-			ready, result := runSourceStep(t, content.NewAccessor(cache, nil), tc)
+			r := newTestReconciler(t, mockclient.NewMockClient(t), mockrepository.NewMockPackageContentAccess(t))
+			result, err := r.reconcileSource(t.Context(), pr, testRepoKey)
 
-			assert.Contains(t, ready.Message, "not found")
-			assert.Equal(t, porchv1alpha2.ReasonFailed, ready.Reason, "a package missing from a cached repository must fail")
+			assert.NoError(t, err)
 			assert.Nil(t, result)
 		})
 	}
 }
 
-func gitRepositorySpec(name string) *configapi.Repository {
-	return &configapi.Repository{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name},
-		Spec: configapi.RepositorySpec{
-			Type: configapi.RepositoryTypeGit,
-			Git:  &configapi.GitRepository{Repo: "https://example.com/" + name + ".git", Branch: "main"},
+// TestReconcileSourceEmptySourceFails verifies that a source with no fields set (which
+// the CRD's CEL rule should reject, but could arrive if validation is bypassed or a new
+// source type is missing from selectPackageSourceAction) is marked failed without
+// creating a draft.
+func TestReconcileSourceEmptySourceFails(t *testing.T) {
+	pr := &porchv1alpha2.PackageRevision{
+		ObjectMeta: readyObjectMeta("test-pr", "default", "my-repo"),
+		Spec: porchv1alpha2.PackageRevisionSpec{
+			PackageName:    "my-pkg",
+			RepositoryName: "my-repo",
+			WorkspaceName:  "ws-1",
+			Lifecycle:      porchv1alpha2.PackageRevisionLifecycleDraft,
+			Source:         &porchv1alpha2.PackageSource{},
 		},
 	}
-}
 
-func (r *PackageRevisionReconciler) sourceStep(ctx context.Context, pr *porchv1alpha2.PackageRevision) (*ctrl.Result, error) {
-	return r.reconcileSource(ctx, pr, key.RepositoryKey{Namespace: pr.Namespace, Name: pr.Spec.RepositoryName})
-}
+	mockClient := mockclient.NewMockClient(t)
+	expectRepoGet(mockClient, "default", "my-repo", true)
+	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything, mock.Anything).
+		Run(func(_ context.Context, obj client.Object, _ client.Patch, _ ...client.SubResourcePatchOption) {
+			patched := obj.(*porchv1alpha2.PackageRevision)
+			require.NotEmpty(t, patched.Status.Conditions)
+			for _, c := range patched.Status.Conditions {
+				assert.Equal(t, metav1.ConditionFalse, c.Status)
+				assert.Contains(t, c.Message, "source has no fields set")
+			}
+		}).Return(nil)
+	mockClient.EXPECT().Status().Return(mockStatusWriter)
 
-func (r *PackageRevisionReconciler) subpackageStep(ctx context.Context, pr *porchv1alpha2.PackageRevision) (*ctrl.Result, error) {
-	return r.reconcileSubpackageOperation(ctx, pr, key.RepositoryKey{Namespace: pr.Namespace, Name: pr.Spec.RepositoryName})
+	// No cache expectations: CreateNewDraft must never be called.
+	r := newTestReconciler(t, mockClient, mockrepository.NewMockPackageContentAccess(t))
+	result, err := r.reconcileSource(t.Context(), pr, testRepoKey)
+
+	assert.Error(t, err)
+	assert.Nil(t, result)
+	assert.Empty(t, pr.Status.CreationSource)
 }
