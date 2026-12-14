@@ -187,6 +187,11 @@ func (v *PackageRevisionValidator) validateUpdateAs(ctx context.Context, oldObj,
 			if err := v.validateRenderRacePrevention(newObj); err != nil {
 				return nil, fmt.Errorf("render race prevention failed: %w", err)
 			}
+			if oldObj.Spec.Lifecycle == v1alpha2.PackageRevisionLifecycleDraft {
+				if err := validatePackageMetadataSynced(oldObj, newObj); err != nil {
+					return nil, fmt.Errorf("render race prevention failed: %w", err)
+				}
+			}
 		}
 
 		// Block DeletionProposed while dependents exist, before the destructive step.
@@ -332,6 +337,19 @@ func (v *PackageRevisionValidator) validatePackageMetadataMutable(oldObj, newObj
 		return nil
 	}
 	return fmt.Errorf("spec.packageMetadata can only be changed while the package is a Draft, lifecycle is %s", newObj.Spec.Lifecycle)
+}
+
+// validatePackageMetadataSynced rejects leaving Draft while a spec.packageMetadata edit is not yet
+// in the Kptfile. Sync and render are Draft-only, so the edit would leave the package stuck Pending.
+// The stored status is read from oldObj; spec.packageMetadata cannot change in the same request.
+func validatePackageMetadataSynced(oldObj, newObj *v1alpha2.PackageRevision) error {
+	if newObj.Spec.PackageMetadata == nil {
+		return nil
+	}
+	if v1alpha2.PackageMetadataHash(newObj.Spec.PackageMetadata) != oldObj.Status.SyncedPackageMetadataHash {
+		return fmt.Errorf("cannot change lifecycle until the spec.packageMetadata change is written to the Kptfile")
+	}
+	return nil
 }
 
 // packageMetadataChanged reports whether two values differ, treating nil and empty as equal.

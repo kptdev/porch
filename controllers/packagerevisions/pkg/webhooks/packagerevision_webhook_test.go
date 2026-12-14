@@ -2458,3 +2458,50 @@ func TestValidateUpdateIgnoresNames(t *testing.T) {
 	_, err := validator.ValidateUpdate(context.Background(), oldPR, newPR)
 	assert.NoError(t, err)
 }
+
+// TestLeavingDraftRequiresSyncedPackageMetadata covers the check that stops a Draft from being
+// proposed while its spec.packageMetadata edit is not yet in the Kptfile.
+func TestLeavingDraftRequiresSyncedPackageMetadata(t *testing.T) {
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true}).
+		WithControllerUsername(testControllerUser)
+	meta := labelsMeta("a", "1")
+
+	tests := []struct {
+		name       string
+		oldLC      v1alpha2.PackageRevisionLifecycle
+		newLC      v1alpha2.PackageRevisionLifecycle
+		meta       *v1alpha2.PackageMetadata
+		syncedHash string
+		wantDenied bool
+	}{
+		{name: "synced edit can be proposed", oldLC: v1alpha2.PackageRevisionLifecycleDraft, newLC: v1alpha2.PackageRevisionLifecycleProposed,
+			meta: meta, syncedHash: v1alpha2.PackageMetadataHash(meta)},
+		{name: "unsynced edit cannot be proposed", oldLC: v1alpha2.PackageRevisionLifecycleDraft, newLC: v1alpha2.PackageRevisionLifecycleProposed,
+			meta: meta, syncedHash: v1alpha2.PackageMetadataHash(labelsMeta("a", "0")), wantDenied: true},
+		{name: "never-synced edit cannot be proposed", oldLC: v1alpha2.PackageRevisionLifecycleDraft, newLC: v1alpha2.PackageRevisionLifecycleProposed,
+			meta: meta, wantDenied: true},
+		{name: "unsynced edit cannot be published directly", oldLC: v1alpha2.PackageRevisionLifecycleDraft, newLC: v1alpha2.PackageRevisionLifecyclePublished,
+			meta: meta, wantDenied: true},
+		{name: "no metadata needs no sync", oldLC: v1alpha2.PackageRevisionLifecycleDraft, newLC: v1alpha2.PackageRevisionLifecycleProposed},
+		{name: "only leaving Draft is checked", oldLC: v1alpha2.PackageRevisionLifecycleProposed, newLC: v1alpha2.PackageRevisionLifecyclePublished,
+			meta: meta},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oldPR := metadataPR(tt.oldLC, tt.meta)
+			oldPR.Status.SyncedPackageMetadataHash = tt.syncedHash
+			newPR := metadataPR(tt.newLC, tt.meta)
+			newPR.Status.SyncedPackageMetadataHash = tt.syncedHash
+
+			resp := validator.handleUpdate(context.Background(), updateRequest(t, testOtherUser, oldPR, newPR))
+
+			if tt.wantDenied {
+				assert.False(t, resp.Allowed, "expected the request to be denied")
+				assert.Contains(t, resp.Result.Message, "spec.packageMetadata change is written to the Kptfile")
+			} else {
+				assert.True(t, resp.Allowed, "expected the request to be allowed: %v", resp.Result)
+			}
+		})
+	}
+}

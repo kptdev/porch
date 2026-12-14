@@ -16,9 +16,6 @@ package packagerevision
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"maps"
 
 	kptfilev1 "github.com/kptdev/kpt/api/kptfile/v1"
@@ -60,17 +57,20 @@ func (r *PackageRevisionReconciler) reconcilePackageMetadata(ctx context.Context
 	}
 
 	// Apply metadata changes and sync to draft. Returns false if Kptfile already matches spec.
-	result, err := r.applyAndWriteMetadata(ctx, repoKey, pr, resources, kf)
+	written, err := r.applyAndWriteMetadata(ctx, repoKey, pr, resources, kf)
 	if err != nil {
 		return nil, nil
 	}
-	r.recordSyncedPackageMetadata(ctx, pr, pr.Spec.PackageMetadata)
 
-	if result {
-		return r.triggerRenderIfNeeded(ctx, pr)
+	// Request the render before recording the hash. The webhook blocks leaving Draft while either
+	// the hash is unrecorded or a render is pending, so the order leaves no window to propose a
+	// package whose render can then never run.
+	var result *ctrl.Result
+	if written {
+		result, _ = r.triggerRenderIfNeeded(ctx, pr)
 	}
-
-	return nil, nil
+	r.recordSyncedPackageMetadata(ctx, pr, pr.Spec.PackageMetadata)
+	return result, nil
 }
 
 // packageMetadataSyncDue reports whether pr holds a spec.packageMetadata edit that should be
@@ -102,31 +102,13 @@ func packageMetadataSyncDue(ctx context.Context, pr *porchv1alpha2.PackageRevisi
 // packageMetadataEdited reports whether spec.packageMetadata changed since it was last synced
 // with the Kptfile.
 func packageMetadataEdited(pr *porchv1alpha2.PackageRevision) bool {
-	return packageMetadataHash(pr.Spec.PackageMetadata) != pr.Status.SyncedPackageMetadataHash
-}
-
-// packageMetadataHash returns a stable hash of pm, or "" for nil. A nil map (unmanaged) and an
-// empty map (clear) hash differently, matching applyMetadataMap.
-func packageMetadataHash(pm *porchv1alpha2.PackageMetadata) string {
-	if pm == nil {
-		return ""
-	}
-	// No omitempty, so nil marshals as null and empty as {}. Map keys are sorted.
-	b, err := json.Marshal(struct {
-		Labels      map[string]string `json:"labels"`
-		Annotations map[string]string `json:"annotations"`
-	}{pm.Labels, pm.Annotations})
-	if err != nil {
-		return ""
-	}
-	sum := sha256.Sum256(b)
-	return "sha256:" + hex.EncodeToString(sum[:])
+	return porchv1alpha2.PackageMetadataHash(pr.Spec.PackageMetadata) != pr.Status.SyncedPackageMetadataHash
 }
 
 // recordSyncedPackageMetadata records pm as synced with the Kptfile. Best-effort and not
 // atomic with the spec copy, so a failure leaves the next reconcile treating spec as an edit.
 func (r *PackageRevisionReconciler) recordSyncedPackageMetadata(ctx context.Context, pr *porchv1alpha2.PackageRevision, pm *porchv1alpha2.PackageMetadata) {
-	hash := packageMetadataHash(pm)
+	hash := porchv1alpha2.PackageMetadataHash(pm)
 	if hash == "" || hash == pr.Status.SyncedPackageMetadataHash {
 		return
 	}

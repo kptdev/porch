@@ -1,10 +1,13 @@
 package packagerevision
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/go-logr/logr"
 	"github.com/kptdev/porch/config/loader"
 	configtypes "github.com/kptdev/porch/config/types"
 	"github.com/kptdev/porch/controllers/functionconfigs"
@@ -27,6 +30,9 @@ func newPrReconciler(t *testing.T) *PackageRevisionReconciler {
 		GCfg: gcfg,
 
 		FunctionConfigStore: functionconfigs.NewFunctionConfigStore(""),
+		resolveIdentity: func(context.Context) (string, error) {
+			return "system:serviceaccount:porch-system:porch-controllers", nil
+		},
 	}
 }
 
@@ -81,15 +87,29 @@ func TestInit_RendererEnabledWithPodEvaluator(t *testing.T) {
 	assert.NotNil(t, r.Renderer, "Renderer should be set when POD_EVALUATOR_ADDRESS is provided")
 }
 
-func TestResolveControllerUsername(t *testing.T) {
+func TestControllerUsername(t *testing.T) {
+	r := newPrReconciler(t)
+
+	// The identity reported by the API server is used as is.
+	r.resolveIdentity = func(context.Context) (string, error) { return "system:serviceaccount:custom:renamed", nil }
+	assert.Equal(t, "system:serviceaccount:custom:renamed", r.controllerUsername(logr.Discard()))
+
+	// A failed lookup falls back to the default service account.
+	r.resolveIdentity = func(context.Context) (string, error) { return "", errors.New("forbidden") }
+	assert.Equal(t, fallbackControllerUsername(serviceAccountNamespaceFile), r.controllerUsername(logr.Discard()))
+
+	// An empty username is treated as a failed lookup.
+	r.resolveIdentity = func(context.Context) (string, error) { return "", nil }
+	assert.Equal(t, fallbackControllerUsername(serviceAccountNamespaceFile), r.controllerUsername(logr.Discard()))
+}
+
+func TestFallbackControllerUsername(t *testing.T) {
 	nsFile := filepath.Join(t.TempDir(), "namespace")
 	require.NoError(t, os.WriteFile(nsFile, []byte("my-porch\n"), 0o600))
 
-	// An explicit value always wins.
-	assert.Equal(t, "system:serviceaccount:a:b", resolveControllerUsername("system:serviceaccount:a:b", nsFile))
-	// Otherwise it is built from the pod's namespace.
-	assert.Equal(t, "system:serviceaccount:my-porch:porch-controllers", resolveControllerUsername("", nsFile))
+	// Built from the pod's namespace.
+	assert.Equal(t, "system:serviceaccount:my-porch:porch-controllers", fallbackControllerUsername(nsFile))
 	// With no namespace file it falls back to porch-system.
 	assert.Equal(t, "system:serviceaccount:porch-system:porch-controllers",
-		resolveControllerUsername("", filepath.Join(t.TempDir(), "missing")))
+		fallbackControllerUsername(filepath.Join(t.TempDir(), "missing")))
 }

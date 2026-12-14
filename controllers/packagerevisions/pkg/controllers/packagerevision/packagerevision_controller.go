@@ -77,6 +77,9 @@ type PackageRevisionReconciler struct {
 
 	renderLimiter chan struct{} // bounds concurrent fn-runner calls
 	apiReader     client.Reader // bypasses informer cache for direct etcd reads
+
+	// resolveIdentity returns the controllers' own username; set in Init, overridable in tests.
+	resolveIdentity func(context.Context) (string, error)
 }
 
 func (r *PackageRevisionReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {

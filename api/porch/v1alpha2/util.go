@@ -15,6 +15,9 @@
 package v1alpha2
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"maps"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -70,6 +73,24 @@ func PackageMetadataEqual(a, b *PackageMetadata) bool {
 		return false
 	}
 	return maps.Equal(a.Labels, b.Labels) && maps.Equal(a.Annotations, b.Annotations)
+}
+
+// PackageMetadataHash returns a stable hash of pm, or "" for nil. A nil map (unmanaged) and an
+// empty map (clear) hash differently, matching applyMetadataMap.
+func PackageMetadataHash(pm *PackageMetadata) string {
+	if pm == nil {
+		return ""
+	}
+	// No omitempty, so nil marshals as null and empty as {}. Map keys are sorted.
+	b, err := json.Marshal(struct {
+		Labels      map[string]string `json:"labels"`
+		Annotations map[string]string `json:"annotations"`
+	}{pm.Labels, pm.Annotations})
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
 // TimesEqual returns true if two metav1.Time pointers have equal values.
