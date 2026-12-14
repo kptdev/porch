@@ -62,6 +62,9 @@ func (r *PackageRevisionReconciler) reconcilePackageMetadata(ctx context.Context
 		return nil, nil
 	}
 
+	// The render-request patch below refreshes pr from the server, which can carry a newer edit.
+	synced := pr.Spec.PackageMetadata.DeepCopy()
+
 	// Request the render before recording the hash. The webhook blocks leaving Draft while either
 	// the hash is unrecorded or a render is pending, so the order leaves no window to propose a
 	// package whose render can then never run.
@@ -69,7 +72,10 @@ func (r *PackageRevisionReconciler) reconcilePackageMetadata(ctx context.Context
 	if written {
 		result, _ = r.triggerRenderIfNeeded(ctx, pr)
 	}
-	r.recordSyncedPackageMetadata(ctx, pr, pr.Spec.PackageMetadata)
+	// Status-only changes don't trigger a reconcile, and the webhook needs this hash to allow a propose.
+	if !r.recordSyncedPackageMetadata(ctx, pr, synced) && result == nil {
+		return &ctrl.Result{RequeueAfter: reconciledRetryInterval}, nil
+	}
 	return result, nil
 }
 
@@ -105,12 +111,13 @@ func packageMetadataEdited(pr *porchv1alpha2.PackageRevision) bool {
 	return porchv1alpha2.PackageMetadataHash(pr.Spec.PackageMetadata) != pr.Status.SyncedPackageMetadataHash
 }
 
-// recordSyncedPackageMetadata records pm as synced with the Kptfile. Best-effort and not
-// atomic with the spec copy, so a failure leaves the next reconcile treating spec as an edit.
-func (r *PackageRevisionReconciler) recordSyncedPackageMetadata(ctx context.Context, pr *porchv1alpha2.PackageRevision, pm *porchv1alpha2.PackageMetadata) {
+// recordSyncedPackageMetadata records pm as synced with the Kptfile and reports whether the
+// recorded hash is now current. Not atomic with the spec copy, so a failure leaves the next
+// reconcile treating spec as an edit.
+func (r *PackageRevisionReconciler) recordSyncedPackageMetadata(ctx context.Context, pr *porchv1alpha2.PackageRevision, pm *porchv1alpha2.PackageMetadata) bool {
 	hash := porchv1alpha2.PackageMetadataHash(pm)
 	if hash == "" || hash == pr.Status.SyncedPackageMetadataHash {
-		return
+		return true
 	}
 	obj := &porchv1alpha2.PackageRevision{
 		TypeMeta:   metav1.TypeMeta{Kind: "PackageRevision", APIVersion: porchv1alpha2.SchemeGroupVersion.Identifier()},
@@ -119,9 +126,10 @@ func (r *PackageRevisionReconciler) recordSyncedPackageMetadata(ctx context.Cont
 	}
 	if err := r.Status().Patch(ctx, obj, client.Apply, client.FieldOwner(fieldManagerPRControllerMetadataSync), client.ForceOwnership); err != nil {
 		log.FromContext(ctx).Error(err, "failed to record synced packageMetadata")
-		return
+		return false
 	}
 	pr.Status.SyncedPackageMetadataHash = hash
+	return true
 }
 
 // readAndParseKptfile reads all package resources and parses the Kptfile.

@@ -188,7 +188,7 @@ func (v *PackageRevisionValidator) validateUpdateAs(ctx context.Context, oldObj,
 				return nil, fmt.Errorf("render race prevention failed: %w", err)
 			}
 			if oldObj.Spec.Lifecycle == v1alpha2.PackageRevisionLifecycleDraft {
-				if err := validatePackageMetadataSynced(oldObj, newObj); err != nil {
+				if err := validatePackageMetadataSynced(oldObj); err != nil {
 					return nil, fmt.Errorf("render race prevention failed: %w", err)
 				}
 			}
@@ -341,12 +341,13 @@ func (v *PackageRevisionValidator) validatePackageMetadataMutable(oldObj, newObj
 
 // validatePackageMetadataSynced rejects leaving Draft while a spec.packageMetadata edit is not yet
 // in the Kptfile. Sync and render are Draft-only, so the edit would leave the package stuck Pending.
-// The stored status is read from oldObj; spec.packageMetadata cannot change in the same request.
-func validatePackageMetadataSynced(oldObj, newObj *v1alpha2.PackageRevision) error {
-	if newObj.Spec.PackageMetadata == nil {
+// It checks the stored object: the metadata cannot change in the same request, and a typed client
+// drops an empty map (omitempty), which would otherwise never match the recorded hash.
+func validatePackageMetadataSynced(oldObj *v1alpha2.PackageRevision) error {
+	if oldObj.Spec.PackageMetadata == nil {
 		return nil
 	}
-	if v1alpha2.PackageMetadataHash(newObj.Spec.PackageMetadata) != oldObj.Status.SyncedPackageMetadataHash {
+	if v1alpha2.PackageMetadataHash(oldObj.Spec.PackageMetadata) != oldObj.Status.SyncedPackageMetadataHash {
 		return fmt.Errorf("cannot change lifecycle until the spec.packageMetadata change is written to the Kptfile")
 	}
 	return nil

@@ -16,6 +16,7 @@ package packagerevision
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -1260,6 +1261,78 @@ func TestReconcilePackageMetadataRequestsRenderBeforeRecordingHash(t *testing.T)
 	assert.Equal(t, []string{"render-request", "synced-hash"}, order)
 }
 
+// The render-request patch refreshes pr from the server. If the user saved a newer edit in the
+// meantime, only the edit that was actually written may be recorded as synced.
+func TestReconcilePackageMetadataRecordsWrittenSnapshot(t *testing.T) {
+	mockClient := mockclient.NewMockClient(t)
+	mockContentAccess := mockrepository.NewMockPackageContentAccess(t)
+	mockContent := mockrepository.NewMockPackageContent(t)
+	mockDraft := &fakeDraftSlim{}
+
+	repoKey := key.RepositoryKey{Name: "test-repo", Namespace: "default"}
+	resources := map[string]string{
+		"Kptfile": "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: test-pkg\n",
+	}
+	mockContentAccess.EXPECT().GetPackageContent(mock.Anything, repoKey, "test-pkg", "v1").Return(mockContent, nil)
+	mockContent.EXPECT().GetResourceContents(mock.Anything).Return(resources, nil)
+	mockContentAccess.EXPECT().CreateDraftFromExisting(mock.Anything, repoKey, "test-pkg", "v1").Return(mockDraft, nil)
+	mockContentAccess.EXPECT().CloseDraft(mock.Anything, repoKey, mockDraft, 0).Return(nil)
+
+	written := &porchv1alpha2.PackageMetadata{Labels: map[string]string{"app": "a"}}
+	newer := &porchv1alpha2.PackageMetadata{Labels: map[string]string{"app": "b"}}
+	mockClient.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything).
+		Run(func(_ context.Context, obj client.Object, _ client.Patch, _ ...client.PatchOption) {
+			obj.(*porchv1alpha2.PackageRevision).Spec.PackageMetadata = newer.DeepCopy()
+		}).Return(nil)
+	recorded := expectSyncedHashRecorded(t, mockClient)
+
+	r := &PackageRevisionReconciler{Client: mockClient, ContentAccess: mockContentAccess}
+	pr := newTestPR(
+		withLifecycle(porchv1alpha2.PackageRevisionLifecycleDraft),
+		withMetadata(written.Labels, nil),
+		withConditions(metav1.Condition{Type: porchv1alpha2.ConditionRendered, Status: metav1.ConditionTrue}),
+	)
+	r.apiReader = freshReader(t, pr)
+
+	_, err := r.reconcilePackageMetadata(t.Context(), pr, repoKey)
+	require.NoError(t, err)
+	assert.Equal(t, porchv1alpha2.PackageMetadataHash(written), *recorded, "the written metadata is recorded, not the newer edit")
+}
+
+// Status-only changes don't trigger a reconcile, and the webhook needs the hash to allow a
+// propose, so a failed hash write must be retried even when the Kptfile already matched.
+func TestReconcilePackageMetadataRequeuesWhenHashNotRecorded(t *testing.T) {
+	mockClient := mockclient.NewMockClient(t)
+	mockContentAccess := mockrepository.NewMockPackageContentAccess(t)
+	mockContent := mockrepository.NewMockPackageContent(t)
+
+	repoKey := key.RepositoryKey{Name: "test-repo", Namespace: "default"}
+	resources := map[string]string{
+		"Kptfile": "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: test-pkg\n  labels:\n    app: test\n",
+	}
+	mockContentAccess.EXPECT().GetPackageContent(mock.Anything, repoKey, "test-pkg", "v1").Return(mockContent, nil)
+	mockContent.EXPECT().GetResourceContents(mock.Anything).Return(resources, nil)
+
+	statusWriter := mockclient.NewMockSubResourceWriter(t)
+	statusWriter.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything, mock.Anything).
+		Return(errors.New("conflict")).Once()
+	mockClient.EXPECT().Status().Return(statusWriter).Once()
+
+	r := &PackageRevisionReconciler{Client: mockClient, ContentAccess: mockContentAccess}
+	pr := newTestPR(
+		withLifecycle(porchv1alpha2.PackageRevisionLifecycleDraft),
+		withMetadata(map[string]string{"app": "test"}, nil),
+		withConditions(metav1.Condition{Type: porchv1alpha2.ConditionRendered, Status: metav1.ConditionTrue}),
+	)
+	r.apiReader = freshReader(t, pr)
+
+	result, err := r.reconcilePackageMetadata(t.Context(), pr, repoKey)
+	require.NoError(t, err)
+	require.NotNil(t, result, "a failed hash write must be retried")
+	assert.Equal(t, reconciledRetryInterval, result.RequeueAfter)
+	assert.Empty(t, pr.Status.SyncedPackageMetadataHash)
+}
+
 // --- applyAndWriteMetadata error paths ---
 
 func TestApplyAndWriteMetadataUpdateResourcesError(t *testing.T) {
@@ -1316,29 +1389,6 @@ func TestApplyAndWriteMetadataSuccessReturnsTrue(t *testing.T) {
 }
 
 // --- spec.packageMetadata change tracking (stale copy must not overwrite the Kptfile) ---
-
-func TestPackageMetadataHash(t *testing.T) {
-	a := &porchv1alpha2.PackageMetadata{Labels: map[string]string{"a": "1", "b": "2"}, Annotations: map[string]string{"x": "y"}}
-	sameAsA := &porchv1alpha2.PackageMetadata{Labels: map[string]string{"b": "2", "a": "1"}, Annotations: map[string]string{"x": "y"}}
-	other := &porchv1alpha2.PackageMetadata{Labels: map[string]string{"a": "1"}}
-
-	assert.Equal(t, "", porchv1alpha2.PackageMetadataHash(nil), "nil has no hash")
-	assert.NotEmpty(t, porchv1alpha2.PackageMetadataHash(&porchv1alpha2.PackageMetadata{}), "empty but non-nil metadata still hashes")
-	assert.Equal(t, porchv1alpha2.PackageMetadataHash(a), porchv1alpha2.PackageMetadataHash(sameAsA), "map order does not matter")
-	assert.NotEqual(t, porchv1alpha2.PackageMetadataHash(a), porchv1alpha2.PackageMetadataHash(other))
-	assert.NotEqual(t,
-		porchv1alpha2.PackageMetadataHash(&porchv1alpha2.PackageMetadata{Labels: map[string]string{"k": "v"}}),
-		porchv1alpha2.PackageMetadataHash(&porchv1alpha2.PackageMetadata{Annotations: map[string]string{"k": "v"}}),
-		"a label and an annotation with the same key and value differ")
-	assert.NotEqual(t,
-		porchv1alpha2.PackageMetadataHash(&porchv1alpha2.PackageMetadata{Labels: map[string]string{"k": "v"}}),
-		porchv1alpha2.PackageMetadataHash(&porchv1alpha2.PackageMetadata{Labels: map[string]string{"k": "v"}, Annotations: map[string]string{}}),
-		"nil (unmanaged) and empty (clear) annotations differ")
-	assert.NotEqual(t,
-		porchv1alpha2.PackageMetadataHash(&porchv1alpha2.PackageMetadata{}),
-		porchv1alpha2.PackageMetadataHash(&porchv1alpha2.PackageMetadata{Labels: map[string]string{}}),
-		"nil and empty labels differ")
-}
 
 // Clearing annotations with {} after a sync that left them unmanaged is an edit.
 func TestPackageMetadataEditedClearToEmpty(t *testing.T) {

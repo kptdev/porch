@@ -2417,6 +2417,7 @@ func TestValidateCreateNestedPackageNameLength(t *testing.T) {
 		{name: "user-created 40/40 nested", pkg: nested, source: &v1alpha2.PackageSource{Init: &v1alpha2.PackageInitSpec{}}},
 		{name: "repo-discovered 40/40 nested", pkg: nested, wantAllowed: true},
 		{name: "repo-discovered basename over 63", pkg: tooLongBase},
+		{name: "repo-discovered path over 63", pkg: strings.Repeat("d", 64) + "/pkg"},
 		{name: "repo-discovered empty basename", pkg: "parent/"},
 	}
 
@@ -2504,4 +2505,27 @@ func TestLeavingDraftRequiresSyncedPackageMetadata(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A typed client (porchctl rpkg propose) drops an empty labels map because of omitempty. The
+// stored object still has it, and that is what was synced, so the propose must be allowed.
+func TestLeavingDraftAllowsTypedUpdateOfSyncedEmptyMap(t *testing.T) {
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), configtypes.LifecycleOptions{}).
+		WithControllerUsername(testControllerUser)
+
+	stored := metadataPR(v1alpha2.PackageRevisionLifecycleDraft, &v1alpha2.PackageMetadata{})
+	stored.Status.SyncedPackageMetadataHash = v1alpha2.PackageMetadataHash(&v1alpha2.PackageMetadata{Labels: map[string]string{}})
+	typed := metadataPR(v1alpha2.PackageRevisionLifecycleProposed, &v1alpha2.PackageMetadata{Labels: map[string]string{}})
+	typed.Status.SyncedPackageMetadataHash = stored.Status.SyncedPackageMetadataHash
+
+	req := updateRequest(t, testOtherUser, stored, typed)
+	// json.Marshal drops the empty map too, so put it back into the stored object only.
+	oldRaw := strings.Replace(string(req.OldObject.Raw), `"packageMetadata":{}`, `"packageMetadata":{"labels":{}}`, 1)
+	require.Contains(t, oldRaw, `"labels":{}`)
+	req.OldObject.Raw = []byte(oldRaw)
+	require.NotContains(t, string(req.Object.Raw), `"labels"`, "the typed update must not carry the empty map")
+
+	resp := validator.handleUpdate(context.Background(), req)
+
+	assert.True(t, resp.Allowed, "expected the request to be allowed: %v", resp.Result)
 }

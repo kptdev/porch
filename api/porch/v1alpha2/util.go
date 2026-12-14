@@ -82,13 +82,11 @@ func PackageMetadataHash(pm *PackageMetadata) string {
 		return ""
 	}
 	// No omitempty, so nil marshals as null and empty as {}. Map keys are sorted.
-	b, err := json.Marshal(struct {
+	// Marshalling string maps cannot fail, so the error is not checked.
+	b, _ := json.Marshal(struct {
 		Labels      map[string]string `json:"labels"`
 		Annotations map[string]string `json:"annotations"`
 	}{pm.Labels, pm.Annotations})
-	if err != nil {
-		return ""
-	}
 	sum := sha256.Sum256(b)
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
