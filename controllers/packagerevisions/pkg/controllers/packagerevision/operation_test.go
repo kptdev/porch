@@ -439,8 +439,8 @@ func TestFinalizeDraftMarkerNotConfirmed(t *testing.T) {
 
 			last := h.readyPatches[len(h.readyPatches)-1]
 			assert.Equal(t, tc.wantReason, readyOf(last).Reason)
-			assert.Empty(t, h.renderPatches, "render is not marked until the marker is confirmed")
 			if tc.wantRequeue {
+				assert.Empty(t, h.renderPatches, "render is not marked until the marker is confirmed")
 				require.NoError(t, err)
 				assert.Equal(t, &ctrl.Result{RequeueAfter: reconciledRetryInterval}, result)
 				assert.Equal(t, "init", last.CreationSource, "the retry keeps re-asserting the marker")
@@ -448,6 +448,13 @@ func TestFinalizeDraftMarkerNotConfirmed(t *testing.T) {
 			} else {
 				assert.Nil(t, result)
 				assert.ErrorContains(t, err, tc.wantErrorMsg)
+				// A terminal failure marks Rendered=False, written by the render field manager.
+				require.Len(t, h.renderPatches, 1)
+				require.Len(t, h.renderPatches[0].Conditions, 1)
+				rendered := h.renderPatches[0].Conditions[0]
+				assert.Equal(t, porchv1alpha2.ConditionRendered, rendered.Type)
+				assert.Equal(t, metav1.ConditionFalse, rendered.Status)
+				assert.Equal(t, porchv1alpha2.ReasonFailed, rendered.Reason)
 			}
 		})
 	}

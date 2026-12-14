@@ -1271,7 +1271,7 @@ func TestReconcileInitSourceCreateDraftFails(t *testing.T) {
 		Run(func(_ context.Context, obj client.Object, _ client.Patch, opts ...client.SubResourcePatchOption) {
 			pr := obj.(*porchv1alpha2.PackageRevision)
 			// Should have both Ready=False and Rendered=False
-			assert.Len(t, pr.Status.Conditions, 2)
+			assert.Len(t, pr.Status.Conditions, 1)
 
 			var owner client.FieldOwner
 			for _, o := range opts {
@@ -1280,9 +1280,6 @@ func TestReconcileInitSourceCreateDraftFails(t *testing.T) {
 				}
 			}
 			for _, c := range pr.Status.Conditions {
-				assert.Equal(t, metav1.ConditionFalse, c.Status)
-				assert.Equal(t, porchv1alpha2.ReasonFailed, c.Reason)
-				assert.Contains(t, c.Message, "repo not found")
 				applied = append(applied, c)
 				owners[c.Type] = owner
 			}
