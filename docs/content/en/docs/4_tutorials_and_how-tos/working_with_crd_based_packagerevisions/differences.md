@@ -93,6 +93,8 @@ The `spec.lifecycle` field is the same in both architectures (Draft, Proposed, P
 - **Aggregated API**: The API Server processes the transition synchronously in the request handler.
 - **CRD-based**: The PR Controller processes it asynchronously during reconciliation.
 
+The **aggregated API** accepts a create with `lifecycle: Proposed`, because the package is built within the request. The **CRD-based architecture** only builds and renders Drafts, so a create must use `lifecycle: Draft`. Propose the package once it is `Ready`.
+
 ## Content Access (PRR)
 
 `PackageRevisionResources` **remains an aggregated API** served by the Porch API Server — it is the **only component that does not become a native CRD** in the v1alpha2 architecture. You read and write package content the same way regardless of which architecture manages the PackageRevision, including filtered GET (`?file=<path>`) and partial UPDATE (`?partial=true`). See [Reading Selected Package Files]({{% relref "/docs/4_tutorials_and_how-tos/working_with_package_revisions/inspecting-packages.md#reading-selected-package-files" %}}) and [Partial Package Content Updates]({{% relref "/docs/4_tutorials_and_how-tos/working_with_package_revisions/inspecting-packages.md#partial-package-content-updates" %}}).
