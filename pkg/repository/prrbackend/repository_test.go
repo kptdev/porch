@@ -709,6 +709,21 @@ func TestPRRRepository_List_SkipsStoreForPublishedOnlyFilter(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// Fresh must reach git: revision numbering relies on it to see revisions published elsewhere.
+func TestPRRRepository_List_ForwardsFreshToGit(t *testing.T) {
+	ext := mockrepo.NewMockRepository(t)
+	r := newSkipPushRepository(ext, nil)
+
+	ext.EXPECT().ListPackageRevisions(mock.Anything,
+		mock.MatchedBy(func(f repository.ListPackageRevisionFilter) bool { return f.Fresh })).Return(nil, nil)
+
+	_, err := r.ListPackageRevisions(context.Background(), repository.ListPackageRevisionFilter{
+		Lifecycles: []porchapi.PackageRevisionLifecycle{porchapi.PackageRevisionLifecyclePublished},
+		Fresh:      true,
+	})
+	require.NoError(t, err)
+}
+
 func TestPRRRepository_List_StoreErrorFails(t *testing.T) {
 	ext := mockrepo.NewMockRepository(t)
 	store := mockprrstore.NewMockPRRStore(t)

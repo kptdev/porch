@@ -27,6 +27,7 @@ import (
 	"github.com/kptdev/kpt/pkg/fn"
 	"github.com/kptdev/porch/api/porch/key"
 	api "github.com/kptdev/porch/api/porch/v1alpha1"
+	"github.com/kptdev/porch/config/types/datasize"
 	"github.com/kptdev/porch/pkg/repository"
 	pctx "github.com/kptdev/porch/pkg/util/context"
 	pkgerrors "github.com/pkg/errors"
@@ -51,11 +52,11 @@ const (
 	RenderedConditionType       = api.RenderedConditionType
 	RenderFinishedConditionType = api.RenderFinishedConditionType
 
-	maxRenderRetry                    = 5
-	defaultWorkQueueSize              = 100
-	defaultWorkerNum                  = 25
-	defaultLargePackageBytes    int64 = 50 * 1024 * 1024
-	defaultMaxConcurrentRenders       = 1
+	maxRenderRetry              = 5
+	defaultWorkQueueSize        = 100
+	defaultWorkerNum            = 25
+	defaultLargePackageBytes    = 50 * datasize.MiB
+	defaultMaxConcurrentRenders = 1
 )
 
 type RenderExecutionRequest struct {
@@ -64,9 +65,9 @@ type RenderExecutionRequest struct {
 	ctx             context.Context
 	cancel          context.CancelCauseFunc
 	retryNum        int
-	scheduledTime   time.Time // when the render was scheduled
-	renderStartTime time.Time // when the render actually started processing
-	sizeBytes       int64     // package resources size; used to detect large renders
+	scheduledTime   time.Time         // when the render was scheduled
+	renderStartTime time.Time         // when the render actually started processing
+	sizeBytes       datasize.DataSize // package resources size; used to detect large renders
 	workerID        int
 }
 
@@ -77,7 +78,7 @@ type RenderScheduler struct {
 	ongoing   map[key.PackageRevisionKey]RenderExecutionRequest
 	mu        sync.Mutex
 
-	largePackageBytes         int64
+	largePackageBytes         datasize.DataSize
 	largeWaitlist             []RenderExecutionRequest
 	largeRendersOngoing       int
 	maxConcurrentLargeRenders int
@@ -99,7 +100,7 @@ var _ manager.LeaderElectionRunnable = (*RenderScheduler)(nil)
 type RenderSchedulerOptions struct {
 	WorkQueueSize             int
 	WorkerNum                 int
-	LargePackageThreshold     int64
+	LargePackageThreshold     datasize.DataSize
 	MaxConcurrentLargeRenders int
 	RenderTmpDir              string
 }

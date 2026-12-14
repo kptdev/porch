@@ -137,6 +137,9 @@ type ListPackageRevisionFilter struct {
 	KptfileLabels map[string]string
 
 	Label labels.Selector
+
+	// Fresh syncs a locally-reading repository with the remote before listing.
+	Fresh bool
 }
 
 // Matches returns true if the provided PackageRevision satisfies the conditions in the filter.

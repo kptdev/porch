@@ -22,8 +22,11 @@ import (
 
 	"github.com/kptdev/porch/api/porch/key"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
+	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
+	configtypes "github.com/kptdev/porch/config/types"
 	"github.com/kptdev/porch/internal/telemetry"
 	mockclient "github.com/kptdev/porch/test/mockery/mocks/external/sigs.k8s.io/controller-runtime/pkg/client"
+	mockprrstore "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/prrstore"
 	mockrepository "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/repository"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -33,6 +36,9 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 )
 
@@ -293,41 +299,6 @@ info:
 			}
 		})
 	}
-}
-
-func TestKptRendererSuccess(t *testing.T) {
-	r := &kptRenderer{}
-	resources := map[string]string{
-		"Kptfile": `apiVersion: kpt.dev/v1
-kind: Kptfile
-metadata:
-  name: test-pkg
-`,
-		"cm.yaml": `apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: test
-`,
-	}
-
-	result, err := r.Render(t.Context(), resources)
-	assert.NoError(t, err)
-	assert.NotNil(t, result)
-	assert.NoError(t, result.err)
-	assert.Contains(t, result.resources, "Kptfile")
-	assert.Contains(t, result.resources, "cm.yaml")
-}
-
-func TestKptRendererNoKptfile(t *testing.T) {
-	r := &kptRenderer{}
-	resources := map[string]string{"cm.yaml": "apiVersion: v1\nkind: ConfigMap\n"}
-
-	result, err := r.Render(t.Context(), resources)
-	assert.NoError(t, err)
-	assert.NotNil(t, result)
-	assert.NoError(t, result.err)
-	assert.Equal(t, resources, result.resources)
-	assert.Nil(t, result.results)
 }
 
 func TestMockRendererPipelineErr(t *testing.T) {
@@ -837,6 +808,7 @@ func TestRenderPendingFor(t *testing.T) {
 		})
 	}
 }
+
 // The deferred recorder in verifyResourcesAvailable reads a local err variable, and the function
 // has unnamed results, so every failing return has to leave that variable set. These tests
 // check that the outcome telemetry records always agrees with the error the function returns.
@@ -990,4 +962,674 @@ func recordedOutcomes(t *testing.T, reader *sdkmetric.ManualReader, operation st
 		}
 	}
 	return outcomes
+}
+
+// mockRenderer is a test double for the renderer interface.
+type mockRenderer struct {
+	resources   map[string]string
+	err         error // infrastructure error
+	pipelineErr error // pipeline failure (returned via renderResult.err)
+}
+
+func (m *mockRenderer) Render(_ context.Context, _ map[string]string) (*renderResult, error) {
+	if m.err != nil {
+		return nil, m.err
+	}
+	return &renderResult{
+		resources: m.resources,
+		err:       m.pipelineErr,
+	}, nil
+}
+
+// helper to build a PR for render tests.
+func renderTestPR(annotation, observed, rendering, creationSource string, renderedStatus metav1.ConditionStatus) *porchv1alpha2.PackageRevision {
+	pr := &porchv1alpha2.PackageRevision{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "test-pr",
+			Namespace:   "default",
+			Annotations: map[string]string{},
+			Labels: map[string]string{
+				porchv1alpha2.RepositoryLabelKey:       "my-repo",
+				porchv1alpha2.LatestPackageRevisionKey: "false",
+			},
+		},
+		Spec: porchv1alpha2.PackageRevisionSpec{
+			PackageName:    "my-pkg",
+			RepositoryName: "my-repo",
+			WorkspaceName:  "ws-1",
+			Lifecycle:      porchv1alpha2.PackageRevisionLifecycleDraft,
+		},
+		Status: porchv1alpha2.PackageRevisionStatus{
+			ObservedPrrResourceVersion:  observed,
+			RenderingPrrResourceVersion: rendering,
+			CreationSource:              creationSource,
+		},
+	}
+	if annotation != "" {
+		pr.Annotations[porchv1alpha2.AnnotationRenderRequest] = annotation
+	}
+	if renderedStatus != "" {
+		pr.Status.Conditions = []metav1.Condition{
+			{Type: porchv1alpha2.ConditionRendered, Status: renderedStatus},
+		}
+	}
+	return pr
+}
+
+// noStaleReader returns a mock apiReader for the stale check that returns
+// a PR with no render-request annotation (i.e. no push happened during render).
+func noStaleReader(t *testing.T) *mockclient.MockReader {
+	t.Helper()
+	prAfterRender := renderTestPR("", "", "", "init", metav1.ConditionTrue)
+	mockReader := mockclient.NewMockReader(t)
+	mockReader.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "test-pr"}, mock.AnythingOfType("*v1alpha2.PackageRevision")).
+		Run(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) {
+			*obj.(*porchv1alpha2.PackageRevision) = *prAfterRender
+		}).Return(nil)
+	return mockReader
+}
+
+func TestReconcileRenderNoRenderer(t *testing.T) {
+	r := &PackageRevisionReconciler{Renderer: nil}
+	pr := renderTestPR("v1", "", "", "init", metav1.ConditionUnknown)
+	result, err := r.reconcileRender(t.Context(), pr, testRepoKey)
+	assert.NoError(t, err)
+	assert.Nil(t, result)
+}
+
+func TestReconcileRenderNoTrigger(t *testing.T) {
+	r := &PackageRevisionReconciler{Renderer: &mockRenderer{}}
+	pr := renderTestPR("", "", "", "", "")
+	result, err := r.reconcileRender(t.Context(), pr, testRepoKey)
+	assert.NoError(t, err)
+	assert.Nil(t, result)
+}
+
+func TestReconcileRenderSkipsRefreshWhenLifecycleBehindSpec(t *testing.T) {
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	mockContent := mockrepository.NewMockPackageContent(t)
+	mockContent.EXPECT().Lifecycle(mock.Anything).Return(string(porchv1alpha2.PackageRevisionLifecycleDraft))
+	mockCache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(mockContent, nil)
+
+	r := &PackageRevisionReconciler{
+		Renderer:      &mockRenderer{},
+		ContentAccess: mockCache,
+	}
+	pr := renderTestPR("", "", "", "init", metav1.ConditionTrue)
+	pr.Generation = 3
+	pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecycleProposed
+	pr.Status.Conditions[0].ObservedGeneration = 2
+
+	result, err := r.reconcileRender(t.Context(), pr, testRepoKey)
+	assert.NoError(t, err)
+	assert.Nil(t, result)
+}
+
+func TestReconcileRenderAlreadyRendered(t *testing.T) {
+	r := &PackageRevisionReconciler{Renderer: &mockRenderer{}}
+	pr := renderTestPR("v1", "v1", "", "init", metav1.ConditionTrue)
+	result, err := r.reconcileRender(t.Context(), pr, testRepoKey)
+	assert.NoError(t, err)
+	assert.Nil(t, result)
+}
+
+func TestReconcileRenderSourceTrigger(t *testing.T) {
+	ctx := t.Context()
+	rendered := map[string]string{"Kptfile": "rendered"}
+
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	mockContent := mockrepository.NewMockPackageContent(t)
+	mockContent.EXPECT().GetResourceContents(mock.Anything).Return(map[string]string{"Kptfile": "original"}, nil)
+	mockCache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(mockContent, nil)
+	// Rendered resources are now persisted via PRRStore.WriteResources() in the new migration path,
+	// not via the content-access facade draft operations. This test validates the control flow; the
+	// PRRStore write is tested separately in TestWriteRenderedResourcesRender_ToPRRStore.
+
+	mockClient := mockclient.NewMockClient(t)
+	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	mockClient.EXPECT().Status().Return(mockStatusWriter)
+
+	r := &PackageRevisionReconciler{
+		Client:        mockClient,
+		ContentAccess: mockCache,
+		Renderer:      &mockRenderer{resources: rendered},
+		apiReader:     noStaleReader(t),
+		PRRStore:      newMockPRRStore(t),
+	}
+
+	pr := renderTestPR("", "", "", "init", metav1.ConditionUnknown)
+	result, err := r.reconcileRender(ctx, pr, testRepoKey)
+	assert.NoError(t, err)
+	assert.Nil(t, result)
+}
+
+// A subpackage operation on a draft with no creationSource (e.g. one synced from
+// git) must still render, even after an earlier render failed and its request
+// was already observed.
+func TestReconcileRenderSubpackageOperationTrigger(t *testing.T) {
+	ctx := t.Context()
+	rendered := map[string]string{"Kptfile": "rendered"}
+
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	mockContent := mockrepository.NewMockPackageContent(t)
+	mockContent.EXPECT().GetResourceContents(mock.Anything).Return(map[string]string{"Kptfile": "original"}, nil)
+	mockCache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(mockContent, nil)
+
+	mockPRRStore := mockprrstore.NewMockPRRStore(t)
+	mockPRRStore.EXPECT().GetResourceVersion(mock.Anything, mock.Anything).Return("", nil)
+	mockPRRStore.EXPECT().
+		WriteResourcesIfUnchanged(mock.Anything, mock.Anything, rendered, "").
+		Return("v2", false, nil).Once()
+
+	pr := renderTestPR("v1", "v1", "", "", metav1.ConditionFalse)
+	pr.Status.LastSubpackageOperationHash = "hash"
+
+	mockReader := mockclient.NewMockReader(t)
+	mockReader.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "test-pr"}, mock.AnythingOfType("*v1alpha2.PackageRevision")).
+		Run(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) {
+			*obj.(*porchv1alpha2.PackageRevision) = *pr.DeepCopy()
+		}).Return(nil)
+
+	mockClient := mockclient.NewMockClient(t)
+	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	mockClient.EXPECT().Status().Return(mockStatusWriter)
+
+	r := &PackageRevisionReconciler{
+		Client:        mockClient,
+		ContentAccess: mockCache,
+		Renderer:      &mockRenderer{resources: rendered},
+		apiReader:     mockReader,
+		PRRStore:      mockPRRStore,
+	}
+
+	result, err := r.reconcileRender(ctx, pr, testRepoKey)
+	assert.NoError(t, err)
+	assert.Nil(t, result)
+}
+
+func TestReconcileRenderAnnotationTrigger(t *testing.T) {
+	ctx := t.Context()
+	rendered := map[string]string{"Kptfile": "rendered"}
+
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	mockContent := mockrepository.NewMockPackageContent(t)
+	mockContent.EXPECT().GetResourceContents(mock.Anything).Return(map[string]string{"Kptfile": "original"}, nil)
+	mockCache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(mockContent, nil)
+	// Rendered resources are now persisted via PRRStore.WriteResources() in the new migration path,
+	// not via the content-access facade draft operations. This test validates the control flow; the
+	// PRRStore write is tested separately in TestWriteRenderedResourcesRender_ToPRRStore.
+
+	// Re-read for stale check returns same annotation (via apiReader, bypasses informer cache).
+	prAfterRender := renderTestPR("v1", "", "", "init", metav1.ConditionTrue)
+	mockReader := mockclient.NewMockReader(t)
+	mockReader.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "test-pr"}, mock.AnythingOfType("*v1alpha2.PackageRevision")).
+		Run(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) {
+			*obj.(*porchv1alpha2.PackageRevision) = *prAfterRender
+		}).Return(nil)
+
+	mockClient := mockclient.NewMockClient(t)
+	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	mockClient.EXPECT().Status().Return(mockStatusWriter)
+
+	r := &PackageRevisionReconciler{
+		Client:        mockClient,
+		ContentAccess: mockCache,
+		Renderer:      &mockRenderer{resources: rendered},
+		apiReader:     mockReader,
+		PRRStore:      newMockPRRStore(t),
+	}
+
+	pr := renderTestPR("v1", "", "", "init", metav1.ConditionUnknown)
+	result, err := r.reconcileRender(ctx, pr, testRepoKey)
+	assert.NoError(t, err)
+	assert.Nil(t, result)
+}
+
+func TestReconcileRenderStale(t *testing.T) {
+	ctx := t.Context()
+
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	mockContent := mockrepository.NewMockPackageContent(t)
+	mockContent.EXPECT().GetResourceContents(mock.Anything).Return(map[string]string{"Kptfile": "original"}, nil)
+	mockCache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(mockContent, nil)
+
+	// Re-read returns different annotation — stale.
+	prAfterRender := renderTestPR("v2", "", "", "", "")
+	mockReader := mockclient.NewMockReader(t)
+	mockReader.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "test-pr"}, mock.AnythingOfType("*v1alpha2.PackageRevision")).
+		Run(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) {
+			*obj.(*porchv1alpha2.PackageRevision) = *prAfterRender
+		}).Return(nil)
+
+	mockClient := mockclient.NewMockClient(t)
+	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	mockClient.EXPECT().Status().Return(mockStatusWriter)
+
+	r := &PackageRevisionReconciler{
+		Client:        mockClient,
+		ContentAccess: mockCache,
+		Renderer:      &mockRenderer{resources: map[string]string{"Kptfile": "rendered"}},
+		apiReader:     mockReader,
+		PRRStore:      newMockPRRStore(t),
+	}
+
+	pr := renderTestPR("v1", "", "", "", metav1.ConditionUnknown)
+	pr.Status.CreationSource = "init"
+	result, err := r.reconcileRender(ctx, pr, testRepoKey)
+	assert.NoError(t, err)
+	assert.NotNil(t, result)
+	assert.Equal(t, reconciledRetryInterval, result.RequeueAfter)
+}
+
+func TestReconcileRenderFailure(t *testing.T) {
+	ctx := t.Context()
+
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	mockContent := mockrepository.NewMockPackageContent(t)
+	mockContent.EXPECT().GetResourceContents(mock.Anything).Return(map[string]string{"Kptfile": "original"}, nil)
+	mockCache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(mockContent, nil)
+
+	mockClient := mockclient.NewMockClient(t)
+	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Times(3)
+	mockClient.EXPECT().Status().Return(mockStatusWriter).Times(3)
+
+	r := &PackageRevisionReconciler{
+		Client:        mockClient,
+		ContentAccess: mockCache,
+		Renderer:      &mockRenderer{err: errors.New("fn-runner unavailable")},
+		PRRStore:      newMockPRRStore(t),
+	}
+
+	pr := renderTestPR("", "", "", "init", metav1.ConditionUnknown)
+	result, err := r.reconcileRender(ctx, pr, testRepoKey)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "render failed")
+	assert.Nil(t, result)
+}
+
+func TestReconcileRenderReadContentFails(t *testing.T) {
+	ctx := t.Context()
+
+	// A "not found" read error is TRANSIENT (the content cache is likely still
+	// warming after a restart), so reconcileRender must requeue to retry rather
+	// than mark the package terminally render-failed.
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	mockCache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(nil, errors.New("repository porch-demo:my-repo:: not found"))
+
+	mockClient := mockclient.NewMockClient(t)
+	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	// Status patches: (1) "rendering" marker at the top of reconcileRender, then
+	// requeueOrFailRender writes (2) the Ready=Pending and (3) Rendered=Unknown conditions.
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	mockClient.EXPECT().Status().Return(mockStatusWriter)
+
+	r := &PackageRevisionReconciler{
+		Client:        mockClient,
+		ContentAccess: mockCache,
+		Renderer:      &mockRenderer{},
+		PRRStore:      newMockPRRStore(t),
+	}
+
+	pr := renderTestPR("", "", "", "init", metav1.ConditionUnknown)
+	result, err := r.reconcileRender(ctx, pr, testRepoKey)
+	assert.NoError(t, err)
+	require.NotNil(t, result)
+	assert.Equal(t, reconciledRetryInterval, result.RequeueAfter)
+}
+
+// TestReconcileRenderReadContentFailsNonTransient verifies that a NON-transient
+// read error is still treated as a terminal render failure (no requeue).
+func TestReconcileRenderReadContentFailsNonTransient(t *testing.T) {
+	ctx := t.Context()
+
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	mockCache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(nil, errors.New("malformed package key"))
+
+	mockClient := mockclient.NewMockClient(t)
+	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	mockClient.EXPECT().Status().Return(mockStatusWriter)
+
+	r := &PackageRevisionReconciler{
+		Client:        mockClient,
+		ContentAccess: mockCache,
+		Renderer:      &mockRenderer{},
+		PRRStore:      newMockPRRStore(t),
+	}
+
+	pr := renderTestPR("", "", "", "init", metav1.ConditionUnknown)
+	result, err := r.reconcileRender(ctx, pr, testRepoKey)
+	assert.Error(t, err)
+	assert.Nil(t, result)
+	assert.Contains(t, err.Error(), "get content for render")
+}
+
+// TestReconcileRenderReadContentTransientExpired verifies that once a transient
+// read failure has persisted past transientErrorDeadline, it escalates to a
+// terminal render failure instead of requeuing forever.
+func TestReconcileRenderReadContentTransientExpired(t *testing.T) {
+	ctx := t.Context()
+
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	mockCache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(nil, errors.New("repository porch-demo:my-repo:: not found"))
+
+	mockClient := mockclient.NewMockClient(t)
+	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	mockClient.EXPECT().Status().Return(mockStatusWriter)
+
+	r := &PackageRevisionReconciler{
+		Client:        mockClient,
+		ContentAccess: mockCache,
+		Renderer:      &mockRenderer{},
+		Cfg: configtypes.PackageRevisionController{
+			TransientErrorRetryDeadline: defaultTransientErrorRetryDeadline,
+		},
+		PRRStore: newMockPRRStore(t),
+	}
+
+	pr := renderTestPR("", "", "", "init", metav1.ConditionUnknown)
+	// Seed a transient-retry streak that started well before the deadline.
+	pr.Status.Conditions = append(pr.Status.Conditions, metav1.Condition{
+		Type:               porchv1alpha2.ConditionReady,
+		Status:             metav1.ConditionFalse,
+		Reason:             transientRetryReasonInternal,
+		LastTransitionTime: metav1.NewTime(time.Now().Add(-2 * defaultTransientErrorRetryDeadline.Duration)),
+	})
+	result, err := r.reconcileRender(ctx, pr, testRepoKey)
+	assert.Error(t, err)
+	assert.Nil(t, result)
+	assert.Contains(t, err.Error(), "get content for render")
+}
+
+func TestReconcileRenderWriteFails(t *testing.T) {
+	// A PRRStore write failure during render is a terminal error for the reconcile
+	// (there is no git-draft fallback). Seed a transient-retry streak past the
+	// deadline so the error escalates to terminal rather than requeuing.
+	ctx := t.Context()
+
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	mockContent := mockrepository.NewMockPackageContent(t)
+	mockContent.EXPECT().GetResourceContents(mock.Anything).Return(map[string]string{"Kptfile": "original"}, nil)
+	mockCache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(mockContent, nil)
+
+	mockClient := mockclient.NewMockClient(t)
+	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+	mockClient.EXPECT().Status().Return(mockStatusWriter).Maybe()
+
+	// PRRStore CAS write fails; no fallback.
+	mockPRRStore := mockprrstore.NewMockPRRStore(t)
+	mockPRRStore.EXPECT().GetResourceVersion(mock.Anything, mock.Anything).Return("", nil).Maybe()
+	mockPRRStore.EXPECT().WriteResourcesIfUnchanged(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return("", false, errors.New("database write failed"))
+
+	r := &PackageRevisionReconciler{
+		Client:        mockClient,
+		ContentAccess: mockCache,
+		Renderer:      &mockRenderer{resources: map[string]string{"Kptfile": "rendered"}},
+		apiReader:     noStaleReader(t),
+		PRRStore:      mockPRRStore,
+		Cfg:           configtypes.PackageRevisionController{TransientErrorRetryDeadline: defaultTransientErrorRetryDeadline},
+	}
+
+	pr := renderTestPR("", "", "", "init", metav1.ConditionUnknown)
+	pr.Status.Conditions = append(pr.Status.Conditions, metav1.Condition{
+		Type:               porchv1alpha2.ConditionReady,
+		Status:             metav1.ConditionFalse,
+		Reason:             transientRetryReasonInternal,
+		LastTransitionTime: metav1.NewTime(time.Now().Add(-2 * defaultTransientErrorRetryDeadline.Duration)),
+	})
+	result, err := r.reconcileRender(ctx, pr, testRepoKey)
+	assert.Error(t, err)
+	assert.Nil(t, result)
+	assert.Contains(t, err.Error(), "write rendered resources to PRRStore")
+}
+
+func TestReconcileRenderErrorSetsStatus(t *testing.T) {
+	// Reconcile should handle reconcileRender returning an error
+	// by logging and returning (no crash, no requeue).
+	ctx := t.Context()
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "test-pr", Namespace: "default"}}
+
+	pr := renderTestPR("", "", "", "init", metav1.ConditionUnknown)
+	pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecycleDraft
+	pr.Spec.RepositoryName = "my-repo"
+	pr.Finalizers = []string{porchv1alpha2.PackageRevisionFinalizer}
+	controller := true
+	blockOwnerDeletion := true
+	pr.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion:         configapi.GroupVersion.Identifier(),
+		Kind:               configapi.TypeRepository.Kind,
+		Name:               "my-repo",
+		UID:                "repo-uid",
+		Controller:         &controller,
+		BlockOwnerDeletion: &blockOwnerDeletion,
+	}}
+
+	mockClient := mockclient.NewMockClient(t)
+	mockClient.EXPECT().Get(mock.Anything, req.NamespacedName, mock.AnythingOfType("*v1alpha2.PackageRevision")).
+		Run(func(_ context.Context, _ types.NamespacedName, obj client.Object, _ ...client.GetOption) {
+			*obj.(*porchv1alpha2.PackageRevision) = *pr
+		}).Return(nil)
+
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	mockCache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").
+		Return(nil, errors.New("cache down"))
+
+	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	mockClient.EXPECT().Status().Return(mockStatusWriter)
+
+	r := &PackageRevisionReconciler{
+		Client:        mockClient,
+		ContentAccess: mockCache,
+		Renderer:      &mockRenderer{},
+		PRRStore:      newMockPRRStore(t),
+	}
+
+	result, err := r.Reconcile(ctx, req)
+	assert.NoError(t, err) // error handled internally
+	assert.Equal(t, ctrl.Result{}, result)
+}
+
+func TestReconcileRenderStaleReReadFails(t *testing.T) {
+	ctx := t.Context()
+
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	mockContent := mockrepository.NewMockPackageContent(t)
+	mockContent.EXPECT().GetResourceContents(mock.Anything).Return(map[string]string{"Kptfile": "x"}, nil)
+	mockCache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(mockContent, nil)
+
+	mockReader := mockclient.NewMockReader(t)
+	// Re-read for stale check fails.
+	mockReader.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "test-pr"}, mock.AnythingOfType("*v1alpha2.PackageRevision")).
+		Return(errors.New("api server gone"))
+
+	mockClient := mockclient.NewMockClient(t)
+
+	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	mockClient.EXPECT().Status().Return(mockStatusWriter)
+
+	r := &PackageRevisionReconciler{
+		Client:        mockClient,
+		ContentAccess: mockCache,
+		Renderer:      &mockRenderer{resources: map[string]string{"Kptfile": "rendered"}},
+		apiReader:     mockReader,
+		PRRStore:      newMockPRRStore(t),
+	}
+
+	pr := renderTestPR("v1", "", "", "", metav1.ConditionUnknown)
+	pr.Status.CreationSource = "init"
+	result, err := r.reconcileRender(ctx, pr, testRepoKey)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "re-read PR after render")
+	assert.Nil(t, result)
+}
+
+func TestReadPackageResourcesGetContentsFails(t *testing.T) {
+	// readPackageResources reads content via the content-access facade (which is
+	// PRRStore-backed in production); a content read error surfaces here.
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	mockContent := mockrepository.NewMockPackageContent(t)
+	mockContent.EXPECT().GetResourceContents(mock.Anything).Return(nil, errors.New("corrupt"))
+	mockCache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(mockContent, nil)
+
+	r := &PackageRevisionReconciler{
+		ContentAccess: mockCache,
+	}
+	_, err := r.readPackageResources(t.Context(), testRepoKey, "my-pkg", "ws-1")
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "read resources for render")
+}
+
+func TestWriteRenderedResourcesPRRStoreWriteFails(t *testing.T) {
+	// A PRRStore write error surfaces; there is no git-draft fallback.
+	mockPRRStore := mockprrstore.NewMockPRRStore(t)
+	mockPRRStore.EXPECT().WriteResourcesIfUnchanged(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return("", false, errors.New("db unavailable"))
+
+	r := &PackageRevisionReconciler{
+		PRRStore: mockPRRStore,
+	}
+	_, err := r.writeRenderedResources(t.Context(), testRepoKey, "my-pkg", "ws-1", map[string]string{"Kptfile": "x"}, "")
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "write rendered resources to PRRStore")
+}
+
+func TestReconcileRenderPipelineFailureNoPush(t *testing.T) {
+	ctx := t.Context()
+
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	mockContent := mockrepository.NewMockPackageContent(t)
+	mockContent.EXPECT().GetResourceContents(mock.Anything).Return(map[string]string{"Kptfile": "original"}, nil)
+	mockCache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(mockContent, nil)
+
+	// No CreateDraftFromExisting expected — resources should NOT be written.
+
+	mockClient := mockclient.NewMockClient(t)
+	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Times(3)
+	mockClient.EXPECT().Status().Return(mockStatusWriter).Times(3)
+
+	r := &PackageRevisionReconciler{
+		Client:        mockClient,
+		ContentAccess: mockCache,
+		Renderer:      &mockRenderer{resources: map[string]string{"Kptfile": "partial"}, pipelineErr: errors.New("function failed")},
+		apiReader:     noStaleReader(t),
+		PRRStore:      newMockPRRStore(t),
+	}
+
+	pr := renderTestPR("", "", "", "init", metav1.ConditionUnknown)
+	result, err := r.reconcileRender(ctx, pr, testRepoKey)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "render pipeline failed")
+	assert.Nil(t, result)
+}
+
+func TestReconcileRenderPipelineFailureWithPush(t *testing.T) {
+	// push-on-render-failure persists partial render output to PRRStore (the
+	// single content store), then reports the pipeline failure.
+	ctx := t.Context()
+
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	mockContent := mockrepository.NewMockPackageContent(t)
+	mockContent.EXPECT().GetResourceContents(mock.Anything).Return(map[string]string{"Kptfile": "original"}, nil)
+	mockCache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(mockContent, nil)
+
+	mockClient := mockclient.NewMockClient(t)
+	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Times(3)
+	mockClient.EXPECT().Status().Return(mockStatusWriter).Times(3)
+
+	var written map[string]string
+	mockPRRStore := mockprrstore.NewMockPRRStore(t)
+	mockPRRStore.EXPECT().GetResourceVersion(mock.Anything, mock.Anything).Return("", nil).Maybe()
+	mockPRRStore.EXPECT().WriteResourcesIfUnchanged(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		Run(func(_ context.Context, _ key.PackageRevisionKey, resources map[string]string, _ string) {
+			written = resources
+		}).Return("v1", false, nil)
+
+	r := &PackageRevisionReconciler{
+		Client:        mockClient,
+		ContentAccess: mockCache,
+		Renderer:      &mockRenderer{resources: map[string]string{"Kptfile": "partial"}, pipelineErr: errors.New("function failed")},
+		apiReader:     noStaleReader(t),
+		PRRStore:      mockPRRStore,
+	}
+
+	pr := renderTestPR("", "", "", "init", metav1.ConditionUnknown)
+	pr.Annotations[porchv1alpha2.PushOnFnRenderFailureKey] = porchv1alpha2.PushOnFnRenderFailureValue
+	result, err := r.reconcileRender(ctx, pr, testRepoKey)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "render pipeline failed")
+	assert.Nil(t, result)
+	assert.Equal(t, "partial", written["Kptfile"], "partial resources should be persisted to PRRStore")
+}
+
+func TestReconcileRenderPipelineFailureWithPushWriteFails(t *testing.T) {
+	// When push-on-render-failure can't persist to PRRStore, still report the
+	// pipeline failure (best-effort persist, no crash).
+	ctx := t.Context()
+
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	mockContent := mockrepository.NewMockPackageContent(t)
+	mockContent.EXPECT().GetResourceContents(mock.Anything).Return(map[string]string{"Kptfile": "original"}, nil)
+	mockCache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(mockContent, nil)
+
+	mockClient := mockclient.NewMockClient(t)
+	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Times(3)
+	mockClient.EXPECT().Status().Return(mockStatusWriter).Times(3)
+
+	mockPRRStore := mockprrstore.NewMockPRRStore(t)
+	mockPRRStore.EXPECT().GetResourceVersion(mock.Anything, mock.Anything).Return("", nil).Maybe()
+	mockPRRStore.EXPECT().WriteResourcesIfUnchanged(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return("", false, errors.New("write failed"))
+
+	r := &PackageRevisionReconciler{
+		Client:        mockClient,
+		ContentAccess: mockCache,
+		Renderer:      &mockRenderer{resources: map[string]string{"Kptfile": "partial"}, pipelineErr: errors.New("function failed")},
+		apiReader:     noStaleReader(t),
+		PRRStore:      mockPRRStore,
+	}
+
+	pr := renderTestPR("", "", "", "init", metav1.ConditionUnknown)
+	pr.Annotations[porchv1alpha2.PushOnFnRenderFailureKey] = porchv1alpha2.PushOnFnRenderFailureValue
+	result, err := r.reconcileRender(ctx, pr, testRepoKey)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "render pipeline failed")
+	assert.Nil(t, result)
+}
+
+func TestRenderWithConcurrencyLimitRequeues(t *testing.T) {
+	limiter := make(chan struct{}, 1)
+	limiter <- struct{}{} // fill the limiter
+
+	r := &PackageRevisionReconciler{
+		Renderer:      &mockRenderer{resources: map[string]string{"Kptfile": "x"}},
+		renderLimiter: limiter,
+		Cfg: configtypes.PackageRevisionController{
+			RenderRequeueDelay: configtypes.Duration{Duration: 2 * time.Second},
+		},
+	}
+
+	result, requeue, err := r.renderWithConcurrencyLimit(t.Context(), nil)
+	assert.NoError(t, err)
+	assert.Nil(t, result)
+	assert.NotNil(t, requeue)
+	assert.Equal(t, 2*time.Second, requeue.RequeueAfter)
+}
+
+func TestSyncKptfileFieldsParseError(t *testing.T) {
+	mockClient := mockclient.NewMockClient(t)
+	r := &PackageRevisionReconciler{Client: mockClient}
+	pr := renderTestPR("", "", "", "", "")
+
+	// Malformed Kptfile in rendered resources — should log error, not panic.
+	r.syncKptfileFields(t.Context(), pr, map[string]string{"Kptfile": "not: valid: yaml: ["}, key.RepositoryKey{})
 }

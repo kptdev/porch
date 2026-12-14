@@ -224,6 +224,7 @@ func OpenRepository(ctx context.Context, name, namespace string, spec *configapi
 		deployment:                 deployment,
 		repoOperationRetryAttempts: opts.RepoOperationRetryAttempts,
 		skipDraftPush:              opts.SkipDraftPush,
+		skipReadFetch:              opts.SkipReadFetch,
 		sharedDir:                  sharedDir,
 	}
 
@@ -282,6 +283,7 @@ type gitRepository struct {
 	repoOperationRetryAttempts int
 	// skipDraftPush suppresses the remote push of Draft/Proposed branches on close.
 	skipDraftPush bool
+	skipReadFetch bool // see ExternalRepoOptions.SkipReadFetch
 
 	// deployment holds spec.deployment
 	// TODO: Better caching here, support repository spec changes
@@ -403,8 +405,15 @@ func (r *gitRepository) listPackageRevisions(ctx context.Context, filter reposit
 	defer span.End()
 
 	// Fetch remote without holding mutex - Locked in fetchRemoteRepository function
-	if err := r.fetchRemoteRepositoryWithRetry(ctx); err != nil {
-		return nil, err
+	switch {
+	case !r.skipReadFetch:
+		if err := r.fetchRemoteRepositoryWithRetry(ctx); err != nil {
+			return nil, err
+		}
+	case filter.Fresh:
+		if err := r.fetchIfStale(ctx, freshFetchMaxAge); err != nil {
+			return nil, err
+		}
 	}
 
 	var refs storer.ReferenceIter
@@ -1209,10 +1218,28 @@ func (r *gitRepository) fetchRemoteRepository(ctx context.Context) error {
 	}
 
 	if slices.Contains(allowedErrors, err) {
+		r.sharedDir.markFetched(start)
 		return nil
 	}
 
 	return fmt.Errorf("cannot fetch repository %s: %w", r.Key(), err)
+}
+
+// freshFetchMaxAge: Fresh listings reuse a fetch younger than this.
+const freshFetchMaxAge = time.Second
+
+// fetchIfStale fetches the remote unless the shared clone was fetched within maxAge.
+func (r *gitRepository) fetchIfStale(ctx context.Context, maxAge time.Duration) error {
+	if r.sharedDir.fetchedWithin(maxAge) {
+		return nil
+	}
+	r.sharedDir.freshFetch.Lock()
+	defer r.sharedDir.freshFetch.Unlock()
+	// Recheck: a fetch may have completed while waiting.
+	if r.sharedDir.fetchedWithin(maxAge) {
+		return nil
+	}
+	return r.fetchRemoteRepositoryWithRetry(ctx)
 }
 
 // Verifies repository. Repository must be fetched already.
@@ -1474,18 +1501,27 @@ func (r *gitRepository) pushAndCleanup(ctx context.Context, ph *pushRefSpecBuild
 			pctx.LogMetadataFromWithExtras(ctx, "repository", r.key.Name)...)
 	}()
 
+	// Nothing to push: go-git would turn empty refspecs into refs/heads/*:refs/heads/*.
+	if ph.isEmpty() && (commitOps == nil || len(commitOps.operations) == 0) {
+		return nil
+	}
+
 	maxRetries := r.repoOperationRetryAttempts
 	for attempt := 1; attempt <= maxRetries; attempt++ {
 		if err := r.doGitWithAuth(ctx, func(auth transport.AuthMethod) error {
 			return r.sharedDir.withLock(func(repo *git.Repository) error {
+				fetchStart := time.Now()
 				if fetchErr := repo.Fetch(&git.FetchOptions{
 					RemoteName: originName,
 					Auth:       auth,
+					Prune:      true,
 					CABundle:   r.caBundle,
 				}); fetchErr != nil && fetchErr != git.NoErrAlreadyUpToDate {
 					if attempt > 1 {
 						klog.Warningf("Failed to fetch before retry %d: %v", attempt, fetchErr)
 					}
+				} else {
+					r.sharedDir.markFetched(fetchStart)
 				}
 				// Execute commit operations with latest state - Approve and Delete
 				if commitOps != nil {

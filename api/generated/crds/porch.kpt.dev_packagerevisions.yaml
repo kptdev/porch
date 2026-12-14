@@ -595,6 +595,11 @@ spec:
                     description: Type is the type of origin.
                     type: string
                 type: object
+              syncedPackageMetadataHash:
+                description: |-
+                  SyncedPackageMetadataHash is a hash of spec.packageMetadata as last synced with the
+                  Kptfile in either direction. A spec that no longer matches it is a user edit.
+                type: string
               upstreamLock:
                 description: UpstreamLock identifies the upstream data for this package.
                 properties:
