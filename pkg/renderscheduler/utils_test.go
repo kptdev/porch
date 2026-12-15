@@ -9,6 +9,7 @@ import (
 	kptfileapi "github.com/kptdev/kpt/api/kptfile/v1"
 	"github.com/kptdev/kpt/api/runneroptions"
 	porchapi "github.com/kptdev/porch/api/porch/v1alpha1"
+	"github.com/kptdev/porch/config/types/datasize"
 	"github.com/kptdev/porch/pkg/repository"
 	mockrepo "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/repository"
 	"github.com/stretchr/testify/assert"
@@ -249,21 +250,21 @@ func TestRunnerOptionsFor_SetsPackageNameFormat(t *testing.T) {
 
 func TestPackageRevisionSizeBytes(t *testing.T) {
 	ctx := context.Background()
-	assert.Equal(t, int64(0), packageRevisionSizeBytes(ctx, nil))
+	assert.Equal(t, datasize.DataSize(0), packageRevisionSizeBytes(ctx, nil))
 
 	pr := new(mockrepo.MockPackageRevision)
 	pr.On("GetPackageRevision", mock.Anything).Return(nil, errors.New("api down")).Maybe()
-	assert.Equal(t, int64(0), packageRevisionSizeBytes(ctx, pr))
+	assert.Equal(t, datasize.DataSize(0), packageRevisionSizeBytes(ctx, pr))
 
 	pr2 := new(mockrepo.MockPackageRevision)
 	pr2.On("GetPackageRevision", mock.Anything).Return((*porchapi.PackageRevision)(nil), nil).Maybe()
-	assert.Equal(t, int64(0), packageRevisionSizeBytes(ctx, pr2))
+	assert.Equal(t, datasize.DataSize(0), packageRevisionSizeBytes(ctx, pr2))
 
 	pr3 := new(mockrepo.MockPackageRevision)
 	pr3.On("GetPackageRevision", mock.Anything).Return(&porchapi.PackageRevision{
 		Status: porchapi.PackageRevisionStatus{ResourcesSizeBytes: 42},
 	}, nil).Maybe()
-	assert.Equal(t, int64(42), packageRevisionSizeBytes(ctx, pr3))
+	assert.Equal(t, datasize.DataSize(42), packageRevisionSizeBytes(ctx, pr3))
 }
 
 func TestRenderRequestName(t *testing.T) {

@@ -988,7 +988,9 @@ func (t *TestSuite) RequestRepoSync(repoName string) time.Time {
 	}
 	// Schedule runOnceAt slightly in the past so the controller's isOneTimeSyncDue
 	// check triggers a full sync on the next reconcile without an extra delay.
-	runOnceAt := metav1.NewTime(time.Now().Add(-1 * time.Second))
+	// Truncate to seconds: the API stores metav1.Time at second precision, so the
+	// returned value must match Status.ObservedRunOnceAt exactly for WaitForNextRepoSync.
+	runOnceAt := metav1.NewTime(time.Now().Add(-1 * time.Second).Truncate(time.Second))
 	repo.Spec.Sync.RunOnceAt = new(runOnceAt)
 	t.UpdateF(&repo)
 

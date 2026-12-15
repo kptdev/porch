@@ -17,10 +17,12 @@ package repository
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"runtime/debug"
 	"sync"
 	"time"
 
+	configtypes "github.com/kptdev/porch/config/types"
 	pctx "github.com/kptdev/porch/pkg/util/context"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -40,35 +42,24 @@ import (
 const (
 	reconcilerName      = "repositories"
 	RepositoryFinalizer = "config.porch.kpt.dev/repository"
+
+	syncCapacityRetryMin    = time.Second
+	syncCapacityRetryJitter = 2 * time.Second
 )
+
+func syncCapacityRetryInterval() time.Duration {
+	return syncCapacityRetryMin + rand.N(syncCapacityRetryJitter) // #nosec G404 -- retry jitter, not security-sensitive
+}
 
 // RepositoryReconciler reconciles Repository objects
 type RepositoryReconciler struct {
 	client.Client
-	Scheme   *runtime.Scheme
-	Cache    cachetypes.Cache    // Injected cache instance
+	Scheme *runtime.Scheme
+	Cache  cachetypes.Cache // Injected cache instance
+
+	Cfg configtypes.RepositoryController
+
 	PRRStore cachetypes.PRRStore // v1alpha2 package revision resources cache (optional)
-
-	// Public configuration - accessible for testing and injection
-	HealthCheckFrequency       time.Duration // How often to check repository connectivity
-	FullSyncFrequency          time.Duration // How often to perform full sync (if no schedule)
-	MaxConcurrentReconciles    int
-	MaxConcurrentSyncs         int           // Limit concurrent sync goroutines
-	SyncStaleTimeout           time.Duration // How long before sync is considered stale
-	RepoOperationRetryAttempts int           // Git operation retry attempts
-
-	// Feature flags
-	CreateV1Alpha2Rpkg bool // Create v1alpha2 PackageRevision resources during repo sync
-	PushDraftsToGit    bool // Push draft/proposed branches to git (DB cache only)
-
-	// GoGit cache configuration
-	GoGitRepoCacheSize    int   // In-memory cache size for git repositories (MiB)
-	GoGitCacheMaxFileSize int64 // Max file size (bytes) to read into the in-memory git cache
-
-	// Configuration (set via flags or defaults)
-	cacheType              string // Cache type (DB or CR)
-	cacheDirectory         string // Directory for git repository cache
-	useUserDefinedCaBundle bool   // Whether to use custom CA bundles from secrets
 
 	// CacheOptions built during initialization (used by PR controller for PRRStore)
 	CacheOptions cachetypes.CacheOptions
@@ -130,6 +121,7 @@ func (r *RepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	// If status was modified (e.g., ObservedRunOnceAt), persist it using SSA
 	if !decision.SyncNecessary {
 		// Update status if it changed (e.g., ObservedRunOnceAt was set)
+		// TODO (AI): this writes Ready=True even while a sync is in progress (Reconciling), possibly overwriting that condition
 		if err := r.updateRepoStatusWithBackoff(ctx, repo, RepositoryStatusReady, nil, nil); err != nil {
 			log.Error(err, "Failed to update repository status")
 			return ctrl.Result{}, err
@@ -177,7 +169,7 @@ func (r *RepositoryReconciler) performOpenOnly(ctx context.Context, repo *api.Re
 		// A slot frees up quickly once an in-flight open finishes, so retry soon.
 		const retryAfter = time.Second
 		log.V(4).Info("Cold-start open capacity exceeded, will retry",
-			"retryAfter", retryAfter, "maxConcurrentSyncs", r.MaxConcurrentSyncs)
+			"retryAfter", retryAfter, "maxConcurrentSyncs", r.Cfg.MaxConcurrentSyncs)
 		return ctrl.Result{RequeueAfter: retryAfter}, nil
 	}
 
@@ -227,13 +219,13 @@ func (r *RepositoryReconciler) performOpenOnly(ctx context.Context, repo *api.Re
 	log.V(2).Info("Cold start: repository opened in the cache; full sync deferred")
 
 	// Refresh Ready=True, preserve sync timestamps.
-	nextHealthCheck := time.Now().Add(r.HealthCheckFrequency)
+	nextHealthCheck := time.Now().Add(r.Cfg.HealthCheckFrequency.Duration)
 	if statusErr := r.updateRepoStatusWithBackoff(ctx, repo, RepositoryStatusReady, nil, &nextHealthCheck); statusErr != nil {
 		log.Error(statusErr, "Failed to update repository status after cold-start open")
 	}
 
 	// Requeue on health-check cadence.
-	return ctrl.Result{RequeueAfter: r.HealthCheckFrequency}, nil
+	return ctrl.Result{RequeueAfter: r.Cfg.HealthCheckFrequency.Duration}, nil
 }
 
 // performHealthCheckSync executes synchronous health check
@@ -267,15 +259,10 @@ func (r *RepositoryReconciler) performHealthCheckSync(ctx context.Context, repo 
 		return ctrl.Result{RequeueAfter: retryInterval}, nil
 	}
 
-	// Health check passed - if repo was in error, trigger immediate full sync to catch up
+	// Health check passed - if repo was in error, trigger immediate full sync to catch up.
+	// Error is kept until the sync starts, so the catch-up is retried if no slot is free.
 	if wasInError {
 		log.Info("Repository recovered from error state, triggering immediate full sync")
-		// Clear error status first
-		nextHealthCheck := time.Now().Add(r.HealthCheckFrequency)
-		if statusErr := r.updateRepoStatusWithBackoff(ctx, repo, RepositoryStatusReady, nil, &nextHealthCheck); statusErr != nil {
-			log.Error(statusErr, "Failed to update repository status after error recovery")
-		}
-		// Trigger full sync immediately
 		return r.performFullSync(ctx, repo)
 	}
 
@@ -286,68 +273,64 @@ func (r *RepositoryReconciler) performHealthCheckSync(ctx context.Context, repo 
 		log.Error(statusErr, "Failed to update repository status after successful health check")
 	}
 	// Always requeue after HealthCheckFrequency - don't try to calculate based on potentially stale data
-	return ctrl.Result{RequeueAfter: r.HealthCheckFrequency}, nil
+	return ctrl.Result{RequeueAfter: r.Cfg.HealthCheckFrequency.Duration}, nil
 }
 
 // performFullSync executes asynchronous full sync
 func (r *RepositoryReconciler) performFullSync(ctx context.Context, repo *api.Repository) (ctrl.Result, error) {
 	log := log.FromContext(ctx)
-	log.V(2).Info("Starting repository full sync")
 
-	// Set sync in progress status
-	if err := r.updateRepoStatusWithBackoff(ctx, repo, RepositoryStatusSyncInProgress, nil, nil); err != nil {
-		return ctrl.Result{}, err
-	}
-
-	// Perform sync with concurrency limiting
+	// No status write while waiting for a slot.
 	select {
 	case r.syncLimiter <- struct{}{}:
-		go func() {
-			defer func() {
-				<-r.syncLimiter
-				// Recover from panics to prevent goroutine death
-				if panicErr := recover(); panicErr != nil {
-					retryInterval := 5 * time.Minute
-					panicErr := fmt.Errorf("panic in async sync: %v\nStack: %s", panicErr, debug.Stack())
-					log.Error(panicErr, "Panic recovered, will retry", "retryAfter", retryInterval)
-					// Update status to error on panic
-					panicCtx := ctrl.LoggerInto(context.Background(), log)
-					nextSyncTime := time.Now().Add(retryInterval)
-					statusErr := fmt.Errorf("repo sync panic: %v, retrying after %v",
-						panicErr, retryInterval)
-					if err := r.updateRepoStatusWithBackoff(panicCtx, repo,
-						RepositoryStatusError, statusErr, &nextSyncTime); err != nil {
-						log.Error(err, "Failed to update repository status after panic recovery")
-					}
-				}
-			}()
-			// Use background context for async operation (prevents cancellation)
-			asyncCtx := ctrl.LoggerInto(context.Background(), log)
-			// Pass original request ID
-			asyncCtx = pctx.WithRequestID(asyncCtx, pctx.GetRequestID(ctx))
-			// Make a copy to avoid race conditions with caller's repo object
-			repoCopy := repo.DeepCopy()
-			sync := &Sync{reconciler: r}
-			sync.PerformAsyncSync(asyncCtx, repoCopy)
-		}()
+		log.V(2).Info("Starting repository full sync")
 	default:
-		// Too many syncs running
-		retryAfter := 30 * time.Second
+		retryAfter := syncCapacityRetryInterval()
 		log.V(2).Info("Sync capacity exceeded, will retry",
 			"retryAfter", retryAfter,
-			"maxConcurrentSyncs", r.MaxConcurrentSyncs)
-		statusErr := fmt.Errorf("sync capacity exceeded, retrying after %v", retryAfter)
-		if err := r.updateRepoStatusWithBackoff(ctx, repo,
-			RepositoryStatusError, statusErr, nil); err != nil {
-			log.Error(err, "Failed to update repository status after sync capacity exceeded")
-		}
+			"maxConcurrentSyncs", r.Cfg.MaxConcurrentSyncs)
 		return ctrl.Result{RequeueAfter: retryAfter}, nil
 	}
 
+	// Set sync in progress status
+	if err := r.updateRepoStatusWithBackoff(ctx, repo, RepositoryStatusSyncInProgress, nil, nil); err != nil {
+		<-r.syncLimiter
+		return ctrl.Result{}, err
+	}
+
+	go func() {
+		defer func() {
+			<-r.syncLimiter
+			// Recover from panics to prevent goroutine death
+			if panicErr := recover(); panicErr != nil {
+				retryInterval := 5 * time.Minute
+				panicErr := fmt.Errorf("panic in async sync: %v\nStack: %s", panicErr, debug.Stack())
+				log.Error(panicErr, "Panic recovered, will retry", "retryAfter", retryInterval)
+				// Update status to error on panic
+				panicCtx := ctrl.LoggerInto(context.Background(), log)
+				nextSyncTime := time.Now().Add(retryInterval)
+				statusErr := fmt.Errorf("repo sync panic: %v, retrying after %v",
+					panicErr, retryInterval)
+				if err := r.updateRepoStatusWithBackoff(panicCtx, repo,
+					RepositoryStatusError, statusErr, &nextSyncTime); err != nil {
+					log.Error(err, "Failed to update repository status after panic recovery")
+				}
+			}
+		}()
+		// Use background context for async operation (prevents cancellation)
+		asyncCtx := ctrl.LoggerInto(context.Background(), log)
+		// Pass original request ID
+		asyncCtx = pctx.WithRequestID(asyncCtx, pctx.GetRequestID(ctx))
+		// Make a copy to avoid race conditions with caller's repo object
+		repoCopy := repo.DeepCopy()
+		sync := &Sync{reconciler: r}
+		sync.PerformAsyncSync(asyncCtx, repoCopy)
+	}()
+
 	// Requeue after health check frequency to allow health checks between full syncs
 	// The decision logic will determine when next full sync is actually due
-	log.V(2).Info("Full sync launched in background, requeuing for next health check", "requeueAfter", r.HealthCheckFrequency)
-	return ctrl.Result{RequeueAfter: r.HealthCheckFrequency}, nil
+	log.V(2).Info("Full sync launched in background, requeuing for next health check", "requeueAfter", r.Cfg.HealthCheckFrequency.Duration)
+	return ctrl.Result{RequeueAfter: r.Cfg.HealthCheckFrequency.Duration}, nil
 }
 
 func (r *RepositoryReconciler) Name() string { return reconcilerName }
@@ -387,7 +370,7 @@ func (r *RepositoryReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 	// Initialize sync limiter
 	r.InitializeSyncLimiter()
-	log.Info("Sync limiter initialized", "maxConcurrentSyncs", r.MaxConcurrentSyncs)
+	log.Info("Sync limiter initialized", "maxConcurrentSyncs", r.Cfg.MaxConcurrentSyncs)
 
 	// Create cache if not already injected (standalone mode)
 	if r.Cache == nil {
@@ -420,7 +403,7 @@ func (r *RepositoryReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			},
 		})).
 		WithOptions(controller.Options{
-			MaxConcurrentReconciles: r.MaxConcurrentReconciles,
+			MaxConcurrentReconciles: r.Cfg.MaxConcurrentReconciles,
 		}).
 		Named("repository").
 		Complete(r)

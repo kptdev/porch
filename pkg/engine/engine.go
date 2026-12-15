@@ -25,6 +25,7 @@ import (
 	porchapi "github.com/kptdev/porch/api/porch/v1alpha1"
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
 	apiutil "github.com/kptdev/porch/api/util"
+	configtypes "github.com/kptdev/porch/config/types"
 	cachetypes "github.com/kptdev/porch/pkg/cache/types"
 	"github.com/kptdev/porch/pkg/lifecycle"
 	scheduler "github.com/kptdev/porch/pkg/renderscheduler"
@@ -80,7 +81,7 @@ func NewCaDEngine(opts ...EngineOption) (CaDEngine, error) {
 type cadEngine struct {
 	cache cachetypes.Cache
 
-	lifecyclePolicy lifecycle.Options
+	lifecyclePolicy configtypes.LifecycleOptions
 
 	userInfoProvider repository.UserInfoProvider
 	watcherManager   *watcherManager
@@ -174,7 +175,7 @@ func (cad *cadEngine) CreatePackageRevision(ctx context.Context, repositoryObj *
 
 	var revs []repository.PackageRevision
 	for _, rev := range sameRepoRevs {
-		if rev.Key().PkgKey.Package == newPr.Spec.PackageName {
+		if rev.Key().PkgKey.ToPkgPathname() == newPr.Spec.PackageName {
 			revs = append(revs, rev)
 		}
 	}

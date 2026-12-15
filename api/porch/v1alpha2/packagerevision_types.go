@@ -216,6 +216,11 @@ type PackageRevisionStatus struct {
 	// to point to a new revision).
 	LastSubpackageOperationHash string `json:"lastSubpackageOperationHash,omitempty"`
 
+	// SyncedPackageMetadataHash is a hash of spec.packageMetadata as last synced with the
+	// Kptfile in either direction. A spec that no longer matches it is a user edit.
+	// +optional
+	SyncedPackageMetadataHash string `json:"syncedPackageMetadataHash,omitempty"`
+
 	// PackageConditions from Kptfile. Set by KRM functions, used for ReadinessGates.
 	PackageConditions []PackageCondition `json:"packageConditions,omitempty"`
 

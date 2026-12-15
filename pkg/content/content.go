@@ -208,8 +208,10 @@ func (c *accessor) UpdateLifecycle(ctx context.Context, repoKey key.RepositoryKe
 // nextRevision returns one more than the highest published revision number of
 // the package identified by prKey -- i.e. the revision to assign when publishing.
 func (c *accessor) nextRevision(ctx context.Context, repo repository.Repository, prKey key.PackageRevisionKey) (int, error) {
+	// Fresh, so a revision published elsewhere is not numbered again.
 	revisions, err := repo.ListPackageRevisions(ctx, repository.ListPackageRevisionFilter{
-		Key: key.PackageRevisionKey{PkgKey: prKey.PkgKey},
+		Key:   key.PackageRevisionKey{PkgKey: prKey.PkgKey},
+		Fresh: true,
 	})
 	if err != nil {
 		return 0, err
@@ -300,27 +302,31 @@ func (c *accessor) findPackageRevision(ctx context.Context, repoKey key.Reposito
 	// e.g. "sub/folder/pkg" -> path="sub/folder", leafName="pkg"
 	pkgPath, leafName := key.SplitPackagePathName(pkg)
 
-	revisions, err := repo.ListPackageRevisions(ctx, repository.ListPackageRevisionFilter{
-		Key: key.PackageRevisionKey{
-			PkgKey:        key.PackageKey{Path: pkgPath, Package: leafName},
-			WorkspaceName: workspace,
-		},
-	})
-	if err != nil {
-		return nil, err
-	}
+	// On a miss, retry once with a fresh listing.
+	for _, fresh := range []bool{false, true} {
+		revisions, err := repo.ListPackageRevisions(ctx, repository.ListPackageRevisionFilter{
+			Key: key.PackageRevisionKey{
+				PkgKey:        key.PackageKey{Path: pkgPath, Package: leafName},
+				WorkspaceName: workspace,
+			},
+			Fresh: fresh,
+		})
+		if err != nil {
+			return nil, err
+		}
 
-	var matches []repository.PackageRevision
-	for _, rev := range revisions {
-		k := rev.Key()
-		if k.WorkspaceName == workspace && k.PkgKey.Package == leafName && k.PkgKey.Path == pkgPath {
-			matches = append(matches, rev)
+		var matches []repository.PackageRevision
+		for _, rev := range revisions {
+			k := rev.Key()
+			if k.WorkspaceName == workspace && k.PkgKey.Package == leafName && k.PkgKey.Path == pkgPath {
+				matches = append(matches, rev)
+			}
+		}
+		if len(matches) > 0 {
+			return selectPackageRevisionForWorkspace(matches), nil
 		}
 	}
-	if len(matches) == 0 {
-		return nil, fmt.Errorf("package revision %s/%s not found in repository %s", pkg, workspace, repoKey)
-	}
-	return selectPackageRevisionForWorkspace(matches), nil
+	return nil, fmt.Errorf("package revision %s/%s not found in repository %s", pkg, workspace, repoKey)
 }
 
 // selectPackageRevisionForWorkspace picks the package revision row that represents the

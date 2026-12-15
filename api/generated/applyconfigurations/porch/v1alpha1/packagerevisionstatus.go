@@ -37,6 +37,8 @@ type PackageRevisionStatusApplyConfiguration struct {
 	Deployment *bool                         `json:"deployment,omitempty"`
 	Conditions []ConditionApplyConfiguration `json:"conditions,omitempty"`
 	// ResourcesSizeBytes is the total file size, in bytes, of the package revision's resources.
+	//
+	// TODO: switch to datasize
 	ResourcesSizeBytes *int64 `json:"resourcesSizeBytes,omitempty"`
 }
 

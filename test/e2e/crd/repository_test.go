@@ -16,6 +16,8 @@ package crd
 
 import (
 	"fmt"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -362,6 +364,38 @@ var _ = Describe("Repository", Ordered, Label("infra"), func() {
 		}).WithTimeout(180 * time.Second).WithPolling(5 * time.Second).Should(Succeed()) // longer timeout — DNS resolution for invalid host
 	})
 
+	// Opt-in: set E2E_REPO_BURST above the controller's repositories.maxConcurrentSyncs.
+	It("should bring a burst of new repositories to Ready", func() {
+		v := os.Getenv("E2E_REPO_BURST")
+		if v == "" {
+			Skip("set E2E_REPO_BURST to run")
+		}
+		burst, err := strconv.Atoi(v)
+		Expect(err).NotTo(HaveOccurred(), "E2E_REPO_BURST must be an integer")
+
+		names := make([]string, burst)
+		for i := range names {
+			names[i] = fmt.Sprintf("sync-burst-%d", i)
+			recreateGiteaRepo(names[i])
+			DeferCleanup(deleteGiteaRepo, names[i])
+			DeferCleanup(cleanupRepo, env.Ctx, env.Namespace, names[i])
+		}
+
+		By(fmt.Sprintf("registering %d repositories in parallel", burst))
+		start := time.Now()
+		fns := make([]func() error, burst)
+		for i, name := range names {
+			fns[i] = func() error {
+				registerV1Alpha2Repo(env.Ctx, env.Namespace, name)
+				return nil
+			}
+		}
+		runInParallel(fns...)
+
+		// A repo over the sync limit used to wait a fixed 30s before retrying.
+		Expect(time.Since(start)).To(BeNumerically("<", 30*time.Second))
+	})
+
 	It("should default branch to main", func() {
 		By("creating a separate gitea repo for branch-default test")
 		createGiteaRepo("branch-default")
@@ -706,6 +740,53 @@ var _ = Describe("Repository", Ordered, Label("infra"), func() {
 		for _, pr := range list2.Items {
 			Expect(pr.Namespace).To(Equal(ns2))
 		}
+	})
+
+	// Listings are served from the local clone, so a revision published through one
+	// Repository must still be seen when another Repository on the same git repo publishes.
+	It("should number revisions published through two Repositories on one git repo", func() {
+		const (
+			repoName = "shared-publish"
+			pkg      = "shared-pkg"
+		)
+		ns2 := env.Namespace + "-shared"
+
+		// Recreate: tags from a prior run would otherwise be discovered at registration.
+		recreateGiteaRepo(repoName)
+		DeferCleanup(deleteGiteaRepo, repoName)
+		Expect(k8sClient.Create(env.Ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns2}})).To(Succeed())
+		DeferCleanup(func() {
+			removePackageRevisionFinalizers(env.Ctx, ns2)
+			k8sClient.Delete(env.Ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns2}})
+		})
+
+		By("registering the same git repo in two namespaces")
+		registerV1Alpha2Repo(env.Ctx, env.Namespace, repoName)
+		DeferCleanup(cleanupRepo, env.Ctx, env.Namespace, repoName)
+		registerV1Alpha2Repo(env.Ctx, ns2, repoName)
+		DeferCleanup(cleanupRepo, env.Ctx, ns2, repoName)
+
+		By("creating a draft of the same package through each Repository")
+		pr1 := newPackageRevision(env.Namespace, repoName, pkg, "ws1", withInit("first tenant"))
+		Expect(k8sClient.Create(env.Ctx, pr1)).To(Succeed())
+		DeferCleanup(deletePackage, env.Ctx, pr1)
+		pr2 := newPackageRevision(ns2, repoName, pkg, "ws2", withInit("second tenant"))
+		Expect(k8sClient.Create(env.Ctx, pr2)).To(Succeed())
+		DeferCleanup(deletePackage, env.Ctx, pr2)
+		waitForReady(env.Ctx, pr1)
+		waitForReady(env.Ctx, pr2)
+
+		By("publishing through the first Repository")
+		publishPackage(env.Ctx, pr1)
+		Expect(pr1.Status.Revision).To(Equal(1))
+
+		By("publishing through the second Repository, without a repository sync")
+		publishPackage(env.Ctx, pr2)
+		Expect(pr2.Status.Revision).To(Equal(2))
+
+		Eventually(func() []string {
+			return listGiteaTags(repoName)
+		}).WithTimeout(defaultTimeout).Should(ContainElements(pkg+"/v1", pkg+"/v2"))
 	})
 
 	It("should set latest-revision label correctly on discovered packages", func() {

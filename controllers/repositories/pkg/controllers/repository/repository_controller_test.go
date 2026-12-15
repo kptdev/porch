@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	api "github.com/kptdev/porch/api/porchconfig/v1alpha1"
+	configtypes "github.com/kptdev/porch/config/types"
 	mockclient "github.com/kptdev/porch/test/mockery/mocks/external/sigs.k8s.io/controller-runtime/pkg/client"
 	cachetypes "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/cache/types"
 	mockrepo "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/repository"
@@ -64,10 +65,12 @@ func setupSuccessfulSync(t *testing.T, ctx context.Context, mockCache *cachetype
 
 func newTestReconciler(mockClient *mockclient.MockClient, mockCache *cachetypes.MockCache) *RepositoryReconciler {
 	r := &RepositoryReconciler{
-		Client:               mockClient,
-		Cache:                mockCache,
-		HealthCheckFrequency: 5 * time.Minute,
-		FullSyncFrequency:    1 * time.Hour,
+		Client: mockClient,
+		Cache:  mockCache,
+		Cfg: configtypes.RepositoryController{
+			HealthCheckFrequency: configtypes.DurationFrom(5 * time.Minute),
+			FullSyncFrequency:    configtypes.DurationFrom(1 * time.Hour),
+		},
 	}
 	r.InitializeSyncLimiter()
 	return r
@@ -437,7 +440,12 @@ func TestPerformOpenOnly(t *testing.T) {
 
 		// No cache calls expected: the limiter is full so we must requeue before
 		// doing any git network I/O.
-		r := &RepositoryReconciler{Client: mockClient, Cache: mockCache, MaxConcurrentSyncs: 1}
+		r := &RepositoryReconciler{
+			Cfg: configtypes.RepositoryController{
+				MaxConcurrentSyncs: 1,
+			},
+			Client: mockClient, Cache: mockCache,
+		}
 		r.InitializeSyncLimiter()
 		r.syncLimiter <- struct{}{} // Fill the single slot.
 
@@ -458,17 +466,22 @@ func TestPerformFullSync(t *testing.T) {
 
 	t.Run("capacity exceeded", func(t *testing.T) {
 		mockClient := mockclient.NewMockClient(t)
-		setupMockStatusWriter(t, mockClient, nil) // For sync in progress
-		setupMockStatusWriter(t, mockClient, nil) // For capacity exceeded
+		// No status writes expected: a repo waiting for a slot leaves status untouched.
 
-		r := &RepositoryReconciler{Client: mockClient, MaxConcurrentSyncs: 1}
+		r := &RepositoryReconciler{
+			Cfg: configtypes.RepositoryController{
+				MaxConcurrentSyncs: 1,
+			},
+			Client: mockClient,
+		}
 		r.InitializeSyncLimiter()
 		r.syncLimiter <- struct{}{} // Fill the limiter
 
 		result, err := r.performFullSync(ctx, repo)
 
 		assert.NoError(t, err)
-		assert.Equal(t, 30*time.Second, result.RequeueAfter)
+		assert.GreaterOrEqual(t, result.RequeueAfter, syncCapacityRetryMin)
+		assert.Less(t, result.RequeueAfter, syncCapacityRetryMin+syncCapacityRetryJitter)
 		<-r.syncLimiter // Clean up
 	})
 
@@ -481,6 +494,7 @@ func TestPerformFullSync(t *testing.T) {
 
 		_, err := r.performFullSync(ctx, repo)
 		assert.Error(t, err)
+		assert.Empty(t, r.syncLimiter, "slot must be released when the status update fails")
 	})
 }
 
@@ -549,4 +563,96 @@ func TestReconcileSyncInProgress(t *testing.T) {
 	assert.NoError(t, err)
 	assert.True(t, result.Requeue)
 	assert.Equal(t, time.Duration(0), result.RequeueAfter)
+}
+
+// Regression: a repo rejected for sync capacity used to be marked Ready=False/Error,
+// which blocked its full sync until the 30s error-retry interval had elapsed.
+func TestSyncCapacityRejectionDoesNotBlockNextSync(t *testing.T) {
+	ctx := t.Context()
+	stale := metav1.NewTime(time.Now().Add(-2 * time.Hour))
+
+	newRepo := createTestRepo("new-repo", "test-ns")
+
+	scheduledRepo := createTestRepo("scheduled-repo", "test-ns")
+	scheduledRepo.Status.ObservedGeneration = scheduledRepo.Generation
+	scheduledRepo.Status.LastFullSyncTime = &stale
+	scheduledRepo.Status.Conditions = []metav1.Condition{{
+		Type:               api.RepositoryReady,
+		Status:             metav1.ConditionTrue,
+		Reason:             api.ReasonReady,
+		LastTransitionTime: stale,
+	}}
+
+	for name, repo := range map[string]*api.Repository{
+		"new repository":      newRepo,
+		"scheduled full sync": scheduledRepo,
+	} {
+		t.Run(name, func(t *testing.T) {
+			// No status expectations: any status write fails the test.
+			mockClient := mockclient.NewMockClient(t)
+			r := newTestReconciler(mockClient, cachetypes.NewMockCache(t))
+			r.Cfg.MaxConcurrentSyncs = 1
+			r.InitializeSyncLimiter()
+			r.coldStartRepos.Store(repo.Namespace+"/"+repo.Name, true)
+			before := repo.DeepCopy()
+
+			assert.Equal(t, OperationFullSync, r.determineSyncDecision(ctx, repo).Type)
+
+			r.syncLimiter <- struct{}{}
+			result, err := r.performFullSync(ctx, repo)
+			assert.NoError(t, err)
+			assert.Less(t, result.RequeueAfter, syncCapacityRetryMin+syncCapacityRetryJitter)
+			assert.Len(t, r.syncLimiter, 1, "rejected sync must not hold a slot")
+			assert.Equal(t, before.Status, repo.Status, "rejected sync must not change status")
+			<-r.syncLimiter
+
+			decision := r.determineSyncDecision(ctx, repo)
+			assert.Equal(t, OperationFullSync, decision.Type)
+			assert.True(t, decision.SyncNecessary)
+		})
+	}
+}
+
+// Regression: a recovered repo that could not get a sync slot must keep its
+// Error status, so the catch-up sync is retried rather than deferred to the schedule.
+func TestSyncCapacityRejectionKeepsErrorRecoveryPending(t *testing.T) {
+	ctx := t.Context()
+	recent := metav1.NewTime(time.Now().Add(-10 * time.Minute))
+
+	repo := createTestRepo("recovering-repo", "test-ns")
+	repo.Status.ObservedGeneration = repo.Generation
+	repo.Status.LastFullSyncTime = &recent
+	repo.Status.Conditions = []metav1.Condition{{
+		Type:               api.RepositoryReady,
+		Status:             metav1.ConditionFalse,
+		Reason:             api.ReasonError,
+		Message:            "error",
+		LastTransitionTime: recent,
+	}}
+
+	// No status expectations: any status write fails the test.
+	mockClient := mockclient.NewMockClient(t)
+	mockCache := cachetypes.NewMockCache(t)
+	mockCache.EXPECT().CheckRepositoryConnectivity(ctx, repo).Return(nil)
+
+	r := newTestReconciler(mockClient, mockCache)
+	r.Cfg.MaxConcurrentSyncs = 1
+	r.InitializeSyncLimiter()
+	r.coldStartRepos.Store(repo.Namespace+"/"+repo.Name, true)
+	before := repo.DeepCopy()
+
+	decision := r.determineSyncDecision(ctx, repo)
+	assert.Equal(t, OperationHealthCheck, decision.Type)
+	assert.True(t, decision.SyncNecessary)
+
+	r.syncLimiter <- struct{}{}
+	result, err := r.performHealthCheckSync(ctx, repo)
+	assert.NoError(t, err)
+	assert.Less(t, result.RequeueAfter, syncCapacityRetryMin+syncCapacityRetryJitter)
+	assert.Equal(t, before.Status, repo.Status, "rejected catch-up must not change status")
+	<-r.syncLimiter
+
+	decision = r.determineSyncDecision(ctx, repo)
+	assert.Equal(t, OperationHealthCheck, decision.Type)
+	assert.True(t, decision.SyncNecessary, "catch-up must still be due")
 }

@@ -195,6 +195,8 @@ type PackageRevisionStatus struct {
 	Conditions []Condition `json:"conditions,omitempty"`
 
 	// ResourcesSizeBytes is the total file size, in bytes, of the package revision's resources.
+	//
+	// TODO: switch to datasize
 	ResourcesSizeBytes int64 `json:"resourcesSizeBytes,omitempty"`
 }
 
