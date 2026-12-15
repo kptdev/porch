@@ -16,11 +16,15 @@ package porch
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/kptdev/porch/api/porch/key"
 	porchapi "github.com/kptdev/porch/api/porch/v1alpha1"
 	"github.com/kptdev/porch/internal/telemetry"
+	cachetypes "github.com/kptdev/porch/pkg/cache/types"
 	"github.com/kptdev/porch/pkg/repository"
 	pctx "github.com/kptdev/porch/pkg/util/context"
 	"go.opentelemetry.io/otel"
@@ -426,22 +430,82 @@ func creationConflictError(newApiPkgRev *porchapi.PackageRevision) error {
 	)
 }
 
-func (r *packageRevisions) checkIfUpstreamIsReferenced(ctx context.Context, apiPkgRev *porchapi.PackageRevision) error {
-	klog.Infof("[API] Checking if upstream PackageRevision is referenced: %s", apiPkgRev.Name)
+// maxBlockersListed caps how many dependents a refused deletion lists.
+const maxBlockersListed = 20
+
+// checkIfUpstreamIsReferenced refuses deletion while dependents exist, and names them. Fails closed.
+func (r *packageCommon) checkIfUpstreamIsReferenced(ctx context.Context, apiPkgRev *porchapi.PackageRevision) error {
+	klog.V(3).InfoS("[API] Checking if upstream PackageRevision is referenced", pctx.LogMetadataFrom(ctx)...)
 	ns, _ := genericapirequest.NamespaceFrom(ctx)
-	downstream, err := r.cad.FindAllUpstreamReferencesInRepositories(ctx, ns, apiPkgRev.Name)
+	// One extra, to detect truncation.
+	refs, err := r.cad.FindAllUpstreamReferencesInRepositories(ctx, ns, apiPkgRev.Name, maxBlockersListed+1)
 	if err != nil {
-		klog.Warningf("[API] Failed to check if upstream is referenced for PackageRevision %s: %v", apiPkgRev.Name, err)
-		return apierrors.NewInternalError(fmt.Errorf("failed to check upstream references: %w", err))
+		klog.ErrorS(err, "[API] Failed to check if upstream is referenced for PackageRevision", pctx.LogMetadataFrom(ctx)...)
+		return apierrors.NewInternalError(fmt.Errorf("cannot verify upstream references (retry later): %w", err))
+	}
+	if len(refs) == 0 {
+		klog.V(3).InfoS("[API] PackageRevision is not referenced as upstream", pctx.LogMetadataFrom(ctx)...)
+		return nil
 	}
 
-	if downstream != "" {
-		klog.Infof("[API] PackageRevision %s is referenced as upstream by: %s", apiPkgRev.Name, downstream)
-		return apierrors.NewForbidden(
-			porchapi.Resource("packagerevisions"),
-			apiPkgRev.Name,
-			fmt.Errorf("cannot delete package revision, it is referenced as upstream by: %s", downstream))
+	klog.V(3).InfoS("[API] PackageRevision is referenced as upstream",
+		pctx.LogMetadataFromWithExtras(ctx, blockerLogFields(refs)...)...)
+	return apierrors.NewForbidden(porchapi.Resource("packagerevisions"), apiPkgRev.Name,
+		errors.New(blockedMessage(ns, refs)))
+}
+
+// maxBlockersLogged caps how many dependents are named in a log line. It is lower than
+// maxBlockersListed because the full list is already returned to the client.
+const maxBlockersLogged = 5
+
+// blockerLogFields returns key/value pairs for logging: the dependents found (capped
+// at maxBlockersLogged names) and, when names were left out, how many were omitted.
+func blockerLogFields(refs []cachetypes.DownstreamReference) []any {
+	shown := refs
+	if len(shown) > maxBlockersLogged {
+		shown = shown[:maxBlockersLogged]
 	}
-	klog.Infof("[API] PackageRevision %s is not referenced as upstream", apiPkgRev.Name)
-	return nil
+	names := make([]string, 0, len(shown))
+	for _, ref := range shown {
+		name := ref.Name
+		if ref.Subpackage != "" {
+			name += " (subpackage " + ref.Subpackage + ")"
+		}
+		names = append(names, name)
+	}
+	fields := []any{"referencedBy", len(refs), "blockers", names}
+	if omitted := len(refs) - len(shown); omitted > 0 {
+		fields = append(fields, "blockersOmitted", omitted)
+	}
+	return fields
+}
+
+// blockedMessage lists the dependents and the remedy.
+func blockedMessage(namespace string, refs []cachetypes.DownstreamReference) string {
+	truncated := len(refs) > maxBlockersListed
+	if truncated {
+		refs = refs[:maxBlockersListed]
+	}
+	viaSubpackage := false
+	blockers := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		blocker := namespace + "/" + ref.Name
+		if ref.Subpackage != "" {
+			viaSubpackage = true
+			blocker += " (subpackage " + ref.Subpackage + ")"
+		}
+		blockers = append(blockers, blocker)
+	}
+
+	count := strconv.Itoa(len(blockers))
+	list := strings.Join(blockers, ", ")
+	if truncated {
+		count = "more than " + count
+		list += ", ..."
+	}
+	remedy := "To release it, delete the dependents"
+	if viaSubpackage {
+		remedy += ", or remove or upgrade the subpackage in a Draft dependent"
+	}
+	return fmt.Sprintf("PackageRevision referenced by %s downstream package(s): %s. %s, then retry", count, list, remedy)
 }

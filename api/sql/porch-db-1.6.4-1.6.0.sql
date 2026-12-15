@@ -59,3 +59,7 @@ ALTER TABLE package_revisions
 
 -- The v1alpha2 PRRStore tables (package_revision_resources, prr_resource_versions)
 -- are left in place: dropping them would delete package content.
+
+DROP TABLE IF EXISTS package_dependents_state;
+DROP INDEX IF EXISTS idx_package_dependents_dependent;
+DROP TABLE IF EXISTS package_dependents;
