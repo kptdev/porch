@@ -8,7 +8,6 @@ StatefulSet in `deployments/porch/3-porch-postgres-bundle.yaml`.
 
 - Kubernetes cluster with default StorageClass (for CNPG PVCs)
 - [kubectl](https://kubernetes.io/docs/tasks/tools/#kubectl)
-- [Helm](https://helm.sh/docs/intro/install/) (for operator install)
 
 ## Install order
 
@@ -20,9 +19,10 @@ StatefulSet in `deployments/porch/3-porch-postgres-bundle.yaml`.
 
    Or: `make install-cnpg`
 
-   Without Helm, apply a pinned operator manifest from the
-   [CNPG releases](https://github.com/cloudnative-pg/cloudnative-pg/releases)
-   (for example `kubectl apply --server-side -f cnpg-<version>.yaml`).
+   This downloads the pinned release manifest from
+   [CloudNativePG releases](https://github.com/cloudnative-pg/cloudnative-pg/releases)
+   (same approach as MetalLB in `scripts/dev/setup-dev-env.sh`) and applies it
+   with `kubectl apply --server-side`.
 
 2. **Porch deployment package** with CNPG database bundle:
 
@@ -46,7 +46,7 @@ StatefulSet in `deployments/porch/3-porch-postgres-bundle.yaml`.
 
 | File | Purpose |
 |------|---------|
-| `install-cnpg.sh` | Installs CNPG operator into `cnpg-system` via Helm |
+| `install-cnpg.sh` | Installs CNPG operator into `cnpg-system` from pinned upstream YAML |
 | `porch-postgresql-cluster.yaml` | `Cluster` + secrets/config for Porch in `porch-system` |
 
 The deployment blueprint swaps this file in place of the Bitnami postgres bundle
@@ -78,5 +78,5 @@ when deploying monitoring.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PORCH_POSTGRES_BACKEND` | `bitnami` | `cnpg` to use this bundle |
-| `CNPG_CHART_VERSION` | `0.29.2` | Helm chart version for operator |
-| `CNPG_NAMESPACE` | `cnpg-system` | Operator namespace |
+| `CNPG_OPERATOR_VERSION` | `1.29.2` | Upstream operator manifest version |
+| `CNPG_NAMESPACE` | `cnpg-system` | Operator namespace (defined in manifest) |

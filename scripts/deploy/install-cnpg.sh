@@ -13,25 +13,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Installs the CloudNativePG operator into the current cluster via Helm.
-# Usage: ./install-cnpg.sh [--version <version>] [--namespace <ns>] [--help]
-#
-# The operator is installed cluster-wide. By default it is placed in the
-# cnpg-system namespace. After this script succeeds, you can create CNPG
-# Cluster resources in any namespace.
+# Installs the CloudNativePG operator from a pinned upstream release manifest.
+# Usage: ./install-cnpg.sh [--version <operator-version>] [--help]
 
 set -e
 set -u
 set -o pipefail
 
-CNPG_CHART_VERSION="${CNPG_CHART_VERSION:-0.29.2}"
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+git_root="$(cd "${script_dir}/../.." && pwd)"
+
+CNPG_OPERATOR_VERSION="${CNPG_OPERATOR_VERSION:-1.29.2}"
 CNPG_NAMESPACE="${CNPG_NAMESPACE:-cnpg-system}"
-CNPG_RELEASE_NAME="${CNPG_RELEASE_NAME:-cloudnative-pg}"
 TIMEOUT="${CNPG_INSTALL_TIMEOUT:-500s}"
 
-HELM_REPO_NAME="cnpg"
-HELM_REPO_URL="https://cloudnative-pg.github.io/charts"
-CHART_NAME="cloudnative-pg"
+CNPG_RELEASE_BRANCH="release-${CNPG_OPERATOR_VERSION%.*}"
+MANIFEST_URL="https://raw.githubusercontent.com/cloudnative-pg/cloudnative-pg/${CNPG_RELEASE_BRANCH}/releases/cnpg-${CNPG_OPERATOR_VERSION}.yaml"
+BUILD_DIR="${git_root}/.build/cnpg-operator"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -44,19 +42,22 @@ usage() {
   cat <<EOF
 Usage: $0 [OPTIONS]
 
-Installs the CloudNativePG operator (https://cloudnative-pg.io) into the
-current Kubernetes cluster using Helm.
+Installs the CloudNativePG operator (https://cloudnative-pg.io) from the
+pinned release manifest:
+  ${MANIFEST_URL}
 
 OPTIONS:
-  --version <version>     Helm chart version to install (default: ${CNPG_CHART_VERSION})
-  --namespace <namespace> Operator namespace (default: ${CNPG_NAMESPACE})
-  --release <name>        Helm release name (default: ${CNPG_RELEASE_NAME})
-  --timeout <duration>    Helm wait timeout (default: ${TIMEOUT})
+  --version <version>     Operator version to install (default: ${CNPG_OPERATOR_VERSION})
   --help, -h              Show this help message
+
+ENVIRONMENT:
+  CNPG_OPERATOR_VERSION   Same as --version
+  CNPG_NAMESPACE          Operator namespace (default: cnpg-system, fixed in manifest)
+  CNPG_INSTALL_TIMEOUT    kubectl wait timeout (default: ${TIMEOUT})
 
 EXAMPLES:
   $0
-  CNPG_CHART_VERSION=0.28.0 $0
+  CNPG_OPERATOR_VERSION=1.26.3 $0
 EOF
 }
 
@@ -64,19 +65,9 @@ parse_args() {
   while [[ $# -gt 0 ]]; do
     case $1 in
       --version)
-        CNPG_CHART_VERSION="${2:?'--version requires an argument'}"
-        shift 2
-        ;;
-      --namespace)
-        CNPG_NAMESPACE="${2:?'--namespace requires an argument'}"
-        shift 2
-        ;;
-      --release)
-        CNPG_RELEASE_NAME="${2:?'--release requires an argument'}"
-        shift 2
-        ;;
-      --timeout)
-        TIMEOUT="${2:?'--timeout requires an argument'}"
+        CNPG_OPERATOR_VERSION="${2:?'--version requires an argument'}"
+        CNPG_RELEASE_BRANCH="release-${CNPG_OPERATOR_VERSION%.*}"
+        MANIFEST_URL="https://raw.githubusercontent.com/cloudnative-pg/cloudnative-pg/${CNPG_RELEASE_BRANCH}/releases/cnpg-${CNPG_OPERATOR_VERSION}.yaml"
         shift 2
         ;;
       --help|-h)
@@ -93,11 +84,6 @@ parse_args() {
 }
 
 check_prerequisites() {
-  if ! command -v helm &>/dev/null; then
-    log_error "helm not found. Install helm: https://helm.sh/docs/intro/install/"
-    exit 1
-  fi
-
   if ! command -v kubectl &>/dev/null; then
     log_error "kubectl not found."
     exit 1
@@ -110,25 +96,37 @@ check_prerequisites() {
 }
 
 install_cnpg() {
-  log_info "Adding Helm repo '${HELM_REPO_NAME}'..."
-  helm repo add "${HELM_REPO_NAME}" "${HELM_REPO_URL}" --force-update
+  if kubectl get deploy -n "${CNPG_NAMESPACE}" cnpg-controller-manager &>/dev/null; then
+    log_info "CloudNativePG operator already installed (cnpg-controller-manager)"
+    kubectl wait --namespace "${CNPG_NAMESPACE}" deploy/cnpg-controller-manager \
+      --for=condition=available \
+      --timeout="${TIMEOUT}"
+    return
+  fi
 
-  log_info "Installing CloudNativePG chart v${CNPG_CHART_VERSION} (release: ${CNPG_RELEASE_NAME}, namespace: ${CNPG_NAMESPACE})..."
-  helm upgrade --install "${CNPG_RELEASE_NAME}" "${HELM_REPO_NAME}/${CHART_NAME}" \
-    --namespace "${CNPG_NAMESPACE}" \
-    --create-namespace \
-    --version "${CNPG_CHART_VERSION}" \
-    --timeout "${TIMEOUT}" \
-    --wait
+  rm -rf "${BUILD_DIR}"
+  mkdir -p "${BUILD_DIR}"
+  local manifest="${BUILD_DIR}/cnpg-${CNPG_OPERATOR_VERSION}.yaml"
+
+  log_info "Downloading operator manifest v${CNPG_OPERATOR_VERSION}..."
+  curl -sSfL -o "${manifest}" "${MANIFEST_URL}"
+
+  log_info "Applying operator manifest (server-side)..."
+  kubectl apply --server-side -f "${manifest}"
+
+  log_info "Waiting for cnpg-controller-manager..."
+  kubectl wait --namespace "${CNPG_NAMESPACE}" deploy/cnpg-controller-manager \
+    --for=condition=available \
+    --timeout="${TIMEOUT}"
 }
 
 main() {
   parse_args "$@"
   check_prerequisites
 
-  log_info "CloudNativePG chart version : ${CNPG_CHART_VERSION}"
-  log_info "Namespace                   : ${CNPG_NAMESPACE}"
-  log_info "Cluster                     : $(kubectl config current-context 2>/dev/null || echo '<unknown>')"
+  log_info "CloudNativePG operator version : ${CNPG_OPERATOR_VERSION}"
+  log_info "Namespace                    : ${CNPG_NAMESPACE}"
+  log_info "Cluster                      : $(kubectl config current-context 2>/dev/null || echo '<unknown>')"
 
   install_cnpg
 

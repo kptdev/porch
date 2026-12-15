@@ -21,8 +21,8 @@ metadata:
     app.kubernetes.io/instance: porch
     app.kubernetes.io/component: primary
 spec:
-  instances: 1 # kpt-set: ${postgresInstances}
-  enablePDB: false # kpt-set: ${postgresEnablePDB}
+  instances: 1
+  enablePDB: false
   imageName: "ghcr.io/cloudnative-pg/postgresql:17"
   postgresql:
     parameters:
@@ -107,6 +107,8 @@ type: Opaque
 data:
   DB_USER: "cG9yY2g="
   DB_PASSWORD: "cG9yY2g="
+  DB_HOST: "cG9yY2gtcG9zdGdyZXNxbC1ydw=="
+  DB_SSL_MODE: "cmVxdWlyZQ=="
 
 ---
 apiVersion: v1
@@ -161,7 +163,7 @@ data:
         default_ws_name TEXT NOT NULL,
         meta            TEXT NOT NULL,
         spec            TEXT NOT NULL,
-        updated         TIMESTAMPTZ,
+        updated         TIMESTAMP,
         updatedby       TEXT,
         deployment      BOOLEAN,
         PRIMARY KEY (k8s_name_space, k8s_name)
@@ -186,7 +188,7 @@ data:
         package_path   TEXT NOT NULL,
         meta           TEXT NOT NULL,
         spec           TEXT NOT NULL,
-        updated        TIMESTAMPTZ NOT NULL,
+        updated        TIMESTAMP NOT NULL,
         updatedby      TEXT NOT NULL,
         PRIMARY KEY (k8s_name_space, k8s_name),
         CONSTRAINT fk_repository
@@ -214,7 +216,7 @@ data:
         revision         INTEGER NOT NULL,
         meta             TEXT NOT NULL,
         spec             TEXT NOT NULL,
-        updated          TIMESTAMPTZ NOT NULL,
+        updated          TIMESTAMP NOT NULL,
         updatedby        TEXT NOT NULL,
         lifecycle        TEXT CHECK (lifecycle IN ('Draft', 'Proposed', 'Published', 'DeletionProposed')) NOT NULL,
         ext_pr_id        TEXT NOT NULL,

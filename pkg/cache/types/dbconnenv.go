@@ -18,62 +18,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
-	"os"
-	"strings"
-
-	configtypes "github.com/kptdev/porch/config/types"
 )
-
-// DBCacheOptionsFromEnv builds DB cache connection options from standard Porch DB_* env vars.
-func DBCacheOptionsFromEnv() (configtypes.DBCacheOptions, error) {
-	driver := os.Getenv("DB_DRIVER")
-	if driver == "" {
-		driver = DefaultDBCacheDriver
-	}
-
-	host := os.Getenv("DB_HOST")
-	port := os.Getenv("DB_PORT")
-	name := os.Getenv("DB_NAME")
-	user := os.Getenv("DB_USER")
-	password := os.Getenv("DB_PASSWORD")
-	sslMode := strings.ToLower(os.Getenv("DB_SSL_MODE"))
-
-	if missing := missingDBCacheEnvVars(host, port, name, user, password, sslMode); len(missing) > 0 {
-		return configtypes.DBCacheOptions{}, fmt.Errorf("missing required environment variables: %v", missing)
-	}
-
-	dataSource, err := BuildDBCacheDataSource(driver, user, password, host, port, name, sslMode)
-	if err != nil {
-		return configtypes.DBCacheOptions{}, err
-	}
-
-	return configtypes.DBCacheOptions{
-		Driver:     driver,
-		DataSource: dataSource,
-	}, nil
-}
-
-func missingDBCacheEnvVars(host, port, name, user, password, sslMode string) []string {
-	missing := []string{}
-	if host == "" {
-		missing = append(missing, "DB_HOST")
-	}
-	if port == "" {
-		missing = append(missing, "DB_PORT")
-	}
-	if name == "" {
-		missing = append(missing, "DB_NAME")
-	}
-	if user == "" {
-		missing = append(missing, "DB_USER")
-	}
-	if sslMode == "" || sslMode == "disable" {
-		if password == "" {
-			missing = append(missing, "DB_PASSWORD")
-		}
-	}
-	return missing
-}
 
 // BuildDBCacheDataSource builds a driver-specific database connection string.
 func BuildDBCacheDataSource(driver, user, password, host, port, name, sslMode string) (string, error) {

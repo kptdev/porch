@@ -16,78 +16,37 @@ package cachetypes
 
 import (
 	"net/url"
-	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func TestDBCacheOptionsFromEnv(t *testing.T) {
-	dbEnvVars := []string{
-		"DB_DRIVER", "DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASSWORD", "DB_SSL_MODE",
-	}
-	clearDBEnv := func() {
-		for _, envVar := range dbEnvVars {
-			os.Unsetenv(envVar)
-		}
-	}
-
+func TestBuildDBCacheDataSource(t *testing.T) {
 	t.Run("pgx defaults", func(t *testing.T) {
-		clearDBEnv()
-		os.Setenv("DB_HOST", "db-host")
-		os.Setenv("DB_PORT", "5432")
-		os.Setenv("DB_NAME", "db-name")
-		os.Setenv("DB_USER", "db-user")
-		os.Setenv("DB_PASSWORD", "db-password")
-
-		opts, err := DBCacheOptionsFromEnv()
+		ds, err := BuildDBCacheDataSource(DefaultDBCacheDriver, "db-user", "db-password", "db-host", "5432", "db-name", "")
 		require.NoError(t, err)
-		assert.Equal(t, DefaultDBCacheDriver, opts.Driver)
-		assert.Equal(t, "postgres://db-user:db-password@db-host:5432/db-name?sslmode=disable", opts.DataSource)
+		assert.Equal(t, "postgres://db-user:db-password@db-host:5432/db-name?sslmode=disable", ds)
 	})
 
 	t.Run("pgx with SSL and password", func(t *testing.T) {
-		clearDBEnv()
-		os.Setenv("DB_HOST", "db-host")
-		os.Setenv("DB_PORT", "5432")
-		os.Setenv("DB_NAME", "db-name")
-		os.Setenv("DB_USER", "db-user")
-		os.Setenv("DB_PASSWORD", "db-password")
-		os.Setenv("DB_SSL_MODE", "verify-full")
-
-		opts, err := DBCacheOptionsFromEnv()
+		ds, err := BuildDBCacheDataSource("pgx", "db-user", "db-password", "db-host", "5432", "db-name", "verify-full")
 		require.NoError(t, err)
-		assert.Equal(t, "postgres://db-user:db-password@db-host:5432/db-name?sslmode=verify-full", opts.DataSource)
+		assert.Equal(t, "postgres://db-user:db-password@db-host:5432/db-name?sslmode=verify-full", ds)
 	})
 
 	t.Run("pgx with SSL without password", func(t *testing.T) {
-		clearDBEnv()
-		os.Setenv("DB_HOST", "db-host")
-		os.Setenv("DB_PORT", "5432")
-		os.Setenv("DB_NAME", "db-name")
-		os.Setenv("DB_USER", "db-user")
-		os.Setenv("DB_SSL_MODE", "require")
-
-		opts, err := DBCacheOptionsFromEnv()
+		ds, err := BuildDBCacheDataSource("pgx", "db-user", "", "db-host", "5432", "db-name", "require")
 		require.NoError(t, err)
-		assert.Equal(t, "postgres://db-user@db-host:5432/db-name?sslmode=require", opts.DataSource)
+		assert.Equal(t, "postgres://db-user@db-host:5432/db-name?sslmode=require", ds)
 	})
 
 	t.Run("pgx password with reserved URL characters", func(t *testing.T) {
-		clearDBEnv()
 		const password = "p@ss:w/rd#99%"
-		os.Setenv("DB_HOST", "db-host")
-		os.Setenv("DB_PORT", "5432")
-		os.Setenv("DB_NAME", "db-name")
-		os.Setenv("DB_USER", "db-user")
-		os.Setenv("DB_PASSWORD", password)
-		os.Setenv("DB_SSL_MODE", "require")
-
-		opts, err := DBCacheOptionsFromEnv()
+		ds, err := BuildDBCacheDataSource("pgx", "db-user", password, "db-host", "5432", "db-name", "require")
 		require.NoError(t, err)
 
-		parsed, err := url.Parse(opts.DataSource)
+		parsed, err := url.Parse(ds)
 		require.NoError(t, err)
 		gotPassword, ok := parsed.User.Password()
 		require.True(t, ok)
@@ -96,18 +55,11 @@ func TestDBCacheOptionsFromEnv(t *testing.T) {
 	})
 
 	t.Run("pgx disable ssl password with reserved URL characters", func(t *testing.T) {
-		clearDBEnv()
 		const password = "100%#broken"
-		os.Setenv("DB_HOST", "127.0.0.1")
-		os.Setenv("DB_PORT", "5432")
-		os.Setenv("DB_NAME", "porch")
-		os.Setenv("DB_USER", "porch")
-		os.Setenv("DB_PASSWORD", password)
-
-		opts, err := DBCacheOptionsFromEnv()
+		ds, err := BuildDBCacheDataSource("pgx", "porch", password, "127.0.0.1", "5432", "porch", "")
 		require.NoError(t, err)
 
-		parsed, err := url.Parse(opts.DataSource)
+		parsed, err := url.Parse(ds)
 		require.NoError(t, err)
 		gotPassword, ok := parsed.User.Password()
 		require.True(t, ok)
@@ -115,15 +67,9 @@ func TestDBCacheOptionsFromEnv(t *testing.T) {
 		assert.Equal(t, "disable", parsed.Query().Get("sslmode"))
 	})
 
-	t.Run("missing DB_PASSWORD without SSL", func(t *testing.T) {
-		clearDBEnv()
-		os.Setenv("DB_HOST", "db-host")
-		os.Setenv("DB_PORT", "5432")
-		os.Setenv("DB_NAME", "db-name")
-		os.Setenv("DB_USER", "db-user")
-
-		_, err := DBCacheOptionsFromEnv()
+	t.Run("unsupported driver", func(t *testing.T) {
+		_, err := BuildDBCacheDataSource("sqlite", "u", "p", "h", "1", "n", "")
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "DB_PASSWORD")
+		assert.Contains(t, err.Error(), "unsupported DB driver")
 	})
 }

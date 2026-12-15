@@ -49,7 +49,7 @@ make run-in-kind-db-cache
 make run-in-kind-db-cache-cnpg
 ```
 
-Requires Helm for the CNPG operator install. See [deployments/cnpg/README.md](https://github.com/kptdev/porch/blob/main/deployments/cnpg/README.md).
+See [deployments/cnpg/README.md](https://github.com/kptdev/porch/blob/main/deployments/cnpg/README.md) for the pinned operator manifest install (`make install-cnpg`).
 
 ## Verification
 
