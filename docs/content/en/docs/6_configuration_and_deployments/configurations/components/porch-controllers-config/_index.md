@@ -35,8 +35,8 @@ The Repository Controller supports these additional flags:
 ```bash
 args:
 - --reconcilers=repositories
-- --repositories.max-concurrent-reconciles=100
-- --repositories.max-concurrent-syncs=50
+- --repositories.max-concurrent-reconciles=200
+- --repositories.max-concurrent-syncs=100
 - --repositories.health-check-frequency=5m
 - --repositories.full-sync-frequency=1h
 - --repositories.cache-type=CR  # or DB
@@ -47,8 +47,8 @@ args:
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `max-concurrent-reconciles` | 100 | Parallel reconcile loops |
-| `max-concurrent-syncs` | 50 | Parallel sync operations |
+| `max-concurrent-reconciles` | 200 | Parallel reconcile loops |
+| `max-concurrent-syncs` | 100 | Parallel sync operations |
 | `health-check-frequency` | 5m | Lightweight connectivity checks |
 | `full-sync-frequency` | 1h | Complete repository sync |
 | `cache-type` | CR | Cache implementation (CR or DB) - see [Cache Configuration]({{% relref "/docs/6_configuration_and_deployments/configurations/cache.md" %}}) |
@@ -93,6 +93,7 @@ Adjust these parameters based on your deployment characteristics:
   - Higher values increase throughput but consume more resources
   - Start with defaults and adjust based on observed CPU/memory usage
   - Monitor controller logs for reconciliation delays
+  - Raise `max-concurrent-syncs` if many repositories are created at once
 
 - **Frequency settings** (`health-check-frequency`, `full-sync-frequency`):
   - More frequent checks detect issues faster but increase load
