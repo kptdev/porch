@@ -49,7 +49,7 @@ func NewPackageRevisionValidator(client client.Reader, policy configtypes.Lifecy
 
 // ValidateCreate validates creation of a PackageRevision.
 // Repo-discovered packages (Source == nil) can have any lifecycle (determined from git refs).
-// User-created packages (Source != nil) must have Draft or Proposed lifecycle on CREATE.
+// User-created packages (Source != nil) must have Draft lifecycle on CREATE.
 func (v *PackageRevisionValidator) ValidateCreate(ctx context.Context, obj *v1alpha2.PackageRevision) (admission.Warnings, error) {
 	// Subpackage operations are invalid on creates.
 	if obj.Spec.SubpackageOperation != nil {
@@ -77,10 +77,10 @@ func (v *PackageRevisionValidator) ValidateCreate(ctx context.Context, obj *v1al
 		return nil, fmt.Errorf("lifecycle is required on creation")
 	}
 
-	// User-created packages must start as Draft or Proposed
-	if lifecycle != v1alpha2.PackageRevisionLifecycleDraft &&
-		lifecycle != v1alpha2.PackageRevisionLifecycleProposed {
-		return nil, fmt.Errorf("lifecycle must be Draft or Proposed on creation, got %s", lifecycle)
+	// User-created packages must start as Draft: source, metadata sync and render are Draft-only,
+	// so a package created as Proposed could be approved without ever being built.
+	if lifecycle != v1alpha2.PackageRevisionLifecycleDraft {
+		return nil, fmt.Errorf("lifecycle must be Draft on creation, got %s; create a Draft, then propose it", lifecycle)
 	}
 
 	// Source reference existence (CopyFrom/CloneFrom/Upgrade targets) is validated at reconcile,

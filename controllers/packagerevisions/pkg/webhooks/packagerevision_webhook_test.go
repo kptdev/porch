@@ -978,7 +978,7 @@ func TestValidateCreateInvalidLifecycle(t *testing.T) {
 
 	_, err := validator.ValidateCreate(context.Background(), pr)
 	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "Draft or Proposed")
+	assert.Contains(t, err.Error(), "lifecycle must be Draft on creation")
 }
 
 // TestValidateCreateMissingLifecycle tests ValidateCreate rejects missing lifecycle for user-created packages.
@@ -1107,7 +1107,8 @@ func TestValidateCreateUserCreatedDraft(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-// TestValidateCreateUserCreatedProposed tests ValidateCreate accepts Proposed for user-created packages.
+// TestValidateCreateUserCreatedProposed tests ValidateCreate rejects Proposed for user-created packages,
+// because source, metadata sync and render only run on Drafts.
 func TestValidateCreateUserCreatedProposed(t *testing.T) {
 	scheme := runtime.NewScheme()
 	v1alpha2.AddToScheme(scheme)
@@ -1140,7 +1141,8 @@ func TestValidateCreateUserCreatedProposed(t *testing.T) {
 	}
 
 	_, err := validator.ValidateCreate(context.Background(), pr)
-	assert.NoError(t, err)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "lifecycle must be Draft on creation")
 }
 
 // TestValidateCreateUserCreatedMissingRepository tests ValidateCreate rejects missing repository for user-created packages.

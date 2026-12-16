@@ -15,7 +15,7 @@ When creating a PackageRevision, the webhook validates:
 
 **Repository** must exist in the same namespace and have the `porch.kpt.dev/v1alpha2-migration: "true"` annotation. If missing, you'll see the `Repository {namespace}/{name} not found` or `not enabled for v1alpha2` error messages. Add the annotation to the Repository resource.
 
-**Lifecycle** must be `Draft` or `Proposed`. Use `Draft` for work-in-progress or `Proposed` to request approval immediately. Creating directly as `Published` or `DeletionProposed` is rejected.
+**Lifecycle** must be `Draft`. Porch only builds and renders Drafts, so create the package as a `Draft`, then propose it once it is `Ready`. Unlike `v1alpha1`, creating directly as `Proposed` is rejected. Packages discovered from Git are not affected.
 
 **Source** must specify exactly one of: `init` (new), `cloneFrom` (clone), `copyFrom` (copy), or `upgrade` (upgrade). You'll get an error if none or multiple are set.
 
