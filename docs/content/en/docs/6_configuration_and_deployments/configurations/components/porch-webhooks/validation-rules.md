@@ -19,11 +19,17 @@ When creating a PackageRevision, the webhook validates:
 
 **Source** must specify exactly one of: `init` (new), `cloneFrom` (clone), `copyFrom` (copy), or `upgrade` (upgrade). You'll get an error if none or multiple are set.
 
+**Package and workspace names** follow the `v1alpha1` rules. `spec.workspaceName` must be an RFC 1123 label: lowercase letters, digits and `-`, at most 63 characters, with no dots. `spec.packageName` may use `/` as a separator and must be a valid label once the separators are removed, so a user-created package path is limited to 63 characters in total. For packages discovered from Git, the path and the basename are checked separately. A violation is rejected with `name validation failed`. Existing PackageRevisions are not affected.
+
 **Workspace** must be unique within the package. If you receive the `workspace 'drafting' already exists for package 'example-package'` error message, choose a different name or delete the existing draft.
 
 ### UPDATE
 
 **Immutable fields** (`spec.source`, `spec.packageName`, `spec.repository`, `spec.workspaceName`) cannot be changed after creation. If you need to change these, delete and recreate the PackageRevision.
+
+**Package metadata** (`spec.packageMetadata` labels and annotations) can only be changed on a `Draft`, because Porch only writes it to the Kptfile for Drafts. On any other lifecycle the edit is rejected, unless the same update moves a `Proposed` package back to `Draft`. A `Draft` cannot leave `Draft` until its latest metadata edit is in the Kptfile, which usually takes a few seconds. The Porch controllers are exempt, because they mirror the Kptfile into the CR. `metadata.labels` and `metadata.annotations` are ordinary Kubernetes metadata and are not managed by Porch.
+
+**Resource pushes** through the PackageRevisionResources API are only accepted for `Draft` packages, as in `v1alpha1`.
 
 **Lifecycle transitions** must follow the valid state machine: `Draft → Proposed → Published → DeletionProposed`, and `Published ↔ DeletionProposed`. By default, `Draft` cannot skip to `Published`; enable direct publication with `--allow-direct-publication-from-draft` on **porch-server** and `--packagerevisions.allow-direct-publication-from-draft` on **porch-controllers** (both must match). You cannot downgrade (e.g., `Published` back to `Draft`).
 
@@ -71,7 +77,9 @@ To change an immutable field, delete and recreate the Repository resource.
 
 **Invalid lifecycle transition**: The default path is Draft → Proposed → Published (`porchctl rpkg propose` then `porchctl rpkg approve`). Draft → Published is rejected unless `--allow-direct-publication-from-draft` is true on porch-server and `--packagerevisions.allow-direct-publication-from-draft` is true on porch-controllers.
 
-**Cannot change lifecycle during render**: Wait for rendering to complete by checking `kubectl describe packagerevision <name> -n namespace`, or push new content and retry.
+**Cannot change lifecycle during render**: Wait for rendering to complete by checking `kubectl describe packagerevision <name> -n namespace`, or push new content and retry. After a `spec.packageMetadata` edit, the error is `cannot change lifecycle until the spec.packageMetadata change is written to the Kptfile`; retry after a few seconds.
+
+**Proposed package stuck with `render not yet observed`**: Earlier Porch versions could leave a package `Ready=False` with this message after it was proposed straight after a metadata edit, or pushed to while `Proposed`. Move it back to `Draft`, wait for `Ready`, then propose it again.
 
 **Repository conflict**: List existing repositories with `kubectl get repositories -n namespace` and use a different branch, directory, or namespace for your new repository.
 

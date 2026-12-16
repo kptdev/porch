@@ -199,6 +199,7 @@ func TestUpdateV1Alpha2RepositoryFromPRRStore(t *testing.T) {
 			pr := args.Get(2).(*porchv1alpha2.PackageRevision)
 			pr.Name = "test-repo.1234567890.v1"
 			pr.Namespace = "default"
+			pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecycleDraft
 			if pr.Annotations == nil {
 				pr.Annotations = map[string]string{}
 			}
@@ -261,6 +262,7 @@ func TestUpdateV1Alpha2RepositoryAPICreatedDraftNotInCADEngine(t *testing.T) {
 			pr := args.Get(2).(*porchv1alpha2.PackageRevision)
 			pr.Name = "test-repo.1234567890.v1"
 			pr.Namespace = "default"
+			pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecycleDraft
 			if pr.Annotations == nil {
 				pr.Annotations = map[string]string{}
 			}
@@ -326,6 +328,7 @@ func TestUpdateV1Alpha2RepositoryPRRStoreWriteSucceeds(t *testing.T) {
 			pr := args.Get(2).(*porchv1alpha2.PackageRevision)
 			pr.Name = "test-repo.1234567890.v1"
 			pr.Namespace = "default"
+			pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecycleDraft
 			if pr.Annotations == nil {
 				pr.Annotations = map[string]string{}
 			}
