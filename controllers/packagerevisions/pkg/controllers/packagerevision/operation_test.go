@@ -53,17 +53,15 @@ func publishedUpstream(name string) porchv1alpha2.PackageRevision {
 }
 
 // cloneSourceOf returns the source of a package cloned from the named upstream
-// package revision. Upgrade tests give it to the package being upgraded, so that
-// the upgrade's old upstream is that package's actual upstream.
+// package revision.
 func cloneSourceOf(upstreamName string) *porchv1alpha2.PackageSource {
 	return &porchv1alpha2.PackageSource{CloneFrom: &porchv1alpha2.UpstreamPackage{
 		UpstreamRef: &porchv1alpha2.PackageRevisionRef{Name: upstreamName},
 	}}
 }
 
-// expectReadableCurrentPackage makes "downstream.pkg.v1", a published package
-// cloned from "upstream.pkg.v1", available to look up and to read. Upgrade tests
-// that fail at a later lookup use it, since the current package is read first.
+// expectReadableCurrentPackage makes published package "downstream.pkg.v1", cloned from
+// "upstream.pkg.v1", available to look up and read.
 func expectReadableCurrentPackage(t *testing.T, mc *mockclient.MockClient, cache *mockrepository.MockPackageContentAccess) {
 	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "downstream.pkg.v1"}, &porchv1alpha2.PackageRevision{}).
 		RunAndReturn(func(_ context.Context, k client.ObjectKey, obj client.Object, _ ...client.GetOption) error {

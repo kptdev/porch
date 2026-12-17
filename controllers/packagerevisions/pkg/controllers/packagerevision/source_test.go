@@ -1293,8 +1293,11 @@ func TestReconcileInitSourceCreateDraftFails(t *testing.T) {
 	assert.Equal(t, ctrl.Result{}, result)
 	// Should have both Ready=False and Rendered=False
 	require.Len(t, applied, 2)
-	assert.ElementsMatch(t, []string{porchv1alpha2.ConditionReady, porchv1alpha2.ConditionRendered},
-		[]string{applied[0].Type, applied[1].Type})
+
+	// Order of applying the conditions is specially important for Rendered and Ready
+	require.Equal(t, porchv1alpha2.ConditionRendered, applied[0].Type, "Condition \"Rendered\" should be applied first")
+	require.Equal(t, porchv1alpha2.ConditionReady, applied[1].Type, "Condition \"Ready\" should be applied second")
+
 	for _, c := range applied {
 		assert.Equal(t, metav1.ConditionFalse, c.Status)
 		assert.Equal(t, porchv1alpha2.ReasonFailed, c.Reason)

@@ -1491,9 +1491,8 @@ func TestV1Alpha2PreRunEDiscoverLoadsAll(t *testing.T) {
 	assert.Len(t, r.prs, 2)
 }
 
-// TestV1Alpha2UpgradeForceFlag checks that --force on a whole-package upgrade
-// reaches spec.source.upgrade.forceUpgrade of the package revision it creates,
-// and that it defaults to false.
+// TestV1Alpha2UpgradeForceFlag checks that --force sets
+// spec.source.upgrade.forceUpgrade, defaulting to false.
 func TestV1Alpha2UpgradeForceFlag(t *testing.T) {
 	ns := "ns"
 	origV1 := makeV2Pr(ns, "upstream-repo", "orig", 1, porchv1alpha2.PackageRevisionLifecyclePublished, nil)
@@ -1526,9 +1525,8 @@ func TestV1Alpha2UpgradeForceFlag(t *testing.T) {
 	}
 }
 
-// TestV1Alpha2SubpackageUpgradeForceFlag checks that --force on a subpackage
-// upgrade reaches spec.subpackageOperation.upgrade.forceUpgrade of the parent
-// package revision, and that it defaults to false.
+// TestV1Alpha2SubpackageUpgradeForceFlag checks that --force sets
+// spec.subpackageOperation.upgrade.forceUpgrade, defaulting to false.
 func TestV1Alpha2SubpackageUpgradeForceFlag(t *testing.T) {
 	const ns = "ns"
 	scheme, err := createV1Alpha2Scheme()

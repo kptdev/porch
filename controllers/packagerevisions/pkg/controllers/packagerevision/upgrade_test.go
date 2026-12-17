@@ -9,6 +9,7 @@ import (
 
 	"github.com/kptdev/porch/api/porch/key"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
+	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
 	mockclient "github.com/kptdev/porch/test/mockery/mocks/external/sigs.k8s.io/controller-runtime/pkg/client"
 	mockrepository "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/repository"
 	"github.com/stretchr/testify/assert"
@@ -408,9 +409,8 @@ func expectUpgradeGet(mc *mockclient.MockClient, name, repo, pkg, ws string, lif
 		})
 }
 
-// The content cache serves only the current package: if upgradePackage skipped
-// the upstream validation it would go on to read upstream content, which the
-// mock does not expect.
+// The cache serves only the current package, so skipping the upstream validation
+// fails the test on an unexpected upstream read.
 func TestUpgradePackageRejectsMismatchedUpstreams(t *testing.T) {
 	published := porchv1alpha2.PackageRevisionLifecyclePublished
 	upgrade := &porchv1alpha2.PackageUpgradeSpec{
@@ -509,11 +509,16 @@ func TestUpgradePackageValidatesUpstreamOrigin(t *testing.T) {
 	nestedV1 := upstreamPR("upstream", "network/basens", 1)
 	nestedV2 := upstreamPR("upstream", "network/basens", 2)
 	nestedSiblingV1 := upstreamPR("upstream", "network/other", 1)
-	// Old upstreams whose own git location cannot be compared with the local package's.
+	// Old upstream whose own git location cannot be compared with the local package's.
 	pkgV1NoSelfLock := upstreamPR("upstream", "pkg", 1)
 	pkgV1NoSelfLock.Status.SelfLock = nil
-	pkgV1UnmanagedSelfLock := upstreamPR("upstream", "pkg", 1)
-	pkgV1UnmanagedSelfLock.Status.SelfLock.Git.Ref = "main"
+	pkgV1NoRevision := upstreamPR("upstream", "pkg", 1)
+	pkgV1NoRevision.Status.Revision = 0
+	// Packages of a repository without a directory: the tag has no prefix.
+	rootV1 := upstreamPR("upstream", "pkg", 1)
+	rootV1.Status.SelfLock.Git.Ref = "pkg/v1"
+	rootV2 := upstreamPR("upstream", "pkg", 2)
+	rootV2.Status.SelfLock.Git.Ref = "pkg/v2"
 
 	tests := []struct {
 		name          string
@@ -522,6 +527,10 @@ func TestUpgradePackageValidatesUpstreamOrigin(t *testing.T) {
 		force         bool
 		currentSource *porchv1alpha2.PackageSource
 		currentLock   *porchv1alpha2.Locator
+		// repository is the old upstream's Repository spec; default: git, directory upstreamGitDir.
+		repository *configapi.RepositorySpec
+		// repositoryErr makes reading the old upstream's Repository fail.
+		repositoryErr error
 		// sources are package revisions looked up while walking the current package's source.
 		sources []*porchv1alpha2.PackageRevision
 		// deletedSources are package revisions looked up while walking the source that no longer exist.
@@ -646,23 +655,69 @@ func TestUpgradePackageValidatesUpstreamOrigin(t *testing.T) {
 			wantErr:       "upstream source not found",
 		},
 		{
-			name:        "cloned from git, upstream lock at the old upstream",
-			oldUpstream: pkgV1,
-			newUpstream: pkgV2,
-			currentSource: &porchv1alpha2.PackageSource{CloneFrom: &porchv1alpha2.UpstreamPackage{
-				Git: &porchv1alpha2.GitPackage{Repo: upstreamGitURL},
-			}},
-			currentLock: lockOf(pkgV1),
+			name:          "cloned from git, upstream lock at the old upstream",
+			oldUpstream:   pkgV1,
+			newUpstream:   pkgV2,
+			currentSource: gitCloneSource(),
+			currentLock:   rawLockOf(pkgV1),
 		},
 		{
-			name:        "cloned from git, upstream lock at another revision",
+			name:          "cloned from git, upstream lock at another revision",
+			oldUpstream:   pkgV1,
+			newUpstream:   pkgV2,
+			currentSource: gitCloneSource(),
+			currentLock:   rawLockOf(pkgV2),
+			wantErr:       "does not match the actual (local) upstream revision (v2)",
+		},
+		{
+			// The directory of a raw clone is the package's actual directory in the
+			// cloned repository: root-level "pkg", tagged with a prefix, is not the
+			// package "catalog/pkg" of the registered upstream.
+			name:          "cloned from git, root-level package with a tag prefix",
+			oldUpstream:   pkgV1,
+			newUpstream:   pkgV2,
+			currentSource: gitCloneSource(),
+			currentLock:   lockOf(pkgV1),
+			wantErr:       `does not match the actual (local) upstream package "pkg"`,
+		},
+		{
+			name:          "copied from a git clone of a root-level package with a tag prefix",
+			oldUpstream:   pkgV1,
+			newUpstream:   pkgV2,
+			currentSource: copySource("downstream.pkg.v0"),
+			currentLock:   lockOf(pkgV1),
+			sources:       []*porchv1alpha2.PackageRevision{downstreamPR("v0", gitCloneSource(), lockOf(pkgV1))},
+			wantErr:       `does not match the actual (local) upstream package "pkg"`,
+		},
+		{
+			name:          "copied from a git clone of the old upstream's package",
+			oldUpstream:   pkgV1,
+			newUpstream:   pkgV2,
+			currentSource: copySource("downstream.pkg.v0"),
+			currentLock:   rawLockOf(pkgV1),
+			sources:       []*porchv1alpha2.PackageRevision{downstreamPR("v0", gitCloneSource(), rawLockOf(pkgV1))},
+		},
+		{
+			// Without a source the lock cannot be told apart as a raw clone's or a
+			// registered package's, so either reading of its location is accepted.
+			name:        "no source, upstream lock at the old upstream's directory in the cloned repository",
 			oldUpstream: pkgV1,
 			newUpstream: pkgV2,
-			currentSource: &porchv1alpha2.PackageSource{CloneFrom: &porchv1alpha2.UpstreamPackage{
-				Git: &porchv1alpha2.GitPackage{Repo: upstreamGitURL},
-			}},
-			currentLock: lockOf(pkgV2),
-			wantErr:     "does not match the actual (local) upstream revision (v2)",
+			currentLock: rawLockOf(pkgV1),
+		},
+		{
+			name:        "no source, upstream lock at another package in the cloned repository",
+			oldUpstream: pkgV1,
+			newUpstream: pkgV2,
+			currentLock: rawLockOf(otherV1),
+			wantErr:     `does not match the actual (local) upstream package "catalog/other"`,
+		},
+		{
+			name:        "repository without a directory",
+			oldUpstream: rootV1,
+			newUpstream: rootV2,
+			currentLock: lockOf(rootV1),
+			repository:  &configapi.RepositorySpec{Type: configapi.RepositoryTypeGit, Git: &configapi.GitRepository{Repo: upstreamGitURL}},
 		},
 		{
 			name:        "nested package, upstream lock at the old upstream",
@@ -710,11 +765,27 @@ func TestUpgradePackageValidatesUpstreamOrigin(t *testing.T) {
 			wantErr:     "has no git location to compare",
 		},
 		{
-			name:        "old upstream git location not managed by Porch",
-			oldUpstream: pkgV1UnmanagedSelfLock,
+			name:        "old upstream has no revision",
+			oldUpstream: pkgV1NoRevision,
 			newUpstream: pkgV2,
 			currentLock: lockOf(pkgV1),
-			wantErr:     "error finding the git location of current upstream package revision",
+			wantErr:     "has no revision",
+		},
+		{
+			name:          "old upstream repository cannot be read",
+			oldUpstream:   pkgV1,
+			newUpstream:   pkgV2,
+			currentLock:   lockOf(pkgV1),
+			repositoryErr: assert.AnError,
+			wantErr:       "failed to get repository",
+		},
+		{
+			name:        "old upstream repository is not a git repository",
+			oldUpstream: pkgV1,
+			newUpstream: pkgV2,
+			currentLock: lockOf(pkgV1),
+			repository:  &configapi.RepositorySpec{Type: configapi.RepositoryTypeOCI},
+			wantErr:     "is not a git repository",
 		},
 		{
 			name:        "upstream lock without a repository",
@@ -749,6 +820,7 @@ func TestUpgradePackageValidatesUpstreamOrigin(t *testing.T) {
 			expectGetPR(mc, tt.oldUpstream)
 			expectGetPR(mc, tt.newUpstream)
 			expectGetPR(mc, current)
+			expectGetUpstreamRepository(mc, tt.oldUpstream, tt.repository, tt.repositoryErr)
 			for _, source := range tt.sources {
 				expectGetPR(mc, source)
 			}
@@ -846,6 +918,19 @@ func TestUpgradePackageValidatesSubpackageUpstreams(t *testing.T) {
 			kptfile:     subpackageKptfile("", lockOf(pkgV1).Git),
 		},
 		{
+			name:        "no recorded name, git location at the old upstream's directory in the cloned repository",
+			oldUpstream: pkgV1,
+			newUpstream: pkgV2,
+			kptfile:     subpackageKptfile("", rawLockOf(pkgV1).Git),
+		},
+		{
+			name:        "no recorded name, git location of another package in the cloned repository",
+			oldUpstream: pkgV1,
+			newUpstream: pkgV2,
+			kptfile:     subpackageKptfile("", rawLockOf(otherV1).Git),
+			wantErr:     `does not match the actual (local) upstream package "catalog/other"`,
+		},
+		{
 			name:        "no recorded name, git URL without .git suffix",
 			oldUpstream: pkgV1,
 			newUpstream: pkgV2,
@@ -910,6 +995,7 @@ func TestUpgradePackageValidatesSubpackageUpstreams(t *testing.T) {
 			expectGetPR(mc, tt.oldUpstream)
 			expectGetPR(mc, tt.newUpstream)
 			expectGetPR(mc, pr)
+			expectGetUpstreamRepository(mc, tt.oldUpstream, nil, nil)
 			cache := mockrepository.NewMockPackageContentAccess(t)
 			expectSubpackageContent(t, cache, pr, tt.kptfile)
 			expectUpstreamContentUnreadable(cache)
@@ -921,9 +1007,8 @@ func TestUpgradePackageValidatesSubpackageUpstreams(t *testing.T) {
 	}
 }
 
-// The current package of a subpackage upgrade must be the package revision
-// being upgraded. The check needs no lookups, so the mocks expect none: any
-// lookup fails the test.
+// The current package of a subpackage upgrade must be pr itself. No lookups are
+// expected.
 func TestUpgradePackageRejectsSubpackageCurrentPackageMismatch(t *testing.T) {
 	r := &PackageRevisionReconciler{
 		Client:        mockclient.NewMockClient(t),
@@ -932,38 +1017,21 @@ func TestUpgradePackageRejectsSubpackageCurrentPackageMismatch(t *testing.T) {
 	pr := subpackageUpgradePR("upstream.pkg.v1", "upstream.pkg.v2", "downstream.other.ws", false)
 
 	_, err := r.upgradePackage(context.Background(), pr)
-	assert.ErrorContains(t, err, "invalid upstream package reference")
-	assert.ErrorContains(t, err, "is not the package revision being upgraded")
+	assertUpgradeValidation(t, err, "is not the package revision being upgraded")
 }
 
-// ForceUpgrade documents that it skips the check that the packages referenced by
-// OldUpstream, NewUpstream and CurrentPackage match, so it also skips the current
-// package check.
-func TestUpgradePackageForceSkipsSubpackageCurrentPackageCheck(t *testing.T) {
+// ForceUpgrade does not skip the subpackage current package check.
+func TestUpgradePackageForceNotSkipsSubpackageCurrentPackageCheck(t *testing.T) {
 	pkgV1 := upstreamPR("upstream", "pkg", 1)
 	pkgV2 := upstreamPR("upstream", "pkg", 2)
 	pr := subpackageUpgradePR(pkgV1.Name, pkgV2.Name, "downstream.other.ws", true)
-	other := &porchv1alpha2.PackageRevision{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "downstream.other.ws"},
-		Spec: porchv1alpha2.PackageRevisionSpec{
-			RepositoryName: "downstream",
-			PackageName:    "other",
-			WorkspaceName:  "ws",
-			Lifecycle:      porchv1alpha2.PackageRevisionLifecycleDraft,
-		},
-	}
 
 	mc := mockclient.NewMockClient(t)
-	expectGetPR(mc, pkgV1)
-	expectGetPR(mc, pkgV2)
-	expectGetPR(mc, other)
 	cache := mockrepository.NewMockPackageContentAccess(t)
-	expectSubpackageContent(t, cache, other, subpackageKptfile(pkgV1.Name, lockOf(pkgV1).Git))
-	expectUpstreamContentUnreadable(cache)
 	r := &PackageRevisionReconciler{Client: mc, ContentAccess: cache}
 
 	_, err := r.upgradePackage(context.Background(), pr)
-	assertUpgradeValidation(t, err, "")
+	assertUpgradeValidation(t, err, "is not the package revision being upgraded")
 }
 
 const (
@@ -973,9 +1041,8 @@ const (
 	upstreamGitDir = "catalog"
 )
 
-// upstreamPR returns a published upstream package revision. Its selfLock is laid
-// out as git package revisions lay it out: the directory is the package path
-// within the repository directory, and the ref is the full tag
+// upstreamPR returns a published upstream package revision whose selfLock is
+// laid out as in git: directory is the package path, ref is
 // "<repository directory>/<package path>/v<revision>".
 func upstreamPR(repo, pkg string, revision int) *porchv1alpha2.PackageRevision {
 	gitURL := upstreamGitURL
@@ -1021,6 +1088,36 @@ func lockWithRepo(pr *porchv1alpha2.PackageRevision, repo string) *porchv1alpha2
 	return lock
 }
 
+// rawLockOf returns the lock of a raw git clone of pr's package.
+func rawLockOf(pr *porchv1alpha2.PackageRevision) *porchv1alpha2.Locator {
+	lock := lockOf(pr)
+	lock.Git.Directory = path.Join(upstreamGitDir, pr.Spec.PackageName)
+	return lock
+}
+
+// gitCloneSource is the source of a clone from a git URL.
+func gitCloneSource() *porchv1alpha2.PackageSource {
+	return &porchv1alpha2.PackageSource{CloneFrom: &porchv1alpha2.UpstreamPackage{
+		Git: &porchv1alpha2.GitPackage{Repo: upstreamGitURL},
+	}}
+}
+
+// expectGetUpstreamRepository makes the Repository of upstream readable. A nil
+// spec is a git repository with directory upstreamGitDir.
+func expectGetUpstreamRepository(mc *mockclient.MockClient, upstream *porchv1alpha2.PackageRevision, spec *configapi.RepositorySpec, err error) {
+	if spec == nil {
+		spec = &configapi.RepositorySpec{Type: configapi.RepositoryTypeGit, Git: &configapi.GitRepository{Repo: upstreamGitURL, Directory: upstreamGitDir}}
+	}
+	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: upstream.Namespace, Name: upstream.Spec.RepositoryName}, mock.AnythingOfType("*v1alpha1.Repository")).
+		RunAndReturn(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+			if err != nil {
+				return err
+			}
+			obj.(*configapi.Repository).Spec = *spec
+			return nil
+		}).Maybe()
+}
+
 func cloneSource(upstream *porchv1alpha2.PackageRevision) *porchv1alpha2.PackageSource {
 	return &porchv1alpha2.PackageSource{CloneFrom: &porchv1alpha2.UpstreamPackage{
 		UpstreamRef: &porchv1alpha2.PackageRevisionRef{Name: upstream.Name},
@@ -1046,7 +1143,7 @@ func downstreamPR(ws string, source *porchv1alpha2.PackageSource, upstreamLock *
 	}
 }
 
-// expectGetPR makes the mock client return a copy of pr when it is looked up by name.
+// expectGetPR makes looking up pr by name return it.
 func expectGetPR(mc *mockclient.MockClient, pr *porchv1alpha2.PackageRevision) {
 	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: pr.Namespace, Name: pr.Name}, mock.AnythingOfType("*v1alpha2.PackageRevision")).
 		RunAndReturn(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
@@ -1055,7 +1152,7 @@ func expectGetPR(mc *mockclient.MockClient, pr *porchv1alpha2.PackageRevision) {
 		})
 }
 
-// expectGetPRNotFound makes the mock client report that the named package revision does not exist.
+// expectGetPRNotFound makes looking up the named package revision fail with not found.
 func expectGetPRNotFound(mc *mockclient.MockClient, name string) {
 	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: name}, mock.AnythingOfType("*v1alpha2.PackageRevision")).
 		Return(apierrors.NewNotFound(schema.GroupResource{Group: porchv1alpha2.SchemeGroupVersion.Group, Resource: "packagerevisions"}, name))
@@ -1067,16 +1164,15 @@ func expectGetPRError(mc *mockclient.MockClient, name string) {
 		Return(assert.AnError)
 }
 
-// expectUpstreamContentUnreadable makes every upstream content read fail, so an
-// upgrade that passes validation stops at its first upstream read.
+// expectUpstreamContentUnreadable makes content reads fail, so an upgrade that
+// passes validation stops at its first upstream read.
 func expectUpstreamContentUnreadable(cache *mockrepository.MockPackageContentAccess) {
 	cache.EXPECT().GetPackageContent(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil, assert.AnError).Maybe()
 }
 
-// assertUpgradeValidation checks the outcome of an upgrade whose upstream content
-// cannot be read. With wantErr empty the request must pass validation and fail
-// at the first upstream read; otherwise it must be rejected by validation with
-// an error containing wantErr.
+// assertUpgradeValidation checks that err is a validation error containing
+// wantErr or, if wantErr is empty, that validation passed and the upgrade failed
+// at the first upstream read.
 func assertUpgradeValidation(t *testing.T, err error, wantErr string) {
 	t.Helper()
 	require.Error(t, err)
@@ -1089,9 +1185,8 @@ func assertUpgradeValidation(t *testing.T, err error, wantErr string) {
 	assert.ErrorContains(t, err, wantErr)
 }
 
-// subpackageKptfile returns the Kptfile of subpackage "sub". refName is the
-// recorded upstream package revision name; git is the recorded upstream git
-// location. Either may be empty; with both empty the subpackage has no upstream.
+// subpackageKptfile returns the Kptfile of subpackage "sub" with the given
+// upstream name and git location; both empty means no upstream.
 func subpackageKptfile(refName string, git *porchv1alpha2.GitLock) string {
 	kptfile := "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: sub\n"
 	if refName == "" && git == nil {
@@ -1130,7 +1225,7 @@ func subpackageUpgradePR(oldUpstream, newUpstream, currentPackage string, force 
 	}
 }
 
-// expectPackageContent makes the content cache return resources for pr.
+// expectPackageContent makes reading pr return resources.
 func expectPackageContent(t *testing.T, cache *mockrepository.MockPackageContentAccess, pr *porchv1alpha2.PackageRevision, resources map[string]string) {
 	content := mockrepository.NewMockPackageContent(t)
 	content.EXPECT().GetResourceContents(mock.Anything).Return(resources, nil)
@@ -1139,8 +1234,8 @@ func expectPackageContent(t *testing.T, cache *mockrepository.MockPackageContent
 		pr.Spec.PackageName, pr.Spec.WorkspaceName).Return(content, nil)
 }
 
-// expectSubpackageContent makes the content cache return, for current, a
-// package with subpackage "sub" whose Kptfile is kptfile.
+// expectSubpackageContent makes reading current return a package with subpackage
+// "sub" whose Kptfile is kptfile.
 func expectSubpackageContent(t *testing.T, cache *mockrepository.MockPackageContentAccess, current *porchv1alpha2.PackageRevision, kptfile string) {
 	expectPackageContent(t, cache, current, map[string]string{
 		"Kptfile":                          "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: pkg\n",
