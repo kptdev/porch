@@ -68,19 +68,19 @@ archived_version = false
 version = "latest"
 
 # The version of the latest stable code build
-latestTag = "1.6.3"
+latestTag = "1.6.4"
 
 # Porch component versions - STABLE (production)
-version_porch_server = "1.6.3"
-version_porch_api = "1.0.1"
+version_porch_server = "1.6.4"
+version_porch_api = "1.6.4"
 
 # Porch component versions - IN DEVELOPMENT (from main)
-version_porch_server_dev = "1.6.4-pre.2"
-version_porch_api_dev = "1.0.3"
+version_porch_server_dev = "1.6.4"
+version_porch_api_dev = "1.6.4"
 
 # Go version support
 version_go_min_stable = "1.23"
-version_go_max_stable = "1.26.8"
+version_go_max_stable = "1.26.12"
 version_go_min_dev = "1.26.12"
 version_go_max_dev = "1.26.12"
 

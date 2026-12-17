@@ -19,12 +19,12 @@ require (
 	github.com/joho/godotenv v1.5.1
 	github.com/kptdev/kpt v1.1.1
 	github.com/kptdev/kpt/api v1.1.1
-	github.com/kptdev/krm-functions-catalog/functions/go/apply-replacements v0.1.7
-	github.com/kptdev/krm-functions-catalog/functions/go/apply-setters v0.3.1
-	github.com/kptdev/krm-functions-catalog/functions/go/set-namespace v0.4.7
-	github.com/kptdev/krm-functions-catalog/functions/go/starlark v0.5.7
+	github.com/kptdev/krm-functions-catalog/functions/go/apply-replacements v0.1.8
+	github.com/kptdev/krm-functions-catalog/functions/go/apply-setters v0.3.2
+	github.com/kptdev/krm-functions-catalog/functions/go/set-namespace v0.4.8
+	github.com/kptdev/krm-functions-catalog/functions/go/starlark v0.5.8
 	github.com/kptdev/krm-functions-sdk/go/fn v1.3.0
-	github.com/kptdev/porch/api v1.0.4-pre.4.0.20261216150319-a140b32108e9
+	github.com/kptdev/porch/api v1.6.4
 	github.com/onsi/ginkgo/v2 v2.36.0
 	github.com/onsi/gomega v1.45.0
 	github.com/pkg/errors v0.9.1

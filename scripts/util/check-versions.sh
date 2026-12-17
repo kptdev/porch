@@ -43,7 +43,7 @@ echo "Go version (go.mod): $go_version"
 kpt_version=$(awk '/github.com\/kptdev\/kpt / {print $2; exit}' go.mod)
 echo "kpt version (go.mod): $kpt_version"
 
-porch_api_version=$(awk '/^github.com\/kptdev\/porch\/api / {print $2; exit}' go.mod)
+porch_api_version=$(awk '/^[[:space:]]*github.com\/kptdev\/porch\/api v/ {print $2; exit}' go.mod)
 echo "Porch API version (go.mod): $porch_api_version"
 
 kind_version=$(awk '/helm\/kind-action@v1/,/version:/ {if (/version:/) print $2}' .github/workflows/porch-e2e-ci-jobs.yaml | head -1)
@@ -142,23 +142,19 @@ else
   echo "✓ kpt version matches: $config_kpt"
 fi
 
-# Porch API version check (WARNING - uses replace directive during development)
-# During development, the replace directive takes precedence, so we can't reliably extract the version
-# On main branch, compare against dev version; otherwise compare against stable
-BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")
-if [ "$BRANCH" = "main" ]; then
-  target_api_version="v$config_porch_api_dev"
-else
-  target_api_version="v$config_porch_api"
-fi
-
-if [ -n "$porch_api_version" ] && [ "$porch_api_version" != "replace" ] && [ "$porch_api_version" != "$target_api_version" ]; then
+# Porch API version check (WARNING)
+# go.mod tracks the development line, so compare against the dev version in docs/config.toml.
+# The stable version is promoted to match when a release is cut.
+target_api_version="v$config_porch_api_dev"
+if [ -z "$porch_api_version" ]; then
+  echo "WARN: Could not read the Porch API version from go.mod"
+  warnings=$((warnings + 1))
+elif [ "$porch_api_version" != "$target_api_version" ]; then
   echo "WARN: Porch API version mismatch - go.mod: $porch_api_version, config: $target_api_version"
   warnings=$((warnings + 1))
-elif [ "$porch_api_version" != "replace" ]; then
-  echo "✓ Porch API version matches: $target_api_version (using replace directive in development)"
+else
+  echo "✓ Porch API version matches: $target_api_version"
 fi
-
 # kind version check (WARNING - test environment, controls k8s version)
 if [ "$kind_version" != "$config_kind" ]; then
   echo "WARN: kind version mismatch - source: $kind_version, config: $config_kind"
