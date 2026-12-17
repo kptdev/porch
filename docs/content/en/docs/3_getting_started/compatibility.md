@@ -20,7 +20,8 @@ The Porch API module (`github.com/kptdev/porch/api`) is versioned separately fro
 | [v1.6.0](https://github.com/kptdev/porch/releases/tag/v1.6.0) | v1.0.0 | 2026-06-29 | Stable |
 | [v1.6.1](https://github.com/kptdev/porch/releases/tag/v1.6.1) | v1.0.0 | 2026-07-10 | Stable |
 | [v1.6.2](https://github.com/kptdev/porch/releases/tag/v1.6.2) | v1.0.1 | 2026-07-25 | Stable |
-| [v{{< params "version_porch_server" >}}](https://github.com/kptdev/porch/releases/tag/v{{< params "version_porch_server" >}}) | **{{< params "version_porch_api" >}}** (recommended) | 2026-07-30 | **Latest Stable** |
+| [v1.6.3](https://github.com/kptdev/porch/releases/tag/v1.6.3) | v1.0.1 | 2026-07-30 | Stable |
+| [v{{< params "version_porch_server" >}}](https://github.com/kptdev/porch/releases/tag/v{{< params "version_porch_server" >}}) | **{{< params "version_porch_api" >}}** (recommended) | 2026-12-17 | **Latest Stable** |
 
 ### In Development (Main Branch)
 
@@ -35,10 +36,10 @@ The Porch API module (`github.com/kptdev/porch/api`) is versioned separately fro
 | API Version | Release Date | Status | Key Changes |
 |---|---|---|---|
 | [v1.0.0](https://github.com/kptdev/porch/releases/tag/api/v1.0.0) | 2026-06-23 | Stable | Initial API module separation |
-| [v1.0.1](https://github.com/kptdev/porch/releases/tag/api/v1.0.1) | 2026-07-13 | **Latest Stable** | Modernize Go idioms and remove outdated patterns |
+| [v1.0.1](https://github.com/kptdev/porch/releases/tag/api/v1.0.1) | 2026-07-13 | Stable | Modernize Go idioms and remove outdated patterns |
 | [v1.0.2](https://github.com/kptdev/porch/releases/tag/api/v1.0.2) | 2026-09-25 | Pre-release | Bump kpt api version in porch api |
 | [v1.0.3](https://github.com/kptdev/porch/releases/tag/api/v1.0.3) | 2026-09-29 | Pre-release | Workaround fix for package name in kpt render |
-| [v1.6.4](https://github.com/kptdev/porch/releases/tag/api/v1.6.4) | 2026-12-17 | Latest | Aligned with Porch v1.6.4; async rendering, repository rehoming, `ForceUpgrade`, new `key` and `util` packages. **Breaking:** `RenderStatus` fields changed |
+| [v1.6.4](https://github.com/kptdev/porch/releases/tag/api/v1.6.4) | 2026-12-17 | **Latest Stable** | Aligned with Porch v1.6.4; async rendering, repository rehoming, `ForceUpgrade`, new `key` and `util` packages. **Breaking:** `RenderStatus` fields changed |
 
 **Breaking Changes:** None in v1.0.x. v1.6.4 changes the `RenderStatus` fields (`result` and `error` are replaced by `mutationSteps`, `validationSteps` and `errorSummary`); see the [release notes](https://github.com/kptdev/porch/releases/tag/api/v1.6.4).
 
