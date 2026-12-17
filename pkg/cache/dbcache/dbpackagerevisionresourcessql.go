@@ -15,7 +15,6 @@
 package dbcache
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -23,6 +22,7 @@ import (
 
 	"github.com/kptdev/porch/api/porch/key"
 	"github.com/kptdev/porch/internal/telemetry"
+	"github.com/kptdev/porch/pkg/resourceblobs"
 	"github.com/kptdev/porch/pkg/util/selector"
 	"k8s.io/klog/v2"
 )
@@ -33,7 +33,7 @@ func pkgRevResourceReadFromDB(ctx context.Context, prk key.PackageRevisionKey, r
 
 	klog.V(5).Infof("pkgRevResourceReadFromDB: reading package revision resource %+v:%q", prk, resKey)
 
-	sqlStatement := `SELECT b.value FROM resources r LEFT JOIN ` + resourceBlobJoinOn + `
+	sqlStatement := `SELECT b.value FROM resources r LEFT JOIN ` + resourceblobs.JoinOn + `
 		WHERE r.k8s_name_space=$1 AND r.k8s_name=$2 AND r.resource_key=$3`
 
 	var resVal sql.NullString
@@ -51,7 +51,7 @@ func pkgRevResourceReadFromDB(ctx context.Context, prk key.PackageRevisionKey, r
 	}
 
 	if !resVal.Valid {
-		err := resourceContentMissingError(prk, resKey)
+		err := resourceblobs.ContentMissingError(prk, resKey)
 		klog.Warningf("pkgRevResourceReadFromDB: %v", err)
 		return resKey, "", err
 	}
@@ -127,7 +127,7 @@ func pkgRevResourceContentsReadFromDB(ctx context.Context, prk key.PackageRevisi
 
 	err := GetDB().db.ScanTextColumns(ctx, query, args, 3, func(cols []string) error {
 		if cols[2] == "true" {
-			return resourceContentMissingError(prk, cols[0])
+			return resourceblobs.ContentMissingError(prk, cols[0])
 		}
 		resources[cols[0]] = cols[1]
 		return nil
@@ -154,7 +154,7 @@ func pkgRevResourceContentsReadFromDB(ctx context.Context, prk key.PackageRevisi
 			return nil, err
 		}
 		if missing == "true" {
-			return nil, resourceContentMissingError(prk, resKey)
+			return nil, resourceblobs.ContentMissingError(prk, resKey)
 		}
 		resources[resKey] = resVal
 	}
@@ -174,7 +174,7 @@ func pkgRevResourcesQuerySQL(prk key.PackageRevisionKey, selector selector.PRRGe
 	from := "resources r"
 	cols := "r.resource_key"
 	if !selector.PathOnly {
-		from = "resources r LEFT JOIN " + resourceBlobJoinOn
+		from = "resources r LEFT JOIN " + resourceblobs.JoinOn
 		cols = "r.resource_key, COALESCE(b.value, ''), (b.content_hash IS NULL)::text"
 	}
 	if selector.IsAllFiles() {
@@ -203,11 +203,11 @@ func pkgRevResourceWriteToDB(ctx context.Context, prk key.PackageRevisionKey, re
 
 	klog.V(5).Infof("pkgRevResourceWriteToDB: writing package revision resource %+v=%q for %q", resKey, resVal, prk)
 
-	hash := resourceContentHash(resVal)
-	plan := resourceWritePlan{
-		changedKeys:   []string{resKey},
-		changedHashes: [][]byte{hash},
-		blobs:         map[string]string{string(hash): resVal},
+	hash := resourceblobs.Hash(resVal)
+	plan := resourceblobs.WritePlan{
+		ChangedKeys:   []string{resKey},
+		ChangedHashes: [][]byte{hash},
+		Blobs:         map[string]string{string(hash): resVal},
 	}
 
 	ctx, tx, cancel, err := beginResourceWriteTx(ctx, prk)
@@ -217,7 +217,7 @@ func pkgRevResourceWriteToDB(ctx context.Context, prk key.PackageRevisionKey, re
 	defer cancel()
 	defer tx.Rollback() //nolint:errcheck
 
-	if err := upsertResourceBlobsInTx(ctx, tx, plan.blobs); err != nil {
+	if err := upsertResourceBlobsInTx(ctx, tx, plan.Blobs); err != nil {
 		klog.Warningf("pkgRevResourceWriteToDB: blob insert failed on package revision %+v: %q", prk, err)
 		return fmt.Errorf("blob insert: %w", err)
 	}
@@ -230,39 +230,6 @@ func pkgRevResourceWriteToDB(ctx context.Context, prk key.PackageRevisionKey, re
 	}
 	klog.V(5).Infof("pkgRevResourceWriteToDB: query succeeded, row created/updated")
 	return nil
-}
-
-// resourceWritePlan is the difference between the files a package revision should have and the files stored.
-type resourceWritePlan struct {
-	// changedKeys and changedHashes are the files that are new or whose content changed, index for index.
-	changedKeys   []string
-	changedHashes [][]byte
-	// blobs are the distinct contents those files need, keyed by string(hash), so a content used by several files
-	// is stored once.
-	blobs map[string]string
-	// removedKeys are stored files that the package revision no longer has.
-	removedKeys []string
-}
-
-// planResourceWrite compares the desired files with the stored content hashes. It does no I/O.
-func planResourceWrite(existing map[string][]byte, desired map[string]string) resourceWritePlan {
-	plan := resourceWritePlan{blobs: make(map[string]string)}
-	for resourceKey, resourceValue := range desired {
-		hash := resourceContentHash(resourceValue)
-		if old, found := existing[resourceKey]; found && bytes.Equal(old, hash) {
-			continue
-		}
-		plan.changedKeys = append(plan.changedKeys, resourceKey)
-		plan.changedHashes = append(plan.changedHashes, hash)
-		plan.blobs[string(hash)] = resourceValue
-	}
-
-	for resourceKey := range existing {
-		if _, found := desired[resourceKey]; !found {
-			plan.removedKeys = append(plan.removedKeys, resourceKey)
-		}
-	}
-	return plan
 }
 
 // pkgRevResourcesWriteToDB stores the files of a package revision. Content goes into resource_blobs once per
@@ -298,24 +265,24 @@ func pkgRevResourcesWriteToDB(ctx context.Context, pr *dbPackageRevision) error 
 		return err
 	}
 
-	plan := planResourceWrite(existing, pr.resources)
+	plan := resourceblobs.PlanWrite(existing, pr.resources)
 	if err := applyResourceWritePlanInTx(ctx, tx, prk, plan); err != nil {
 		klog.Warningf("pkgRevResourcesWriteToDB: write failed for %+v: %q", prk, err)
 		return err
 	}
 
-	klog.V(5).Infof("pkgRevResourcesWriteToDB: query succeeded, %d changed, %d removed of %d files", len(plan.changedKeys), len(plan.removedKeys), len(pr.resources))
+	klog.V(5).Infof("pkgRevResourcesWriteToDB: query succeeded, %d changed, %d removed of %d files", len(plan.ChangedKeys), len(plan.RemovedKeys), len(pr.resources))
 	return tx.Commit()
 }
 
 // beginResourceWriteTx starts the transaction every write of package revision files runs in. It is bounded in time,
-// because the blob sweep is only safe while write transactions are short (see resourceBlobSweepTimings.touchAfter),
+// because the blob sweep is only safe while write transactions are short (see resourceblobs.Timings.TouchAfter),
 // and the bound includes any wait for the lock. It then locks the package revision, so writes to the same package
 // revision take turns, across Porch processes. Writes diff against the stored hashes, so two concurrent writes would
 // otherwise each change different files and leave a mix that neither wrote. The caller must call cancel and roll back
 // (or commit) the transaction.
 func beginResourceWriteTx(ctx context.Context, prk key.PackageRevisionKey) (context.Context, *sql.Tx, context.CancelFunc, error) {
-	ctx, cancel := context.WithTimeout(ctx, resourceBlobTimings.maxWriteDuration())
+	ctx, cancel := context.WithTimeout(ctx, resourceBlobTimings.MaxWriteDuration())
 	tx, err := GetDB().db.BeginTx(ctx, nil)
 	if err != nil {
 		cancel()
@@ -341,14 +308,14 @@ func lockPackageRevisionForResourceWriteInTx(ctx context.Context, tx *sql.Tx, pr
 
 // applyResourceWritePlanInTx runs the steps of a write plan in order. Blobs go first so a mapping never points at
 // content that is not stored yet.
-func applyResourceWritePlanInTx(ctx context.Context, tx *sql.Tx, prk key.PackageRevisionKey, plan resourceWritePlan) error {
-	if err := upsertResourceBlobsInTx(ctx, tx, plan.blobs); err != nil {
+func applyResourceWritePlanInTx(ctx context.Context, tx *sql.Tx, prk key.PackageRevisionKey, plan resourceblobs.WritePlan) error {
+	if err := upsertResourceBlobsInTx(ctx, tx, plan.Blobs); err != nil {
 		return fmt.Errorf("blob insert: %w", err)
 	}
 	if err := upsertResourceMappingsInTx(ctx, tx, prk, plan); err != nil {
 		return fmt.Errorf("mapping insert: %w", err)
 	}
-	if err := deleteResourceMappingsInTx(ctx, tx, prk, plan.removedKeys); err != nil {
+	if err := deleteResourceMappingsInTx(ctx, tx, prk, plan.RemovedKeys); err != nil {
 		return fmt.Errorf("delete of removed files: %w", err)
 	}
 	if err := refreshResourceRevisionInTx(ctx, tx, prk); err != nil {
@@ -358,16 +325,16 @@ func applyResourceWritePlanInTx(ctx context.Context, tx *sql.Tx, prk key.Package
 }
 
 // upsertResourceMappingsInTx points the new and changed files of a package revision at their content, in statements
-// of at most resourceInsertMaxRows files.
-func upsertResourceMappingsInTx(ctx context.Context, tx *sql.Tx, prk key.PackageRevisionKey, plan resourceWritePlan) error {
-	for start := 0; start < len(plan.changedKeys); start += resourceInsertMaxRows {
-		end := min(start+resourceInsertMaxRows, len(plan.changedKeys))
+// of at most resourceblobs.InsertMaxRows files.
+func upsertResourceMappingsInTx(ctx context.Context, tx *sql.Tx, prk key.PackageRevisionKey, plan resourceblobs.WritePlan) error {
+	for start := 0; start < len(plan.ChangedKeys); start += resourceblobs.InsertMaxRows {
+		end := min(start+resourceblobs.InsertMaxRows, len(plan.ChangedKeys))
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO resources (k8s_name_space, k8s_name, revision, resource_key, content_hash)
 				SELECT $1::text, $2::text, $3::int, k, h FROM unnest($4::text[], $5::bytea[]) AS t(k, h)
 				ON CONFLICT (k8s_name_space, k8s_name, resource_key)
 				DO UPDATE SET content_hash = EXCLUDED.content_hash, revision = EXCLUDED.revision`,
-			prk.K8SNS(), prk.K8SName(), prk.Revision, plan.changedKeys[start:end], plan.changedHashes[start:end]); err != nil {
+			prk.K8SNS(), prk.K8SName(), prk.Revision, plan.ChangedKeys[start:end], plan.ChangedHashes[start:end]); err != nil {
 			return err
 		}
 	}

@@ -17,6 +17,7 @@ package webhooks
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/kptdev/porch/api/porch/v1alpha2"
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
+	apiutil "github.com/kptdev/porch/api/util"
 	configtypes "github.com/kptdev/porch/config/types"
 	"github.com/kptdev/porch/pkg/lifecycle"
 	admissionv1 "k8s.io/api/admission/v1"
@@ -40,6 +42,10 @@ import (
 type PackageRevisionValidator struct {
 	client          client.Reader
 	lifecyclePolicy configtypes.LifecycleOptions
+
+	// controllerUsername is the user exempt from the spec.packageMetadata Draft-only rule,
+	// because the controllers mirror the Kptfile into the CR. Empty means nobody is exempt.
+	controllerUsername string
 }
 
 // NewPackageRevisionValidator creates a new PackageRevisionValidator.
@@ -47,13 +53,24 @@ func NewPackageRevisionValidator(client client.Reader, policy configtypes.Lifecy
 	return &PackageRevisionValidator{client: client, lifecyclePolicy: policy}
 }
 
+// WithControllerUsername sets the user allowed to change spec.packageMetadata on non-Draft packages.
+func (v *PackageRevisionValidator) WithControllerUsername(username string) *PackageRevisionValidator {
+	v.controllerUsername = username
+	return v
+}
+
 // ValidateCreate validates creation of a PackageRevision.
 // Repo-discovered packages (Source == nil) can have any lifecycle (determined from git refs).
-// User-created packages (Source != nil) must have Draft or Proposed lifecycle on CREATE.
+// User-created packages (Source != nil) must have Draft lifecycle on CREATE.
 func (v *PackageRevisionValidator) ValidateCreate(ctx context.Context, obj *v1alpha2.PackageRevision) (admission.Warnings, error) {
 	// Subpackage operations are invalid on creates.
 	if obj.Spec.SubpackageOperation != nil {
 		return nil, fmt.Errorf("subpackage operations are not allowed at creation")
+	}
+
+	// Names must follow the v1alpha1 rules: they form the object name, the DB key and the Git refs.
+	if err := validatePackageAndWorkspaceNames(obj); err != nil {
+		return nil, fmt.Errorf("name validation failed: %w", err)
 	}
 
 	// Distinguish between repo-discovered and user-created packages
@@ -77,10 +94,10 @@ func (v *PackageRevisionValidator) ValidateCreate(ctx context.Context, obj *v1al
 		return nil, fmt.Errorf("lifecycle is required on creation")
 	}
 
-	// User-created packages must start as Draft or Proposed
-	if lifecycle != v1alpha2.PackageRevisionLifecycleDraft &&
-		lifecycle != v1alpha2.PackageRevisionLifecycleProposed {
-		return nil, fmt.Errorf("lifecycle must be Draft or Proposed on creation, got %s", lifecycle)
+	// User-created packages must start as Draft: source, metadata sync and render are Draft-only,
+	// so a package created as Proposed could be approved without ever being built.
+	if lifecycle != v1alpha2.PackageRevisionLifecycleDraft {
+		return nil, fmt.Errorf("lifecycle must be Draft on creation, got %s; create a Draft, then propose it", lifecycle)
 	}
 
 	// Source reference existence (CopyFrom/CloneFrom/Upgrade targets) is validated at reconcile,
@@ -100,11 +117,56 @@ func (v *PackageRevisionValidator) ValidateCreate(ctx context.Context, obj *v1al
 	return nil, nil
 }
 
-// ValidateUpdate validates updates to a PackageRevision.
+// validatePackageAndWorkspaceNames mirrors the v1alpha1 rules: the workspace is an RFC 1123 label.
+// User creates check the package like strategy.go does (slashes removed, one 63-character label);
+// repo-discovered ones check path and basename separately like the Git layer, so valid nested packages stay creatable.
+func validatePackageAndWorkspaceNames(obj *v1alpha2.PackageRevision) error {
+	pkg := obj.Spec.PackageName
+	var pkgErr error
+	if obj.Spec.Source != nil {
+		pkgErr = apiutil.ValidateDirectoryName(pkg, true)
+	} else {
+		pkgErr = validateDiscoveredPackageName(pkg)
+	}
+	if pkgErr != nil {
+		return fmt.Errorf("spec.packageName %q is invalid: %w", pkg, pkgErr)
+	}
+	if err := apiutil.ValidateK8SName(obj.Spec.WorkspaceName); err != nil {
+		return fmt.Errorf("spec.workspaceName %q is invalid: %w", obj.Spec.WorkspaceName, err)
+	}
+	return nil
+}
+
+// validateDiscoveredPackageName checks the path and the basename of a package name separately.
+func validateDiscoveredPackageName(pkg string) error {
+	if strings.Contains(pkg, "//") {
+		return errors.New("consecutive '/' characters are not allowed")
+	}
+	path, base := "", pkg
+	if i := strings.LastIndex(pkg, "/"); i >= 0 {
+		path, base = pkg[:i], pkg[i+1:]
+	}
+	if err := apiutil.ValidateDirectoryName(path, false); err != nil {
+		return fmt.Errorf("path %q: %w", path, err)
+	}
+	return apiutil.ValidateK8SName(base)
+}
+
+// ValidateUpdate validates an update from an unidentified user (no controller exemption).
 func (v *PackageRevisionValidator) ValidateUpdate(ctx context.Context, oldObj, newObj *v1alpha2.PackageRevision) (admission.Warnings, error) {
+	return v.validateUpdateAs(ctx, oldObj, newObj, "")
+}
+
+// validateUpdateAs validates updates to a PackageRevision made by username.
+func (v *PackageRevisionValidator) validateUpdateAs(ctx context.Context, oldObj, newObj *v1alpha2.PackageRevision, username string) (admission.Warnings, error) {
 	// Validate immutable fields
 	if err := v.validateImmutableFields(oldObj, newObj); err != nil {
 		return nil, fmt.Errorf("immutable field validation failed: %w", err)
+	}
+
+	// spec.packageMetadata is only persisted (to the Kptfile) while a package is a Draft.
+	if err := v.validatePackageMetadataMutable(oldObj, newObj, username); err != nil {
+		return nil, fmt.Errorf("package metadata validation failed: %w", err)
 	}
 
 	// Subpackage clone/upgrade operations are only valid on Draft packages.
@@ -124,6 +186,11 @@ func (v *PackageRevisionValidator) ValidateUpdate(ctx context.Context, oldObj, n
 		if newObj.Spec.Lifecycle != v1alpha2.PackageRevisionLifecycleDraft {
 			if err := v.validateRenderRacePrevention(newObj); err != nil {
 				return nil, fmt.Errorf("render race prevention failed: %w", err)
+			}
+			if oldObj.Spec.Lifecycle == v1alpha2.PackageRevisionLifecycleDraft {
+				if err := validatePackageMetadataSynced(oldObj); err != nil {
+					return nil, fmt.Errorf("render race prevention failed: %w", err)
+				}
 			}
 		}
 
@@ -254,6 +321,47 @@ func (v *PackageRevisionValidator) validateImmutableFields(oldPR, newPR *v1alpha
 		return fmt.Errorf("source field is immutable")
 	}
 	return nil
+}
+
+// validatePackageMetadataMutable rejects a spec.packageMetadata change unless the new lifecycle
+// is Draft or the controllers made it. Only Drafts sync to the Kptfile, so any other edit
+// would live on the CR alone and be lost when it is rebuilt from the DB and Git.
+func (v *PackageRevisionValidator) validatePackageMetadataMutable(oldObj, newObj *v1alpha2.PackageRevision, username string) error {
+	if newObj.Spec.Lifecycle == v1alpha2.PackageRevisionLifecycleDraft {
+		return nil
+	}
+	if !packageMetadataChanged(oldObj.Spec.PackageMetadata, newObj.Spec.PackageMetadata) {
+		return nil
+	}
+	if v.controllerUsername != "" && username == v.controllerUsername {
+		return nil
+	}
+	return fmt.Errorf("spec.packageMetadata can only be changed while the package is a Draft, lifecycle is %s", newObj.Spec.Lifecycle)
+}
+
+// validatePackageMetadataSynced rejects leaving Draft while a spec.packageMetadata edit is not yet
+// in the Kptfile. Sync and render are Draft-only, so the edit would leave the package stuck Pending.
+// It checks the stored object: the metadata cannot change in the same request, and a typed client
+// drops an empty map (omitempty), which would otherwise never match the recorded hash.
+func validatePackageMetadataSynced(oldObj *v1alpha2.PackageRevision) error {
+	if oldObj.Spec.PackageMetadata == nil {
+		return nil
+	}
+	if v1alpha2.PackageMetadataHash(oldObj.Spec.PackageMetadata) != oldObj.Status.SyncedPackageMetadataHash {
+		return fmt.Errorf("cannot change lifecycle until the spec.packageMetadata change is written to the Kptfile")
+	}
+	return nil
+}
+
+// packageMetadataChanged reports whether two values differ, treating nil and empty as equal.
+func packageMetadataChanged(oldMeta, newMeta *v1alpha2.PackageMetadata) bool {
+	if oldMeta == nil {
+		oldMeta = &v1alpha2.PackageMetadata{}
+	}
+	if newMeta == nil {
+		newMeta = &v1alpha2.PackageMetadata{}
+	}
+	return !v1alpha2.PackageMetadataEqual(oldMeta, newMeta)
 }
 
 // sourceEqual compares two Source specifications for equality.
@@ -498,7 +606,7 @@ func (v *PackageRevisionValidator) handleUpdate(ctx context.Context, req admissi
 		return *errResp
 	}
 
-	_, err := v.ValidateUpdate(ctx, oldPR, newPR)
+	_, err := v.validateUpdateAs(ctx, oldPR, newPR, req.UserInfo.Username)
 	if err != nil {
 		return admission.Denied(err.Error())
 	}

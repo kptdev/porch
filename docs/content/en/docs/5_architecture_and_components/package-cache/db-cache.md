@@ -31,7 +31,10 @@ PostgreSQL Database
   │   └─ Package revision metadata
   │
   ├─ resources table
-  │   └─ Files of each package revision (path → content hash)
+  │   └─ Files of each v1alpha1 package revision (path → content hash)
+  │
+  ├─ package_revision_resources table
+  │   └─ Files of each v1alpha2 package revision (path → content hash)
   │
   └─ resource_blobs table
       └─ File content (KRM YAML), stored once per distinct content
@@ -39,7 +42,9 @@ PostgreSQL Database
 
 **Database Storage:** The database stores repository connections and metadata, package metadata (names, paths), package revision metadata (lifecycle, tasks, upstream locks, package resources size), package resources (each file mapped to its content, with identical content shared across package revisions), and timestamps and user tracking for all entities.
 
-**Content Deduplication:** File content is stored by its SHA-256 hash, so a file that is identical across revisions or clones (for example a README or a large ConfigMap from a shared blueprint) is stored once. Deleting a package revision removes only its file mappings; a background sweep in each Porch process later removes content that no package revision references.
+**Content Deduplication:** File content is stored by its SHA-256 hash, so a file that is identical across revisions or clones (for example a README or a large ConfigMap from a shared blueprint) is stored once. v1alpha1 and v1alpha2 package revisions share the same `resource_blobs` table, so content is also shared between the two APIs, including during migration. Deleting a package revision removes only its file mappings; a background sweep in each Porch process later removes content that no package revision references.
+
+**Sweep Timing:** The sweep runs every 10 minutes and removes only unreferenced content last written or reused more than 10 minutes ago, so storage is freed up to about 20 minutes after a delete. The `PORCH_DB_BLOB_SWEEP_INTERVAL` and `PORCH_DB_BLOB_SWEEP_GRACE` environment variables (Go durations) shorten these for testing; production should keep the defaults, as the grace is what keeps the sweep safe against writes in progress.
 
 **No In-Memory Cache:** All data is retrieved from the database on demand, with no in-memory caching of package revisions. Responsiveness depends on database query performance and on PostgreSQL query optimization and indexing.
 

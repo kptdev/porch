@@ -25,6 +25,7 @@ import (
 	porchapi "github.com/kptdev/porch/api/porch/v1alpha1"
 	cachetypes "github.com/kptdev/porch/pkg/cache/types"
 	"github.com/kptdev/porch/pkg/repository"
+	"github.com/kptdev/porch/pkg/resourceblobs"
 	"github.com/kptdev/porch/pkg/util/selector"
 	"k8s.io/klog/v2"
 )
@@ -573,7 +574,7 @@ func backfillKptfileMeta(ctx context.Context) error {
 		SELECT pr.k8s_name_space, pr.k8s_name, pr.spec, b.value
 		FROM package_revisions pr
 		JOIN resources r ON pr.k8s_name_space = r.k8s_name_space AND pr.k8s_name = r.k8s_name
-		JOIN ` + resourceBlobJoinOn + `
+		JOIN ` + resourceblobs.JoinOn + `
 		WHERE pr.kptfile_status = '{}' AND r.resource_key = 'Kptfile'
 		ORDER BY pr.k8s_name_space, pr.k8s_name
 		LIMIT $1

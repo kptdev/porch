@@ -16,6 +16,8 @@ package crd
 
 import (
 	"fmt"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -360,6 +362,38 @@ var _ = Describe("Repository", Ordered, Label("infra"), func() {
 				HaveField("Status", Equal(metav1.ConditionFalse)),
 			)))
 		}).WithTimeout(180 * time.Second).WithPolling(5 * time.Second).Should(Succeed()) // longer timeout — DNS resolution for invalid host
+	})
+
+	// Opt-in: set E2E_REPO_BURST above the controller's repositories.maxConcurrentSyncs.
+	It("should bring a burst of new repositories to Ready", func() {
+		v := os.Getenv("E2E_REPO_BURST")
+		if v == "" {
+			Skip("set E2E_REPO_BURST to run")
+		}
+		burst, err := strconv.Atoi(v)
+		Expect(err).NotTo(HaveOccurred(), "E2E_REPO_BURST must be an integer")
+
+		names := make([]string, burst)
+		for i := range names {
+			names[i] = fmt.Sprintf("sync-burst-%d", i)
+			recreateGiteaRepo(names[i])
+			DeferCleanup(deleteGiteaRepo, names[i])
+			DeferCleanup(cleanupRepo, env.Ctx, env.Namespace, names[i])
+		}
+
+		By(fmt.Sprintf("registering %d repositories in parallel", burst))
+		start := time.Now()
+		fns := make([]func() error, burst)
+		for i, name := range names {
+			fns[i] = func() error {
+				registerV1Alpha2Repo(env.Ctx, env.Namespace, name)
+				return nil
+			}
+		}
+		runInParallel(fns...)
+
+		// A repo over the sync limit used to wait a fixed 30s before retrying.
+		Expect(time.Since(start)).To(BeNumerically("<", 30*time.Second))
 	})
 
 	It("should default branch to main", func() {

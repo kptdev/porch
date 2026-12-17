@@ -19,8 +19,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kptdev/kpt/pkg/oci"
 	"github.com/kptdev/porch/api/porch/key"
+	oci "github.com/kptdev/porch/pkg/externalrepo/oci/internal/ocistorage"
 	"github.com/stretchr/testify/assert"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"

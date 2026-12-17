@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"time"
 
+	porchv1alpha1 "github.com/kptdev/porch/api/porch/v1alpha1"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -604,7 +605,7 @@ var _ = Describe("Metadata", Ordered, Label("infra"), func() {
 			}).WithTimeout(defaultTimeout).WithPolling(defaultInterval).Should(Succeed())
 		})
 
-		It("should not sync spec.packageMetadata for Published packages (immutable)", func() {
+		It("should reject spec.packageMetadata changes on Published packages (immutable)", func() {
 			By("creating and publishing a package")
 			pr := newPackageRevision(env.Namespace, env.RepoName, "pkg-pub", "v1", withInit("published test"))
 			Expect(k8sClient.Create(env.Ctx, pr)).To(Succeed())
@@ -612,19 +613,22 @@ var _ = Describe("Metadata", Ordered, Label("infra"), func() {
 			publishPackage(env.Ctx, pr)
 
 			By("attempting to patch spec.packageMetadata on Published package")
+			// The controllers still write status right after publish, so retry conflicts only.
+			var err error
 			Eventually(func(g Gomega) {
 				g.Expect(k8sClient.Get(env.Ctx, client.ObjectKeyFromObject(pr), pr)).To(Succeed())
 				pr.Spec.PackageMetadata = &porchv1alpha2.PackageMetadata{
-					Labels: map[string]string{"should": "be-ignored"},
+					Labels: map[string]string{"should": "be-rejected"},
 				}
-				g.Expect(k8sClient.Update(env.Ctx, pr)).To(Succeed())
+				err = k8sClient.Update(env.Ctx, pr)
+				g.Expect(apierrors.IsConflict(err)).To(BeFalse(), "retry on conflict")
 			}).WithTimeout(defaultTimeout).WithPolling(defaultInterval).Should(Succeed())
 
-			By("verifying the change was not applied to Kptfile (immutable)")
-			waitForRendered(env.Ctx, pr)
+			By("verifying the webhook denied it and the Kptfile is untouched")
+			Expect(apierrors.IsForbidden(err)).To(BeTrue(), "expected a webhook denial, got: %v", err)
+			Expect(err.Error()).To(ContainSubstring("can only be changed while the package is a Draft"))
 			resources := getPRRResources(env.Ctx, env.Namespace, pr.Name)
-			// The Kptfile should not have the "should: be-ignored" label
-			Expect(resources["Kptfile"]).NotTo(ContainSubstring("should: be-ignored"))
+			Expect(resources["Kptfile"]).NotTo(ContainSubstring("should: be-rejected"))
 		})
 
 		It("should overwrite existing Kptfile metadata when labels key is updated", func() {
@@ -930,6 +934,66 @@ var _ = Describe("Metadata", Ordered, Label("infra"), func() {
 				g.Expect(resources["Kptfile"]).To(ContainSubstring("new-label: added-later"))
 				g.Expect(resources["Kptfile"]).To(ContainSubstring("description: package created with metadata"))
 			}).WithTimeout(defaultTimeout).WithPolling(defaultInterval).Should(Succeed())
+		})
+
+		It("should not leave a package stuck when it is proposed right after a metadata edit", func() {
+			// Sync and render are Draft-only: a propose that lands before the edit is synced used to
+			// leave the package Pending forever. The webhook now rejects it until the edit is synced.
+			for i := range 3 {
+				name := fmt.Sprintf("pkg-edit-propose-%d", i)
+				By("creating draft " + name)
+				pr := newPackageRevision(env.Namespace, env.RepoName, name, "v1", withInit(name))
+				Expect(k8sClient.Create(env.Ctx, pr)).To(Succeed())
+				waitForReady(env.Ctx, pr)
+				waitForRendered(env.Ctx, pr)
+
+				By("editing spec.packageMetadata and proposing straight away")
+				Eventually(func(g Gomega) {
+					g.Expect(k8sClient.Get(env.Ctx, client.ObjectKeyFromObject(pr), pr)).To(Succeed())
+					pr.Spec.PackageMetadata = &porchv1alpha2.PackageMetadata{Labels: map[string]string{"edited": "yes"}}
+					g.Expect(k8sClient.Update(env.Ctx, pr)).To(Succeed())
+				}).WithTimeout(defaultTimeout).WithPolling(defaultInterval).Should(Succeed())
+				Eventually(func(g Gomega) {
+					g.Expect(k8sClient.Get(env.Ctx, client.ObjectKeyFromObject(pr), pr)).To(Succeed())
+					pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecycleProposed
+					err := k8sClient.Update(env.Ctx, pr)
+					if apierrors.IsForbidden(err) {
+						g.Expect(err.Error()).To(ContainSubstring("render race prevention"))
+					}
+					g.Expect(err).NotTo(HaveOccurred(), "propose is retried until the edit is synced and rendered")
+				}).WithTimeout(defaultTimeout).WithPolling(defaultInterval).Should(Succeed())
+
+				By("verifying the package becomes Ready as Proposed with the edit in the Kptfile")
+				waitForReady(env.Ctx, pr)
+				Expect(pr.Spec.Lifecycle).To(Equal(porchv1alpha2.PackageRevisionLifecycleProposed))
+				resources := getPRRResources(env.Ctx, env.Namespace, pr.Name)
+				Expect(resources["Kptfile"]).To(ContainSubstring("edited: \"yes\""))
+			}
+		})
+
+		It("should reject a PackageRevisionResources push to a Proposed package", func() {
+			pr := newPackageRevision(env.Namespace, env.RepoName, "pkg-prr-proposed", "v1", withInit("prr proposed"))
+			Expect(k8sClient.Create(env.Ctx, pr)).To(Succeed())
+			waitForReady(env.Ctx, pr)
+			patchLifecycle(env.Ctx, pr, porchv1alpha2.PackageRevisionLifecycleProposed)
+			waitForReady(env.Ctx, pr)
+
+			By("pushing a Kptfile with a new label")
+			var err error
+			Eventually(func(g Gomega) {
+				prr := &porchv1alpha1.PackageRevisionResources{}
+				g.Expect(k8sClient.Get(env.Ctx, client.ObjectKey{Namespace: env.Namespace, Name: pr.Name}, prr)).To(Succeed())
+				prr.Spec.Resources["Kptfile"] = "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: pkg-prr-proposed\n  labels:\n    pushed: \"yes\"\n"
+				err = k8sClient.Update(env.Ctx, prr)
+				g.Expect(apierrors.IsConflict(err)).To(BeFalse(), "retry on conflict")
+			}).WithTimeout(defaultTimeout).WithPolling(defaultInterval).Should(Succeed())
+
+			By("verifying the push is rejected and the Kptfile is unchanged")
+			Expect(apierrors.IsForbidden(err)).To(BeTrue(), "expected Forbidden, got: %v", err)
+			Expect(err.Error()).To(ContainSubstring("package must be Draft"))
+			resources := getPRRResources(env.Ctx, env.Namespace, pr.Name)
+			Expect(resources["Kptfile"]).NotTo(ContainSubstring("pushed:"))
+			waitForReady(env.Ctx, pr)
 		})
 	})
 

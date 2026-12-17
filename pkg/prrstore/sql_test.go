@@ -28,6 +28,7 @@ import (
 
 	"github.com/kptdev/porch/api/porch/key"
 	"github.com/kptdev/porch/pkg/cache/testutil"
+	"github.com/kptdev/porch/pkg/resourceblobs"
 )
 
 const prrStoreSchemaFile = "api/sql/porch-db.sql"
@@ -1031,6 +1032,21 @@ func (s *PRRStoreTestSuite) TestCheckSchema() {
 		s.Require().Error(err)
 		s.Contains(err.Error(), "porch-db.sql", "the message says how to fix it")
 	})
+
+	s.Run("a missing blob table", func() {
+		s.breakTable("resource_blobs")
+		s.Error(store.CheckSchema(s.ctx))
+	})
+
+	s.Run("a table from before content was stored as blobs", func() {
+		_, err := s.pool.Exec(s.ctx, `ALTER TABLE package_revision_resources RENAME COLUMN content_hash TO resource_value`)
+		s.Require().NoError(err)
+		s.T().Cleanup(func() {
+			_, err := s.pool.Exec(context.Background(), `ALTER TABLE package_revision_resources RENAME COLUMN resource_value TO content_hash`)
+			s.NoError(err)
+		})
+		s.Error(store.CheckSchema(s.ctx))
+	})
 }
 
 // A table created by an earlier build of the schema has no marker column; that is reported
@@ -1053,4 +1069,269 @@ func (s *PRRStoreTestSuite) TestCheckSchemaReportsMissingMarkerColumn() {
 	err = store.CheckSchema(s.ctx)
 	s.Require().Error(err)
 	s.Contains(err.Error(), "porch-db.sql")
+}
+
+// countBlobs returns how many blobs hold content (0 or 1).
+func (s *PRRStoreTestSuite) countBlobs(content string) int {
+	var n int
+	s.Require().NoError(s.pool.QueryRow(s.ctx,
+		`SELECT count(*) FROM resource_blobs WHERE content_hash = $1`, resourceblobs.Hash(content)).Scan(&n))
+	return n
+}
+
+func (s *PRRStoreTestSuite) TestWriteResources_StoresSharedContentOnce() {
+	store, err := NewSQLStore(s.pool)
+	s.Require().NoError(err)
+
+	const shared = "prr-dedup shared content"
+	for _, name := range []string{"pr1", "pr2"} {
+		_, err := store.WriteResources(s.ctx, s.testPRKey("default", name),
+			map[string]string{"a.yaml": shared, "b.yaml": shared, "own.yaml": "prr-dedup " + name})
+		s.Require().NoError(err)
+	}
+
+	s.Equal(1, s.countBlobs(shared), "content used by several files and revisions is stored once")
+	var mappings int
+	s.Require().NoError(s.pool.QueryRow(s.ctx,
+		`SELECT count(*) FROM package_revision_resources WHERE content_hash = $1`, resourceblobs.Hash(shared)).Scan(&mappings))
+	s.Equal(4, mappings)
+
+	got, err := store.GetResources(s.ctx, s.testPRKey("default", "pr2"))
+	s.Require().NoError(err)
+	s.Equal(map[string]string{"a.yaml": shared, "b.yaml": shared, "own.yaml": "prr-dedup pr2"}, got)
+}
+
+func (s *PRRStoreTestSuite) TestGetResources_MissingContentIsAnError() {
+	store, err := NewSQLStore(s.pool)
+	s.Require().NoError(err)
+	prKey := s.testPRKey("default", "pr1")
+
+	const lost = "prr-missing lost content"
+	_, err = store.WriteResources(s.ctx, prKey, map[string]string{"lost.yaml": lost})
+	s.Require().NoError(err)
+	_, err = s.pool.Exec(s.ctx, `DELETE FROM resource_blobs WHERE content_hash = $1`, resourceblobs.Hash(lost))
+	s.Require().NoError(err)
+
+	_, err = store.GetResources(s.ctx, prKey)
+	s.Require().ErrorIs(err, resourceblobs.ErrContentMissing)
+	s.Contains(err.Error(), "lost.yaml")
+	_, err = store.GetFilteredResources(s.ctx, prKey, map[string]string{"lost.yaml": ""})
+	s.Require().ErrorIs(err, resourceblobs.ErrContentMissing)
+}
+
+// The sweep is owned by the DB cache; it must treat PRRStore files as references.
+func (s *PRRStoreTestSuite) TestBlobSweepKeepsContentReferencedByPRRStore() {
+	store, err := NewSQLStore(s.pool)
+	s.Require().NoError(err)
+	prKey := s.testPRKey("default", "pr1")
+
+	const kept, reused, orphan = "prr-sweep kept", "prr-sweep reused", "prr-sweep orphan"
+	_, err = store.WriteResources(s.ctx, prKey, map[string]string{"kept.yaml": kept})
+	s.Require().NoError(err)
+	for _, content := range []string{reused, orphan} {
+		_, err := s.pool.Exec(s.ctx, `INSERT INTO resource_blobs (content_hash, value) VALUES ($1, $2)`,
+			resourceblobs.Hash(content), content)
+		s.Require().NoError(err)
+	}
+	_, err = s.pool.Exec(s.ctx, `UPDATE resource_blobs SET created = now() - interval '1 hour' WHERE content_hash = ANY($1)`,
+		[][]byte{resourceblobs.Hash(kept), resourceblobs.Hash(reused), resourceblobs.Hash(orphan)})
+	s.Require().NoError(err)
+
+	// Reusing an old blob refreshes it, so a sweep that follows the write cannot remove it.
+	_, err = store.WriteResources(s.ctx, s.testPRKey("default", "pr2"), map[string]string{"reused.yaml": reused})
+	s.Require().NoError(err)
+
+	_, err = s.pool.Exec(s.ctx, resourceblobs.SweepSQL(resourceblobs.Referrers()),
+		resourceblobs.DefaultTimings().Grace.Seconds(), resourceblobs.SweepBatch)
+	s.Require().NoError(err)
+
+	s.Equal(1, s.countBlobs(kept), "old blob referenced by PRRStore is kept")
+	s.Equal(1, s.countBlobs(reused), "reused blob is kept")
+	s.Equal(0, s.countBlobs(orphan), "old unreferenced blob is removed")
+	got, err := store.GetResources(s.ctx, prKey)
+	s.Require().NoError(err)
+	s.Equal(map[string]string{"kept.yaml": kept}, got)
+}
+
+// shortGraceStore returns a store whose writes are bounded to 100ms once the revision lock is held.
+func (s *PRRStoreTestSuite) shortGraceStore() *sqlStore {
+	return &sqlStore{pool: s.pool, timings: resourceblobs.Timings{Interval: time.Minute, Grace: 400 * time.Millisecond}}
+}
+
+// The blob sweep is only safe while the time from a blob upsert to commit is short, so that part of
+// a write is bounded.
+func (s *PRRStoreTestSuite) TestWriteIsBoundedOnceLocked() {
+	store := s.shortGraceStore()
+	prKey := s.testPRKey("default", "pr1")
+
+	// An uncommitted insert of the same blob makes the write's upsert wait on it.
+	const content = "prr-bounded content"
+	holder, err := s.pool.Begin(s.ctx)
+	s.Require().NoError(err)
+	defer func() { _ = holder.Rollback(context.Background()) }()
+	_, err = holder.Exec(s.ctx, `INSERT INTO resource_blobs (content_hash, value) VALUES ($1, $2)`,
+		resourceblobs.Hash(content), content)
+	s.Require().NoError(err)
+
+	start := time.Now()
+	_, err = store.WriteResources(s.ctx, prKey, map[string]string{"a.yaml": content})
+	s.Require().Error(err)
+	_, _, err = store.WriteResourcesIfUnchanged(s.ctx, prKey, map[string]string{"a.yaml": content}, "")
+	s.Require().Error(err)
+	s.Less(time.Since(start), 5*time.Second)
+
+	s.Require().NoError(holder.Rollback(s.ctx))
+	got, err := store.GetResources(s.ctx, prKey)
+	s.Require().NoError(err)
+	s.Empty(got, "a write that timed out leaves nothing behind")
+}
+
+// Waiting for the revision lock comes before any blob is touched, so it is not bounded.
+func (s *PRRStoreTestSuite) TestWriteWaitsForTheLockBeyondTheWriteBound() {
+	store := s.shortGraceStore()
+	prKey := s.testPRKey("default", "pr1")
+
+	holder, err := s.pool.Begin(s.ctx)
+	s.Require().NoError(err)
+	defer func() { _ = holder.Rollback(context.Background()) }()
+	_, err = holder.Exec(s.ctx, `SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))`, prKey.K8SNS(), prKey.K8SName())
+	s.Require().NoError(err)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := store.WriteResources(s.ctx, prKey, map[string]string{"a.yaml": "prr-lock-wait"})
+		done <- err
+	}()
+	time.Sleep(3 * store.timings.MaxWriteDuration())
+	s.Require().NoError(holder.Rollback(s.ctx))
+
+	select {
+	case err := <-done:
+		s.Require().NoError(err)
+	case <-time.After(5 * time.Second):
+		s.Fail("write did not finish after the lock was released")
+	}
+}
+
+// rowVersions returns the xmin of each file row of a revision; it changes only when the row is written.
+func (s *PRRStoreTestSuite) rowVersions(prKey key.PackageRevisionKey) map[string]string {
+	rows, err := s.pool.Query(s.ctx,
+		`SELECT resource_key, xmin::text FROM package_revision_resources WHERE k8s_name_space = $1 AND k8s_name = $2`,
+		prKey.K8SNS(), prKey.K8SName())
+	s.Require().NoError(err)
+	defer rows.Close()
+	versions := map[string]string{}
+	for rows.Next() {
+		var k, v string
+		s.Require().NoError(rows.Scan(&k, &v))
+		versions[k] = v
+	}
+	s.Require().NoError(rows.Err())
+	return versions
+}
+
+func (s *PRRStoreTestSuite) TestWriteResources_WritesOnlyWhatChanged() {
+	store, err := NewSQLStore(s.pool)
+	s.Require().NoError(err)
+	prKey := s.testPRKey("default", "pr1")
+
+	initial := map[string]string{"keep.yaml": "keep", "change.yaml": "old", "drop.yaml": "drop"}
+	_, err = store.WriteResources(s.ctx, prKey, initial)
+	s.Require().NoError(err)
+	before := s.rowVersions(prKey)
+
+	_, err = store.WriteResources(s.ctx, prKey, initial)
+	s.Require().NoError(err)
+	s.Equal(before, s.rowVersions(prKey), "rewriting the same files writes no file rows")
+
+	_, err = store.WriteResources(s.ctx, prKey, map[string]string{"keep.yaml": "keep", "change.yaml": "new", "add.yaml": "add"})
+	s.Require().NoError(err)
+	after := s.rowVersions(prKey)
+	s.Equal(before["keep.yaml"], after["keep.yaml"], "unchanged file is not rewritten")
+	s.NotEqual(before["change.yaml"], after["change.yaml"])
+	s.NotContains(after, "drop.yaml")
+
+	got, err := store.GetResources(s.ctx, prKey)
+	s.Require().NoError(err)
+	s.Equal(map[string]string{"keep.yaml": "keep", "change.yaml": "new", "add.yaml": "add"}, got)
+}
+
+func (s *PRRStoreTestSuite) TestWriteResources_ManyFilesSpanSeveralStatements() {
+	store, err := NewSQLStore(s.pool)
+	s.Require().NoError(err)
+	prKey := s.testPRKey("default", "pr1")
+
+	files := map[string]string{}
+	for i := 0; i < resourceblobs.InsertMaxRows+5; i++ {
+		files[fmt.Sprintf("f%04d.yaml", i)] = fmt.Sprintf("content %d", i%7)
+	}
+	_, err = store.WriteResources(s.ctx, prKey, files)
+	s.Require().NoError(err)
+
+	got, err := store.GetResources(s.ctx, prKey)
+	s.Require().NoError(err)
+	s.Equal(files, got)
+}
+
+// A write that reuses a blob the sweep could otherwise remove must never leave a file without content.
+func (s *PRRStoreTestSuite) TestConcurrentSweepNeverRemovesContentAWriteUses() {
+	store := s.shortGraceStore()
+	prKey := s.testPRKey("default", "pr1")
+	sweep := resourceblobs.SweepSQL(resourceblobs.Referrers())
+
+	ctx, cancel := context.WithCancel(s.ctx)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for ctx.Err() == nil {
+			_, _ = s.pool.Exec(ctx, sweep, store.timings.Grace.Seconds(), resourceblobs.SweepBatch)
+		}
+	}()
+	defer func() { cancel(); wg.Wait() }()
+
+	for i := 0; i < 50; i++ {
+		content := fmt.Sprintf("prr-race content %d", i)
+		// An old orphan blob is exactly what the sweep removes, unless the write refreshes it first.
+		_, err := s.pool.Exec(s.ctx,
+			`INSERT INTO resource_blobs (content_hash, value, created) VALUES ($1, $2, now() - interval '1 hour')
+				ON CONFLICT (content_hash) DO UPDATE SET created = EXCLUDED.created`,
+			resourceblobs.Hash(content), content)
+		s.Require().NoError(err)
+
+		_, err = store.WriteResources(s.ctx, prKey, map[string]string{"a.yaml": content})
+		s.Require().NoError(err)
+		got, err := store.GetResources(s.ctx, prKey)
+		s.Require().NoError(err, "iteration %d", i)
+		s.Equal(content, got["a.yaml"])
+	}
+}
+
+// A writer may wait on the revision lock long after its transaction began, so blob times must come from the
+// upsert itself; the transaction start would leave a refreshed blob already old to the sweep.
+func (s *PRRStoreTestSuite) TestBlobUpsertIsStampedAtTheStatement() {
+	const reused, fresh = "prr-stamp reused", "prr-stamp fresh"
+	_, err := s.pool.Exec(s.ctx, `INSERT INTO resource_blobs (content_hash, value, created) VALUES ($1, $2, now() - interval '1 hour')`,
+		resourceblobs.Hash(reused), reused)
+	s.Require().NoError(err)
+
+	tx, err := s.pool.Begin(s.ctx)
+	s.Require().NoError(err)
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	var txStart time.Time
+	s.Require().NoError(tx.QueryRow(s.ctx, `SELECT now()::timestamp`).Scan(&txStart))
+	_, err = tx.Exec(s.ctx, `SELECT pg_sleep(0.3)`)
+	s.Require().NoError(err)
+
+	blobs := map[string]string{string(resourceblobs.Hash(reused)): reused, string(resourceblobs.Hash(fresh)): fresh}
+	for _, stmt := range resourceblobs.UpsertStatements(blobs, time.Minute) {
+		_, err := tx.Exec(s.ctx, stmt.SQL, stmt.Args...)
+		s.Require().NoError(err)
+	}
+	for _, content := range []string{reused, fresh} {
+		var created time.Time
+		s.Require().NoError(tx.QueryRow(s.ctx, `SELECT created FROM resource_blobs WHERE content_hash = $1`,
+			resourceblobs.Hash(content)).Scan(&created))
+		s.Greater(created.Sub(txStart), 200*time.Millisecond, "%q is stamped after the wait, not at transaction start", content)
+	}
 }

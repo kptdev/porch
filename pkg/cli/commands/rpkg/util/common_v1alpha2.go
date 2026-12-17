@@ -16,6 +16,8 @@ package util
 
 import (
 	"context"
+	"fmt"
+	"path"
 	"strconv"
 
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
@@ -26,6 +28,9 @@ import (
 // PackageAlreadyExistsV1Alpha2 reports whether any revision of packageName exists in repository.
 // It asks the API server for at most one match instead of listing every PackageRevision.
 func PackageAlreadyExistsV1Alpha2(ctx context.Context, c client.Client, repository, packageName, namespace string) (bool, error) {
+	if path.IsAbs(packageName) {
+		return false, fmt.Errorf("package name %q must be relative to the repository path and cannot start with a slash", packageName)
+	}
 	matches, err := ListV1Alpha2PackageRevisionsByFields(ctx, c, namespace, client.MatchingFields{
 		string(porchv1alpha2.PkgRevSelectorRepository):  repository,
 		string(porchv1alpha2.PkgRevSelectorPackageName): packageName,

@@ -1,4 +1,4 @@
-// Copyright 2025 The kpt Authors
+// Copyright 2025-2026 The kpt Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -239,6 +239,45 @@ func TestValidatePackagePathOverlap(t *testing.T) {
 		packageName: "new",
 	}
 	assert.NoError(t, ValidatePackagePathOverlap(newPr, []PackageRevision{differentRepoRev}))
+}
+
+func TestValidatePackagePathOverlap_NestedExisting(t *testing.T) {
+	existing := &fakePackageRevision{
+		repoName:    "repo1",
+		packagePath: "subdirectory",
+		packageName: "example-package",
+	}
+	newPr := &porchapi.PackageRevision{
+		Spec: porchapi.PackageRevisionSpec{
+			PackageName:    "subdirectory/example-package",
+			RepositoryName: "repo1",
+		},
+	}
+	err := ValidatePackagePathOverlap(newPr, []PackageRevision{existing})
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "already exists")
+
+	// a root level package with the same leaf name is a different package
+	newPr.Spec.PackageName = "example-package"
+	assert.NoError(t, ValidatePackagePathOverlap(newPr, []PackageRevision{existing}))
+}
+
+func TestValidatePackagePathOverlap_LeadingSlash(t *testing.T) {
+	for _, name := range []string{"/pkg", "/subdirectory/pkg", "/"} {
+		newPr := &porchapi.PackageRevision{
+			Spec: porchapi.PackageRevisionSpec{PackageName: name, RepositoryName: "repo1"},
+		}
+		err := ValidatePackagePathOverlap(newPr, nil)
+		assert.Error(t, err, name)
+		assert.Contains(t, err.Error(), "cannot start with a slash")
+	}
+}
+
+func TestValidatePackageName(t *testing.T) {
+	assert.NoError(t, ValidatePackageName("pkg"))
+	assert.NoError(t, ValidatePackageName("dir/pkg"))
+	assert.Error(t, ValidatePackageName("/pkg"))
+	assert.Error(t, ValidatePackageName("/dir/pkg"))
 }
 
 func TestWriteResourcesToFS(t *testing.T) {

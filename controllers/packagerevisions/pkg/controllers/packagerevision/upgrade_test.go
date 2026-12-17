@@ -419,7 +419,7 @@ func TestUpgradePackageRejectsMismatchedUpstreams(t *testing.T) {
 			},
 		}
 
-		_, err := r.applySource(context.Background(), pr)
+		_, err := r.runSourceAction(context.Background(), pr)
 		assert.ErrorContains(t, err, "not a revision of the same package")
 	})
 

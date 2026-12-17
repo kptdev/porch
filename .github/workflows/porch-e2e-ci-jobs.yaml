@@ -130,7 +130,7 @@ jobs:
   tests:
     name: ${{ matrix.name }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     needs: [check-changes, build]
     if: needs.check-changes.outputs.code == 'true'
     env:
@@ -152,8 +152,9 @@ jobs:
           - name: "Porch CRD E2E Tests (v1alpha2)"
             make_target: "run-in-kind-v1alpha2"
             test_path: "${GITHUB_WORKSPACE}/test/e2e/crd -ginkgo.v"
-            test_env: "E2E=1"
+            test_env: "E2E=1 E2E_BLOB_SWEEP_WAIT=30s"
             log_prefix: "porch-crd-e2e"
+            short_blob_sweep: true
           - name: "Porch CLI E2E Tests (v1alpha2)"
             make_target: "run-in-kind-v1alpha2"
             test_path: "${GITHUB_WORKSPACE}/test/e2e/cli-v1alpha2"
@@ -243,8 +244,15 @@ jobs:
             echo "--- Logs $ns/$name ---"
             kubectl logs -n "$ns" "$name" --all-containers --tail=30 2>/dev/null || true
           done
+      - name: Shorten blob sweep timings
+        if: matrix.short_blob_sweep
+        run: |
+          kubectl -n porch-system set env deploy/porch-server deploy/porch-controllers \
+            PORCH_DB_BLOB_SWEEP_INTERVAL=2s PORCH_DB_BLOB_SWEEP_GRACE=20s
+          kubectl -n porch-system rollout status deploy/porch-server --timeout=300s
+          kubectl -n porch-system rollout status deploy/porch-controllers --timeout=300s
       - name: Run E2E tests
-        run: ${{ matrix.test_env }} go test -v -timeout 20m ${{ matrix.test_path }}
+        run: ${{ matrix.test_env }} go test -v -timeout 30m ${{ matrix.test_path }}
       - name: Export porch server logs
         if: always()
         run: |
