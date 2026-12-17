@@ -1,13 +1,8 @@
 module github.com/kptdev/porch
 
-go 1.26.8
+go 1.26.12
 
 replace k8s.io/apiserver v0.37.0 => ./third_party/k8s.io/apiserver-v0.37.0
-
-replace github.com/kptdev/porch/api => ./api
-
-// TODO: Comment the line below out when the next version of the API is released.
-// replace github.com/kptdev/porch/api => ./api
 
 require (
 	cel.dev/cel-go v0.33.4
@@ -22,14 +17,14 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/joho/godotenv v1.5.1
-	github.com/kptdev/kpt v1.0.2-pre.4
-	github.com/kptdev/kpt/api v1.1.1-pre.3
+	github.com/kptdev/kpt v1.1.1
+	github.com/kptdev/kpt/api v1.1.1
 	github.com/kptdev/krm-functions-catalog/functions/go/apply-replacements v0.1.7
 	github.com/kptdev/krm-functions-catalog/functions/go/apply-setters v0.3.1
 	github.com/kptdev/krm-functions-catalog/functions/go/set-namespace v0.4.7
 	github.com/kptdev/krm-functions-catalog/functions/go/starlark v0.5.7
-	github.com/kptdev/krm-functions-sdk/go/fn v1.2.1
-	github.com/kptdev/porch/api v1.0.4-pre.4.0.20261112082836-d748222d3e60
+	github.com/kptdev/krm-functions-sdk/go/fn v1.3.0
+	github.com/kptdev/porch/api v1.0.4-pre.4.0.20261216150319-a140b32108e9
 	github.com/onsi/ginkgo/v2 v2.36.0
 	github.com/onsi/gomega v1.45.0
 	github.com/pkg/errors v0.9.1
@@ -88,7 +83,6 @@ require (
 	github.com/antlr4-go/antlr/v4 v4.13.1 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/blang/semver/v4 v4.0.0 // indirect
-	github.com/bytecodealliance/wasmtime-go v1.0.0 // indirect
 	github.com/cenkalti/backoff/v5 v5.0.3 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/chai2010/gettext-go v1.0.3 // indirect
@@ -164,7 +158,6 @@ require (
 	github.com/peterbourgon/diskv v2.0.1+incompatible // indirect
 	github.com/pjbgf/sha1cd v0.8.0 // indirect
 	github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 // indirect
-	github.com/prep/wasmexec v0.0.0-20220807105708-6554945c1dec // indirect
 	github.com/prometheus/client_model v0.6.3 // indirect
 	github.com/prometheus/otlptranslator v1.0.0 // indirect
 	github.com/prometheus/procfs v0.22.0 // indirect

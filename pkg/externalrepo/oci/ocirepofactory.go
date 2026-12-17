@@ -19,9 +19,9 @@ import (
 	"fmt"
 	"path/filepath"
 
-	kptoci "github.com/kptdev/kpt/pkg/oci"
 	"github.com/kptdev/porch/api/porch/key"
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
+	kptoci "github.com/kptdev/porch/pkg/externalrepo/oci/internal/ocistorage"
 	externalrepotypes "github.com/kptdev/porch/pkg/externalrepo/types"
 	"github.com/kptdev/porch/pkg/repository"
 )

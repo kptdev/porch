@@ -82,7 +82,7 @@ version_porch_api_dev = "1.0.3"
 version_go_min_stable = "1.23"
 version_go_max_stable = "1.26.8"
 version_go_min_dev = "1.25"
-version_go_max_dev = "1.26.8"
+version_go_max_dev = "1.26.12"
 
 # Kubernetes version support
 version_kube_min = "1.37.0"
@@ -97,7 +97,7 @@ version_certmanager = "1.15.0"
 
 # latest tested versions
 version_docker = "v28.0.4"
-version_go = "1.26.8"
+version_go = "1.26.12"
 version_git = "v2.54.0"
 version_kind = "v0.32.0"
 version_kube = "v1.37.0"
