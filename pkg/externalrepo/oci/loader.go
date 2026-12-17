@@ -25,9 +25,9 @@ import (
 	"strings"
 
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
-	"github.com/kptdev/kpt/pkg/oci"
 	porchapi "github.com/kptdev/porch/api/porch/v1alpha1"
 	"github.com/kptdev/porch/api/util"
+	oci "github.com/kptdev/porch/pkg/externalrepo/oci/internal/ocistorage"
 	"github.com/kptdev/porch/pkg/repository"
 	"github.com/kptdev/porch/pkg/util/selector"
 	"go.opentelemetry.io/otel"
