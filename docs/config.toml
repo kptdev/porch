@@ -76,7 +76,7 @@ version_porch_api = "1.0.1"
 
 # Porch component versions - IN DEVELOPMENT (from main)
 version_porch_server_dev = "1.6.4-pre.2"
-version_porch_api_dev = "1.0.3"
+version_porch_api_dev = "1.6.4"
 
 # Go version support
 version_go_min_stable = "1.23"
