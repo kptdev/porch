@@ -19,6 +19,9 @@
 // repositories are unsupported, so this copy exists only to keep porch building
 // against current kpt releases and should be deleted along with
 // pkg/externalrepo/oci.
+//
+// The only changes from upstream are the package name and the #nosec
+// annotations added to satisfy the gosec scan.
 package ocistorage
 
 import (
@@ -51,7 +54,7 @@ type Storage struct {
 
 // NewStorage creates a Storage for managing OCI images.
 func NewStorage(cacheDir string) (*Storage, error) {
-	if err := os.MkdirAll(cacheDir, 0755); err != nil {
+	if err := os.MkdirAll(cacheDir, 0755); err != nil { // #nosec G301 -- cache dir, copied from kpt
 		return nil, fmt.Errorf("failed to create cache dir %q: %w", cacheDir, err)
 	}
 
@@ -183,7 +186,7 @@ func WithCacheFile(cacheFilePath string, fetcher func() (io.ReadCloser, error)) 
 	}
 	defer r.Close()
 
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, 0755); err != nil { // #nosec G301 -- cache dir, copied from kpt
 		return nil, fmt.Errorf("failed to create cache directory %q: %w", dir, err)
 	}
 
@@ -197,7 +200,7 @@ func WithCacheFile(cacheFilePath string, fetcher func() (io.ReadCloser, error)) 
 				klog.Warningf("error closing temp file: %v", err)
 			}
 
-			if err := os.Remove(tempFile.Name()); err != nil {
+			if err := os.Remove(tempFile.Name()); err != nil { // #nosec G703 -- temp file created by os.CreateTemp above
 				klog.Warningf("failed to write tempfile: %v", err)
 			}
 		}
@@ -210,7 +213,7 @@ func WithCacheFile(cacheFilePath string, fetcher func() (io.ReadCloser, error)) 
 		return nil, fmt.Errorf("error closing temp file: %w", err)
 	}
 
-	if err := os.Rename(tempFile.Name(), cacheFilePath); err != nil {
+	if err := os.Rename(tempFile.Name(), cacheFilePath); err != nil { // #nosec G703 -- temp file created by os.CreateTemp above, cache path is internal
 		return nil, fmt.Errorf("error renaming temp file %q -> %q: %w", tempFile.Name(), cacheFilePath, err)
 	}
 
