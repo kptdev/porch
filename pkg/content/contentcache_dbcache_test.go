@@ -71,5 +71,6 @@ func TestRepoMissingFromDBCache(t *testing.T) {
 	assert.ErrorIs(t, err, repository.ErrRepositoryNotFound)
 	_, err = cc.CreateDraftFromExisting(t.Context(), testRepoKey, testPkg, testWS)
 	assert.ErrorIs(t, err, repository.ErrRepositoryNotFound)
+	// A nil draft is enough: CloseDraft looks up the repository before it reads the draft.
 	assert.ErrorIs(t, cc.CloseDraft(t.Context(), testRepoKey, nil, 0), repository.ErrRepositoryNotFound)
 }

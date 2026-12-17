@@ -57,6 +57,8 @@ func publishedUpstream(name string) porchv1alpha2.PackageRevision {
 type sourceStepCase struct {
 	spec      porchv1alpha2.PackageRevisionSpec
 	reconcile func(*PackageRevisionReconciler, context.Context, *porchv1alpha2.PackageRevision) (*ctrl.Result, error)
+	// pendingSince, when set, starts the step inside a transient-retry streak that began then.
+	pendingSince time.Time
 }
 
 func sourceStepCases() map[string]sourceStepCase {
@@ -105,6 +107,12 @@ func runSourceStep(t *testing.T, cache repository.PackageContentAccess, tc sourc
 	}
 	pr.Spec.WorkspaceName = "ws-1"
 	pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecycleDraft
+	if !tc.pendingSince.IsZero() {
+		pr.Status.Conditions = []metav1.Condition{{
+			Type: porchv1alpha2.ConditionReady, Status: metav1.ConditionFalse,
+			Reason: transientRetryReasonInternal, LastTransitionTime: metav1.NewTime(tc.pendingSince),
+		}}
+	}
 
 	mockClient := mockclient.NewMockClient(t)
 	if tc.reconcile == nil {
@@ -481,4 +489,27 @@ func TestDraftCallsRequeueWhileCacheMissesRepository(t *testing.T) {
 			assert.Equal(t, map[string]uint64{"error": 1}, recordedOutcomes(t, reader, tc.operation))
 		})
 	}
+}
+
+// TestDraftCallFailsPastDeadlineWhileCacheMissesRepository checks that a repository
+// still missing from the cache once TransientErrorRetryDeadline has passed fails the
+// source step instead of requeuing forever.
+func TestDraftCallFailsPastDeadlineWhileCacheMissesRepository(t *testing.T) {
+	reader := setupMetricsReader(t)
+	cache := mockrepository.NewMockPackageContentAccess(t)
+	draft := &fakeDraftSlim{}
+	cache.EXPECT().CreateNewDraft(mock.Anything, mock.Anything, "my-pkg", "ws-1", "Draft").Return(draft, nil)
+	cache.EXPECT().CloseDraft(mock.Anything, mock.Anything, draft, 0).
+		Return(fmt.Errorf("%w: default/my-repo", repository.ErrRepositoryNotFound))
+
+	ready, result := runSourceStep(t, cache, sourceStepCase{
+		spec: porchv1alpha2.PackageRevisionSpec{
+			Source: &porchv1alpha2.PackageSource{Init: &porchv1alpha2.PackageInitSpec{}}},
+		pendingSince: time.Now().Add(-2 * defaultTransientErrorRetryDeadline.Duration),
+	})
+
+	assert.Equal(t, porchv1alpha2.ReasonFailed, ready.Reason)
+	assert.Contains(t, ready.Message, "not found")
+	assert.Nil(t, result)
+	assert.Equal(t, map[string]uint64{"error": 1}, recordedOutcomes(t, reader, "InitPackageRevision"))
 }
