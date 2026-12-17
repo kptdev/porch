@@ -123,10 +123,12 @@ rm -f "${DOCS_DIR}/config-versions-overlay.toml"
 echo "    Done: latest -> /"
 echo ""
 
-# resolve_latest_tag: given a glob pattern like "v1.5.*", find the highest semver tag
+# resolve_latest_tag: given a glob pattern like "v1.5.*", find the highest semver tag.
+# versionsort.suffix=- makes pre-release tags (v1.6.4-pre.3) sort below their final
+# release (v1.6.4). Without it git sorts the pre-release above the final tag.
 resolve_latest_tag() {
   local pattern="$1"
-  git -C "${REPO_ROOT}" tag --list "${pattern}" --sort=-v:refname | head -1
+  git -C "${REPO_ROOT}" -c versionsort.suffix=- tag --list "${pattern}" --sort=-v:refname | head -1
 }
 
 # Parse versions.json and build each tagged version.

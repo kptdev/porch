@@ -111,7 +111,7 @@ The Draft → Published edge is off by default. Enable it with matching flags on
 |-----------|------------|--------|
 | Forward | Draft → Proposed | Submit for review |
 | Forward | Proposed → Published | Approve |
-| Forward | Draft → Published | Direct publish; allowed only when `--allow-direct-publication-from-draft` is true on porch-server and `--packagerevisions.allow-direct-publication-from-draft` is true on porch-controllers (both default to `false`) |
+| Forward | Draft → Published | Direct publish; allowed only when `--allow-direct-publication-from-draft` is true on porch-server and `--allow-direct-publication-from-draft` is true on porch-controllers (both default to `false`) |
 | Forward | Published → DeletionProposed | Mark for deletion |
 | Backward | Proposed → Draft | Return for rework |
 | Backward | DeletionProposed → Published | Reject deletion |

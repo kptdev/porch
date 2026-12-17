@@ -94,10 +94,10 @@ For Git repositories with custom TLS certificates. The CA bundle secret must:
 #### Enable TLS Support
 
 {{% alert title="Warning" color="warning" %}}
-Pre-deployment requirement. The `--use-git-cabundle=true` argument must be added to the Porch Server deployment **before** deployment. This cannot be configured post-deployment.
+Pre-deployment requirement. The `--use-user-cabundle=true` argument must be added to the Porch Server deployment **before** deployment, and `--repositories.use-user-defined-ca-bundle=true` to the Porch controllers. This cannot be configured post-deployment.
 {{% /alert %}}
 
-Add the `--use-git-cabundle=true` argument to the Porch Server deployment.
+Add the `--use-user-cabundle=true` argument to the Porch Server deployment.
 
 #### Create CA Bundle Secret
 
