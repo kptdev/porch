@@ -427,7 +427,7 @@ func TestUpdateKptfileFieldsMetadataOnly(t *testing.T) {
 
 	r.updateKptfileFields(t.Context(), pr, kf)
 
-	assert.Equal(t, packageMetadataHash(specPatch.PackageMetadata), *recorded, "the copied metadata is recorded as synced")
+	assert.Equal(t, porchv1alpha2.PackageMetadataHash(specPatch.PackageMetadata), *recorded, "the copied metadata is recorded as synced")
 	assert.Nil(t, specPatch.ReadinessGates)
 	assert.NotNil(t, specPatch.PackageMetadata)
 	assert.Equal(t, "prod", specPatch.PackageMetadata.Labels["env"])
@@ -508,7 +508,7 @@ func TestUpdateKptfileFieldsRecordsHashWhenSpecAlreadyMatches(t *testing.T) {
 
 	r.updateKptfileFields(t.Context(), pr, kf)
 
-	assert.Equal(t, packageMetadataHash(pr.Spec.PackageMetadata), *recorded)
+	assert.Equal(t, porchv1alpha2.PackageMetadataHash(pr.Spec.PackageMetadata), *recorded)
 }
 
 // An empty Kptfile map is dropped by omitempty on the spec patch, so the recorded hash must
@@ -527,7 +527,7 @@ func TestUpdateKptfileFieldsRecordsStoredForm(t *testing.T) {
 	r.updateKptfileFields(t.Context(), basePR(), kf)
 
 	stored := &porchv1alpha2.PackageMetadata{Labels: map[string]string{"env": "prod"}}
-	assert.Equal(t, packageMetadataHash(stored), *recorded)
+	assert.Equal(t, porchv1alpha2.PackageMetadataHash(stored), *recorded)
 }
 
 func TestStoredPackageMetadata(t *testing.T) {

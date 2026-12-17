@@ -277,3 +277,26 @@ func TestTimesEqual(t *testing.T) {
 		})
 	}
 }
+
+func TestPackageMetadataHash(t *testing.T) {
+	a := &PackageMetadata{Labels: map[string]string{"a": "1", "b": "2"}, Annotations: map[string]string{"x": "y"}}
+	sameAsA := &PackageMetadata{Labels: map[string]string{"b": "2", "a": "1"}, Annotations: map[string]string{"x": "y"}}
+	other := &PackageMetadata{Labels: map[string]string{"a": "1"}}
+
+	assert.Equal(t, "", PackageMetadataHash(nil), "nil has no hash")
+	assert.NotEmpty(t, PackageMetadataHash(&PackageMetadata{}), "empty but non-nil metadata still hashes")
+	assert.Equal(t, PackageMetadataHash(a), PackageMetadataHash(sameAsA), "map order does not matter")
+	assert.NotEqual(t, PackageMetadataHash(a), PackageMetadataHash(other))
+	assert.NotEqual(t,
+		PackageMetadataHash(&PackageMetadata{Labels: map[string]string{"k": "v"}}),
+		PackageMetadataHash(&PackageMetadata{Annotations: map[string]string{"k": "v"}}),
+		"a label and an annotation with the same key and value differ")
+	assert.NotEqual(t,
+		PackageMetadataHash(&PackageMetadata{Labels: map[string]string{"k": "v"}}),
+		PackageMetadataHash(&PackageMetadata{Labels: map[string]string{"k": "v"}, Annotations: map[string]string{}}),
+		"nil (unmanaged) and empty (clear) annotations differ")
+	assert.NotEqual(t,
+		PackageMetadataHash(&PackageMetadata{}),
+		PackageMetadataHash(&PackageMetadata{Labels: map[string]string{}}),
+		"nil and empty labels differ")
+}

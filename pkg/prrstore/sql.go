@@ -25,12 +25,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/kptdev/porch/api/porch/key"
 	"github.com/kptdev/porch/pkg/cache/pgpool"
+	"github.com/kptdev/porch/pkg/resourceblobs"
 	"k8s.io/klog/v2"
 )
 
 // sqlStore implements PRRStore using PostgreSQL.
 type sqlStore struct {
-	pool *pgxpool.Pool
+	pool    *pgxpool.Pool
+	timings resourceblobs.Timings
 }
 
 // NewSQLStore creates a new SQL-backed PRRStore using an existing pgxpool.
@@ -38,7 +40,7 @@ func NewSQLStore(pool *pgxpool.Pool) (PRRStore, error) {
 	if pool == nil {
 		return nil, fmt.Errorf("database pool cannot be nil")
 	}
-	return &sqlStore{pool: pool}, nil
+	return &sqlStore{pool: pool, timings: resourceblobs.TimingsFromEnv()}, nil
 }
 
 // NewSQLStoreWithManager creates a new SQL-backed PRRStore using the pgpool manager.
@@ -54,10 +56,10 @@ func NewSQLStoreWithManager(ctx context.Context, config *pgxpool.Config) (PRRSto
 // GetResources returns all resources for a package revision.
 func (s *sqlStore) GetResources(ctx context.Context, prKey key.PackageRevisionKey) (map[string]string, error) {
 	const query = `
-		SELECT resource_key, resource_value 
-		FROM package_revision_resources
-		WHERE k8s_name_space = $1 AND k8s_name = $2
-		ORDER BY resource_key
+		SELECT r.resource_key, b.value
+		FROM package_revision_resources r LEFT JOIN ` + resourceblobs.JoinOn + `
+		WHERE r.k8s_name_space = $1 AND r.k8s_name = $2
+		ORDER BY r.resource_key
 	`
 
 	rows, err := s.pool.Query(ctx, query, prKey.K8SNS(), prKey.K8SName())
@@ -68,11 +70,15 @@ func (s *sqlStore) GetResources(ctx context.Context, prKey key.PackageRevisionKe
 
 	resources := make(map[string]string)
 	for rows.Next() {
-		var key, value string
+		var key string
+		var value *string
 		if err := rows.Scan(&key, &value); err != nil {
 			return nil, fmt.Errorf("scan resource row for %s: %w", prKey, err)
 		}
-		resources[key] = value
+		if value == nil {
+			return nil, resourceblobs.ContentMissingError(prKey, key)
+		}
+		resources[key] = *value
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate resource rows for %s: %w", prKey, err)
@@ -133,7 +139,9 @@ func (s *sqlStore) writeResources(ctx context.Context, prKey key.PackageRevision
 	}
 	defer rollbackUnlessCommitted(ctx, tx)
 
-	return replaceResources(ctx, tx, prKey, resources, setMarker, storeOnlyLifecycle)
+	ctx, cancel := s.boundWrite(ctx)
+	defer cancel()
+	return s.replaceResources(ctx, tx, prKey, resources, setMarker, storeOnlyLifecycle)
 }
 
 // beginLocked starts a transaction and takes a transaction-scoped advisory lock on the
@@ -154,6 +162,13 @@ func (s *sqlStore) beginLocked(ctx context.Context, prKey key.PackageRevisionKey
 	return tx, nil
 }
 
+// boundWrite limits the rest of a write transaction once the revision lock is held. The blob
+// sweep is only safe while the time from a blob upsert to commit stays under the grace; waiting
+// for a pool connection or the lock comes before the upsert, so it is not bounded.
+func (s *sqlStore) boundWrite(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, s.timings.MaxWriteDuration())
+}
+
 // rollbackUnlessCommitted is deferred after beginLocked. Rolling back a committed
 // transaction is a no-op, so it is safe on every exit path, and it releases the pooled
 // connection whichever statement failed.
@@ -162,27 +177,45 @@ func rollbackUnlessCommitted(ctx context.Context, tx pgx.Tx) {
 }
 
 // replaceResources replaces all resources of a revision, bumps its version and commits.
-// The caller holds the revision lock.
-func replaceResources(ctx context.Context, tx pgx.Tx, prKey key.PackageRevisionKey, resources map[string]string, setMarker bool, storeOnlyLifecycle string) (string, error) {
-	if _, err := tx.Exec(ctx, `DELETE FROM package_revision_resources WHERE k8s_name_space = $1 AND k8s_name = $2`,
-		prKey.K8SNS(), prKey.K8SName()); err != nil {
-		return "", fmt.Errorf("delete existing resources for %s: %w", prKey, err)
+// Only new or changed files are written. The caller holds the revision lock and bounds ctx
+// with boundWrite.
+func (s *sqlStore) replaceResources(ctx context.Context, tx pgx.Tx, prKey key.PackageRevisionKey, resources map[string]string, setMarker bool, storeOnlyLifecycle string) (string, error) {
+	existing, err := readContentHashes(ctx, tx, prKey)
+	if err != nil {
+		return "", err
+	}
+	plan := resourceblobs.PlanWrite(existing, resources)
+
+	// Blobs go first so a mapping never points at content that is not stored yet.
+	for _, stmt := range resourceblobs.UpsertStatements(plan.Blobs, s.timings.TouchAfter()) {
+		if _, err := tx.Exec(ctx, stmt.SQL, stmt.Args...); err != nil {
+			return "", fmt.Errorf("insert blobs for %s: %w", prKey, err)
+		}
 	}
 
-	const insertQuery = `
-		INSERT INTO package_revision_resources (k8s_name_space, k8s_name, resource_key, resource_value)
-		VALUES ($1, $2, $3, $4)
+	const upsertQuery = `
+		INSERT INTO package_revision_resources (k8s_name_space, k8s_name, resource_key, content_hash)
+		SELECT $1, $2, k, h FROM unnest($3::text[], $4::bytea[]) AS t(k, h)
 		ON CONFLICT (k8s_name_space, k8s_name, resource_key)
-		DO UPDATE SET resource_value = EXCLUDED.resource_value
+		DO UPDATE SET content_hash = EXCLUDED.content_hash
 	`
-	for resourceKey, resourceValue := range resources {
-		if _, err := tx.Exec(ctx, insertQuery, prKey.K8SNS(), prKey.K8SName(), resourceKey, resourceValue); err != nil {
-			return "", fmt.Errorf("insert resource %q for %s: %w", resourceKey, prKey, err)
+	for start := 0; start < len(plan.ChangedKeys); start += resourceblobs.InsertMaxRows {
+		end := min(start+resourceblobs.InsertMaxRows, len(plan.ChangedKeys))
+		if _, err := tx.Exec(ctx, upsertQuery, prKey.K8SNS(), prKey.K8SName(),
+			plan.ChangedKeys[start:end], plan.ChangedHashes[start:end]); err != nil {
+			return "", fmt.Errorf("insert resources for %s: %w", prKey, err)
+		}
+	}
+
+	if len(plan.RemovedKeys) > 0 {
+		if _, err := tx.Exec(ctx,
+			`DELETE FROM package_revision_resources WHERE k8s_name_space = $1 AND k8s_name = $2 AND resource_key = ANY($3::text[])`,
+			prKey.K8SNS(), prKey.K8SName(), plan.RemovedKeys); err != nil {
+			return "", fmt.Errorf("delete removed resources for %s: %w", prKey, err)
 		}
 	}
 
 	newVersion := generateResourceVersion()
-	var err error
 	if setMarker {
 		const versionQuery = `
 			INSERT INTO prr_resource_versions (k8s_name_space, k8s_name, resource_version, store_only_lifecycle)
@@ -208,8 +241,33 @@ func replaceResources(ctx context.Context, tx pgx.Tx, prKey key.PackageRevisionK
 	if err := tx.Commit(ctx); err != nil {
 		return "", fmt.Errorf("commit transaction for %s: %w", prKey, err)
 	}
-	klog.V(4).Infof("wrote %d resources for %s, new version: %s", len(resources), prKey, newVersion)
+	klog.V(4).Infof("wrote %d resources for %s (%d changed, %d removed), new version: %s",
+		len(resources), prKey, len(plan.ChangedKeys), len(plan.RemovedKeys), newVersion)
 	return newVersion, nil
+}
+
+// readContentHashes returns the stored content hash of each file of a revision.
+func readContentHashes(ctx context.Context, tx pgx.Tx, prKey key.PackageRevisionKey) (map[string][]byte, error) {
+	rows, err := tx.Query(ctx,
+		`SELECT resource_key, content_hash FROM package_revision_resources WHERE k8s_name_space = $1 AND k8s_name = $2`,
+		prKey.K8SNS(), prKey.K8SName())
+	if err != nil {
+		return nil, fmt.Errorf("read stored resources for %s: %w", prKey, err)
+	}
+	defer rows.Close()
+	existing := make(map[string][]byte)
+	for rows.Next() {
+		var k string
+		var h []byte
+		if err := rows.Scan(&k, &h); err != nil {
+			return nil, fmt.Errorf("scan stored resource for %s: %w", prKey, err)
+		}
+		existing[k] = h
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate stored resources for %s: %w", prKey, err)
+	}
+	return existing, nil
 }
 
 // markerArg converts a store-only lifecycle to a query argument: "" is NULL (git owns it).
@@ -249,17 +307,22 @@ func (s *sqlStore) GetResourceVersion(ctx context.Context, prKey key.PackageRevi
 	return version, nil
 }
 
-// CheckSchema reports whether the PRRStore schema is installed: both tables and the
-// store_only_lifecycle column. Installs that only run the v1alpha1 DB cache never apply it,
-// and a table created by an earlier build of the schema lacks the column.
+// CheckSchema reports whether the PRRStore schema is installed: both tables, resource_blobs and
+// the store_only_lifecycle and content_hash columns. Installs that only run the v1alpha1 DB
+// cache never apply it, and a table created by an earlier build of the schema lacks a column.
 func (s *sqlStore) CheckSchema(ctx context.Context) error {
 	const query = `
 		SELECT to_regclass('package_revision_resources') IS NOT NULL
 		   AND to_regclass('prr_resource_versions') IS NOT NULL
+		   AND to_regclass('resource_blobs') IS NOT NULL
 		   AND EXISTS (SELECT 1 FROM information_schema.columns
 		               WHERE table_schema = current_schema()
 		                 AND table_name = 'prr_resource_versions'
 		                 AND column_name = 'store_only_lifecycle')
+		   AND EXISTS (SELECT 1 FROM information_schema.columns
+		               WHERE table_schema = current_schema()
+		                 AND table_name = 'package_revision_resources'
+		                 AND column_name = 'content_hash')
 	`
 	var ok bool
 	if err := s.pool.QueryRow(ctx, query).Scan(&ok); err != nil {
@@ -337,6 +400,9 @@ func (s *sqlStore) writeIfUnchanged(ctx context.Context, prKey key.PackageRevisi
 	}
 	defer rollbackUnlessCommitted(ctx, tx)
 
+	ctx, cancel := s.boundWrite(ctx)
+	defer cancel()
+
 	// The revision lock is held, so the version cannot change between this read and the write.
 	var currentVersion string
 	err = tx.QueryRow(ctx,
@@ -353,7 +419,7 @@ func (s *sqlStore) writeIfUnchanged(ctx context.Context, prKey key.PackageRevisi
 		return "", true, nil
 	}
 
-	newVersion, err := replaceResources(ctx, tx, prKey, resources, setMarker, storeOnlyLifecycle)
+	newVersion, err := s.replaceResources(ctx, tx, prKey, resources, setMarker, storeOnlyLifecycle)
 	if err != nil {
 		return "", false, err
 	}
