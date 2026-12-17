@@ -14,7 +14,7 @@ The Porch server is the main API server component that handles package operation
 #### Core Server Arguments
 ```bash
 args:
-- --cache-directory=/cache/porch              # Directory for repository and package caches
+- --cache-directory=/cache/porch              # Directory for repository and package caches (Git clones are kept under git/, one directory per Git URL)
 - --cache-type=CR                             # Cache type: CR (Custom Resource) or DB (Database)
 - --function-runner=function-runner:9445      # Function runner gRPC service address
 - --max-request-body-size=6MB                 # Max request body size, with a unit or in bytes (6MB)

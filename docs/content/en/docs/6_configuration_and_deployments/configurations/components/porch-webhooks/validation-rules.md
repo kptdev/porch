@@ -21,7 +21,7 @@ When creating a PackageRevision, the webhook validates:
 
 **Package and workspace names** follow the `v1alpha1` rules. `spec.workspaceName` must be an RFC 1123 label: lowercase letters, digits and `-`, at most 63 characters, with no dots. `spec.packageName` may use `/` as a separator and must be a valid label once the separators are removed, so a user-created package path is limited to 63 characters in total. For packages discovered from Git, the path and the basename are checked separately. A violation is rejected with `name validation failed`. Existing PackageRevisions are not affected.
 
-**Workspace** must be unique within the package. If you receive the `workspace 'drafting' already exists for package 'example-package'` error message, choose a different name or delete the existing draft.
+**Workspace** must be unique within the package. If you receive the `workspace 'drafting' already exists for package 'example-package'` error message, choose a different name or delete the existing draft. The webhook looks up matching PackageRevisions through an index, rather than listing the whole namespace. See [Lookups and Field Selectors](#lookups-and-field-selectors).
 
 ### UPDATE
 
@@ -49,7 +49,23 @@ When creating a PackageRevision, the webhook validates:
 
 **Git conflict detection** prevents multiple repositories from claiming the same git location (URL + branch + directory). If you see the `Repository conflict with existing repository: {namespace}/{name}` error message, use a different branch, directory, or namespace.
 
+**URLs are compared exactly**, character for character. Each distinct URL has its own local Git clone and lock (see [Locking and why rehomes must be grouped]({{% relref "/docs/4_tutorials_and_how-tos/working_with_porch_repositories/repository-rehoming.md#locking-and-why-rehomes-must-be-grouped" %}})), so these pairs are different locations and do not conflict:
+
+- `https://host/a/b.git` and `https://host/a-b.git`
+- `http://host/a.git` and `https://host/a.git`
+- `https://host/a.git` and `https://host/a`
+
 **Directory nesting** is also prevented. A root directory conflicts with any subdirectory under the same URL+branch, and subdirectories cannot be nested under each other. For example, you cannot have both `/` and `/foo` or both `/foo` and `/foo/bar` for the same URL+branch combination.
+
+**Namespace scope** differs by rule:
+
+| Rule | Conflicts across namespaces? |
+|------|------------------------------|
+| Identical URL + branch + directory | No, only within the same namespace |
+| Root vs. subdirectory | Yes |
+| Nested directories | Yes |
+
+Candidates for these checks are found with field selectors, see [Lookups and Field Selectors](#lookups-and-field-selectors).
 
 **OCI repositories** don't have these constraints since they're endpoint-based rather than directory-based. Multiple OCI repositories can use the same URL if they reference different endpoints.
 
@@ -65,7 +81,56 @@ When creating a PackageRevision, the webhook validates:
 
 To change an immutable field, delete and recreate the Repository resource.
 
-**`spec.git.repo` is mutable.** Changing the Git URL rehomes the repository to a different remote. The URL change is still subject to the webhook's cross-resource conflict checks: `RepositoryValidator.Handle` runs on UPDATE as well as CREATE, so a new URL (together with the branch and directory) that duplicates or nests with another Repository's Git location in the same namespace is rejected at admission time, exactly as on create. What is **not** checked at admission is *history compatibility* — whether the new remote is the same repository Porch was already tracking. That is validated asynchronously during the next repository sync: the commit recorded in `status.gitCommitHash` must still be present in the history of the configured branch on the new remote (it need not be the new HEAD — the branch may have moved forward). If the recorded commit is not in the new branch's history, the sync fails and the repository reports `Ready=False` / `Reason=Error`. See [Rehoming a Repository]({{% relref "/docs/2_concepts/repositories#rehoming-a-repository" %}}) for the full behavior and [Repository Rehoming Fails After URL Change]({{% relref "/docs/9_troubleshooting_and_faq/repository-sync#repository-rehoming-fails-after-url-change" %}}) for troubleshooting.
+**`spec.git.repo` is mutable.** Changing the Git URL rehomes the repository to a different remote. The URL change is still subject to the webhook's cross-resource conflict checks: `RepositoryValidator.Handle` runs on UPDATE as well as CREATE, so a new URL (together with the branch and directory) that duplicates or nests with another Repository's Git location is rejected at admission time, exactly as on create (with the namespace scope described above). What is **not** checked at admission is *history compatibility* — whether the new remote is the same repository Porch was already tracking. That is validated asynchronously during the next repository sync: the commit recorded in `status.gitCommitHash` must still be present in the history of the configured branch on the new remote (it need not be the new HEAD — the branch may have moved forward). If the recorded commit is not in the new branch's history, the sync fails and the repository reports `Ready=False` / `Reason=Error`. See [Rehoming a Repository]({{% relref "/docs/2_concepts/repositories#rehoming-a-repository" %}}) for the full behavior and [Repository Rehoming Fails After URL Change]({{% relref "/docs/9_troubleshooting_and_faq/repository-sync#repository-rehoming-fails-after-url-change" %}}) for troubleshooting.
+
+---
+
+## Lookups and Field Selectors
+
+Both webhooks must find existing resources before they can validate a request. Instead of listing everything, they look up only the candidates that can matter, which keeps each check small.
+
+### Repository lookups
+
+The Repository CRD declares `spec.git.repo` and `spec.git.branch` as [selectable fields](https://kubernetes.io/docs/tasks/extend-kubernetes/custom-resources/custom-resource-definitions/#selectable-fields-for-custom-resources). The webhook asks the API server for the Repositories with the same URL and branch, and checks only those for conflicts.
+
+You can use the same selectors with kubectl, for example to see who already uses a Git location:
+
+```bash
+kubectl get repositories --all-namespaces \
+  --field-selector spec.git.repo=<git-url>,spec.git.branch=<branch>
+```
+
+- The URL must match exactly.
+- Only these two `spec` fields are selectable. Any other, such as `spec.git.directory`, is rejected with `field label not supported`.
+
+#### Fallback when selectors are not supported
+
+The webhook falls back to listing all Repositories when the API server rejects the selectors. This happens when:
+
+- the cluster does not support CRD selectable fields (beta from Kubernetes 1.31, stable in 1.32), or
+- the installed Repository CRD is older than your Porch version and does not declare them.
+
+In the fallback, the webhook:
+
+1. reads the Repositories in pages of 500, following the continue token to the end,
+2. filters each page itself, and
+3. stops at the first conflict.
+
+Paging matters because an unpaginated list can be truncated by the API server, which would let a duplicate through. The outcome is the same as with selectors, but the work grows with the total number of Repositories.
+
+#### Check which lookup is in use
+
+1. Run the `kubectl get repositories --field-selector` command above. A `field label not supported` error means the installed CRD does not declare the selectors.
+2. Apply the Repository CRD that ships with your Porch version to restore the selector lookup.
+3. To see the fallback in the logs, set `--log-verbosity=3` (see [Porch Controllers]({{% relref "/docs/6_configuration_and_deployments/configurations/components/porch-controllers-config" %}})) and look for `field selectors not supported, paging through all repositories`.
+
+### PackageRevision lookups
+
+The workspace uniqueness check on CREATE needs the PackageRevisions with the same repository, package and workspace.
+
+- The PackageRevision controller keeps an in-memory index over those three values, and the webhook queries it instead of listing the namespace.
+- The webhook still compares the candidates exactly, so the index only narrows the set.
+- The index is internal to porch-controllers. It is not a CRD field, cannot be queried with kubectl, and needs no configuration.
 
 ---
 
@@ -81,7 +146,7 @@ To change an immutable field, delete and recreate the Repository resource.
 
 **Proposed package stuck with `render not yet observed`**: Earlier Porch versions could leave a package `Ready=False` with this message after it was proposed straight after a metadata edit, or pushed to while `Proposed`. Move it back to `Draft`, wait for `Ready`, then propose it again.
 
-**Repository conflict**: List existing repositories with `kubectl get repositories -n namespace` and use a different branch, directory, or namespace for your new repository.
+**Repository conflict**: List existing repositories with `kubectl get repositories -n namespace` and use a different branch, directory, or namespace for your new repository. To find who uses the same Git location, use the field selector command in [Repository lookups](#repository-lookups). URLs are compared exactly, so a similar-looking URL is a different location.
 
 ---
 
