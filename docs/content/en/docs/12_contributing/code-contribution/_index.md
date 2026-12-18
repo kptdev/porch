@@ -94,6 +94,17 @@ Branch naming conventions:
 1. Edit code, add tests, update documentation
 2. Follow the [Development Environment]({{% relref "development-environment" %}}) guide to build and test locally
 3. Ensure all checks and tests pass: `make check`, `make test` and `make test-e2e`
+
+## Follow the API Change Rules
+
+The `api/` Go module (`github.com/kptdev/porch/api`) is released separately from Porch, and other projects import it. Go files and CRDs under `api/` count as API changes. `api/sql/`, `api/go.mod`, `api/go.sum` and tests do not.
+
+- **Additions** (new types, fields or functions) - go in their own PR, without changes outside `api/` and `docs/`. Make the API change first, then use it in a follow-up PR
+- **Breaking changes** (removed or changed types, fields or functions) - may include the changes needed to keep the code compiling, but must tick **Breaking change** in the [Release Notes section]({{% relref "#fill-in-the-release-notes-section" %}})
+- **CRD validation changes** on existing properties (`pattern`, `enum`, `minLength`/`maxLength` and other bounds, `format`, `required`, `default`, CEL `x-kubernetes-validations` rules) - must tick **Breaking change** or **Behavioral change**. Validation on new properties does not count
+
+If an addition cannot be split (for example regenerated code inside and outside `api/`), ask a maintainer to add the `api-check-override` label. The label only relaxes the "own PR" rule.
+
 ## Update Copyright on files
 
 If you have added any new golang files, add [this golang copyright header](https://github.com/kptdev/porch/blob/main/scripts/boilerplate.go.txt) to each new golang file you have added. If you have added any other files (Yaml, scripts, test data), add [this text copyright header](https://github.com/kptdev/porch/blob/main/scripts/boilerplate.yaml.txt) file to each new file.
@@ -151,8 +162,26 @@ git push origin feature-add-package-validation
    - Description explaining what, why, and how
    - Reference related issues: "Fixes #123"
    - Include test results if applicable
+   - Fill in the Release Notes section (see below)
 
 The EasyCLA bot will prompt you to sign the CLA if you haven't already (see [Before You Start]({{% relref "../" %}})).
+
+## Fill in the Release Notes Section
+
+The release notes are generated from the **Release Notes** section of each PR description, so every PR must fill it in. Tick exactly one box, chosen by what users see rather than by which files changed:
+
+- **Breaking change** - an API field, type, flag or CLI command is removed, renamed or changed incompatibly, or users must act when upgrading (a migration, moved configuration)
+- **Behavioral change** - input that used to be accepted is now rejected, a default changes, or existing behavior changes without breaking the API
+- **Feature** - a new capability, flag, field or command
+- **Fix** - a bug fix with no other user-visible change. A fix that rejects previously valid input is a Behavioral change
+- **Dependency** - dependency or toolchain updates
+- **Internal** - documentation, CI, tests or refactoring
+
+Then write one line for users after `Release note:`, describing the effect of the change. It is optional for Internal. For example:
+
+```
+Release note: Draft push no longer overwrites a published revision's lock ref (DB cache).
+```
 
 ## Declare any use of AI
 
@@ -184,6 +213,8 @@ When you create a Pull Request, the Continuous Integration (CI) framework will r
 3. Run linters and other checks on your code
 4. Run SonarCloud to check that the code in your PR meets quality criteria such as required test coverage percentage
 5. Run some AI tools (such as Copilot or [Dosu](https://dosu.dev/)) to review the code
+6. Check that the Release Notes section of the PR description is filled in
+7. Check that any API changes follow the API change rules above
 
 ## Update Your PR
 

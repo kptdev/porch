@@ -58,3 +58,23 @@ release_notes_category() {
     *)                    echo unclassified ;;
   esac
 }
+
+# release_notes_strip removes carriage returns and closed HTML comments
+# (including multi-line ones) from a PR body on stdin. An unclosed "<!--" and
+# the text after it are kept, as in the workflow check and gh --jq.
+release_notes_strip() {
+  tr -d '\r' | awk '
+    { body = body $0 "\n" }
+    END {
+      out = ""
+      while ((i = index(body, "<!--")) > 0) {
+        rest = substr(body, i + 4)
+        j = index(rest, "-->")
+        if (j == 0) break
+        out = out substr(body, 1, i - 1)
+        body = substr(rest, j + 3)
+      }
+      printf "%s", out body
+    }
+  '
+}

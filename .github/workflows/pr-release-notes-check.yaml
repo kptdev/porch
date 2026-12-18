@@ -74,3 +74,14 @@ jobs:
               return;
             }
             core.info(`Release Notes OK: ${category}${note ? ` - ${note}` : ''}`);
+
+  # The job to require, named like the other required "... Summary" checks.
+  release-notes-summary:
+    name: Release Notes Summary
+    if: always()
+    needs: [release-notes]
+    runs-on: ubuntu-latest
+    steps:
+      - run: exit 1
+        if: needs.release-notes.result != 'success'
+      - run: echo "Release Notes check passed"

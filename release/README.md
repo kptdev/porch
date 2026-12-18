@@ -3,10 +3,10 @@
 Porch-specific release steps. Versioning and the general release policy are in the
 [kptdev governance repo](https://github.com/kptdev/governance).
 
-## Release notes
+## Release Notes
 
 Every PR fills in a `## Release Notes` section (see `.github/PULL_REQUEST_TEMPLATE.md`),
-enforced by the `release-notes` check. The release notes are built from those sections.
+enforced by the `Release Notes Summary` check. The release notes are built from those sections.
 
 1. Generate a draft against the exact commit you will tag:
 
@@ -35,7 +35,7 @@ Publishing a root release (`vX.Y.Z`) pushes the tag, which runs `.github/workflo
 and `.github/workflows/image-build-push-release.yaml`. GoReleaser (`release/tag/goreleaser.yaml`)
 keeps the existing release description because no `release.mode` is set (default `keep-existing`).
 
-## API module releases
+## API Module Releases
 
 The `api/` module is released separately with `api/` tags (e.g. `api/v1.6.4`). Pass `api/`
 tags and the script lists only the PRs that changed `api/`:

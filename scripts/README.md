@@ -60,6 +60,7 @@ One-off scripts for specific tasks.
 - `run-with-timeout.sh` - Executes command with timeout
 - `verify-release-artifacts.sh` - Validates release artifacts
 - `generate-release-notes.sh` - Drafts release notes from the Release Notes section of merged PRs
+- `check-api-changes.sh` - Checks a PR's `api/` changes (breaking changes flagged, additions in their own PR)
 - `update-kube-apiserver-vendoring.sh` - Updates kube-apiserver vendoring
 - `verify-fix-all.sh` - Verifies all formatting and linting checks pass
 - `create-test-repo.sh` - Creates test Git repositories
