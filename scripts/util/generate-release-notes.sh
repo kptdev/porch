@@ -22,9 +22,12 @@
 # Usage:
 #   ./scripts/util/generate-release-notes.sh <previous-tag> [ref] [new-tag]
 #
-#   previous-tag  Last release tag, e.g. v1.6.4
+#   previous-tag  Last release tag, e.g. v1.6.4 or api/v1.6.4
 #   ref           Commit to release (default: HEAD)
 #   new-tag       Tag name for the Full Changelog link (default: ref)
+#
+# A tag with a directory prefix (api/v1.6.4) is a nested Go module release.
+# Only PRs that changed that directory are listed.
 #
 # Environment:
 #   REPO          GitHub repository (default: kptdev/porch)
@@ -55,11 +58,23 @@ done
 WORK_DIR=$(mktemp -d)
 trap 'rm -rf "${WORK_DIR}"' EXIT
 
+# Nested module tags (api/v1.6.4) limit the PRs to that module's directory.
+PATHSPEC=()
+if [[ "${PREV_TAG}" =~ ^(.+)/v[0-9] ]]; then
+  MODULE_DIR="${BASH_REMATCH[1]}"
+  if [[ ! -d "$(git rev-parse --show-toplevel)/${MODULE_DIR}" ]]; then
+    echo "ERROR: tag prefix ${MODULE_DIR}/ is not a directory in this repository" >&2
+    exit 1
+  fi
+  PATHSPEC=(-- "${MODULE_DIR}/")
+  echo "Module release: listing only PRs that changed ${MODULE_DIR}/" >&2
+fi
+
 # PR numbers of first-parent (merged) commits, oldest first.
-mapfile -t PRS < <(git log --first-parent --reverse --format='%s' "${PREV_TAG}..${REF}" |
+mapfile -t PRS < <(git log --first-parent --reverse --format='%s' "${PREV_TAG}..${REF}" "${PATHSPEC[@]}" |
   grep -oE '\(#[0-9]+\)$' | tr -d '(#)')
 if [[ ${#PRS[@]} -eq 0 ]]; then
-  echo "ERROR: no PR merge commits found in ${PREV_TAG}..${REF}" >&2
+  echo "ERROR: no PR merge commits found in ${PREV_TAG}..${REF} ${PATHSPEC[*]}" >&2
   exit 1
 fi
 echo "Reading ${#PRS[@]} PRs from ${REPO}..." >&2
