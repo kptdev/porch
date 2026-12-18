@@ -46,9 +46,10 @@ spec:
     db:
       driver: pgx
     database:
-      host: porch-postgresql
+      host: porch-postgresql # kpt-set: ${serverDbHost}
       port: "5432"
       name: porch
+      sslMode: disable # kpt-set: ${serverDbSslMode}
     podEvaluator:
       wrapperServerImage: ghcr.io/kptdev/porch-wrapper-server:latest # kpt-set: ${wrapperServerImage}
       grpcPort: 9447
@@ -72,9 +73,10 @@ spec:
       db:
         driver: pgx
       database:
-        host: porch-postgresql
+        host: porch-postgresql # kpt-set: ${repositoryDbHost}
         port: "5432"
         name: porch
+        sslMode: disable # kpt-set: ${repositoryDbSslMode}
     packageRevision:
       functionRunnerAddress: function-runner.porch-system.svc.cluster.local:9445 # kpt-set: ${functionRunnerAddress}
       podEvaluatorAddress: api.porch-system.svc.cluster.local:9447

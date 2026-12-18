@@ -44,6 +44,7 @@ Supported Flags:
   --create-v1alpha2-rpkg BOOL         ... enable v1alpha2 PackageRevision CRD creation by repo controller
   --allow-direct-publication-from-draft BOOL
                                       ... allow Draft → Published on porch-server and PR controller
+  --postgres-backend BACKEND            ... PostgreSQL backend when cache-type is DB: bitnami (default) or cnpg
 EOF
   exit 1
 }
@@ -62,6 +63,7 @@ DB_PUSH_DRAFTS_TO_GIT="false"
 ASYNC_RENDERING="false"
 CREATE_V1ALPHA2_RPKG="false"
 ALLOW_DIRECT_PUBLICATION_FROM_DRAFT="false"
+PORCH_POSTGRES_BACKEND="bitnami"
 
 # key=value pairs for the setters in porch-config.yaml, applied by apply_porch_config_setters
 SETTERS=()
@@ -121,6 +123,10 @@ while [[ $# -gt 0 ]]; do
       ALLOW_DIRECT_PUBLICATION_FROM_DRAFT="${2}"
       shift 2
       ;;
+    --postgres-backend)
+      PORCH_POSTGRES_BACKEND="${2}"
+      shift 2
+      ;;
     *)
       error "Invalid argument: ${key}"
     ;;
@@ -133,6 +139,10 @@ function validate() {
   [ -n "${SERVER_IMAGE}"      ] || error "--server-image is required"
   [ -n "${CONTROLLERS_IMAGE}" ] || error "--controllers-image is required"
   [ -n "${FUNCTION_IMAGE}"    ] || error "--function-image is required"
+  case "${PORCH_POSTGRES_BACKEND,,}" in
+    bitnami|cnpg) ;;
+    *) error "Invalid --postgres-backend: ${PORCH_POSTGRES_BACKEND} (use bitnami or cnpg)" ;;
+  esac
 }
 
 function customize_image {
@@ -224,6 +234,24 @@ function enable_v1alpha2_packagerevisions() {
     add_setter functionRunnerAddress "function-runner.porch-system.svc.cluster.local:9445"
 }
 
+function select_postgres_backend() {
+    if [[ "${PORCH_CACHE_TYPE^^}" != "DB" ]]; then
+        if [[ "${PORCH_POSTGRES_BACKEND,,}" == "cnpg" ]]; then
+            echo "Note: --postgres-backend=cnpg has no effect when PORCH_CACHE_TYPE is not DB"
+        fi
+        return
+    fi
+
+    if [[ "${PORCH_POSTGRES_BACKEND,,}" != "cnpg" ]]; then
+        return
+    fi
+
+    echo "Using CloudNativePG postgres bundle"
+    rm -f "${DESTINATION}/3-porch-postgres-bundle.yaml"
+    cp "${PORCH_DIR}/deployments/cnpg/porch-postgresql-cluster.yaml" \
+       "${DESTINATION}/3-porch-postgres-bundle.yaml"
+}
+
 function configure_porch_cache() {
     echo "Configuring Porch: cache=${PORCH_CACHE_TYPE}"
     
@@ -311,6 +339,8 @@ function main() {
   # Porch Deployment Config
   cp ${PORCH_DIR}/deployments/porch/*.yaml "${PORCH_DIR}/deployments/porch/Kptfile" "${DESTINATION}"
 
+  select_postgres_backend
+
   # Move FunctionConfig/ServiceTemplate CR instances to a separate post-deploy directory.
   # These are applied after the main deployment rollout checks pass to avoid kpt live apply reconcile timeouts
   # caused by applying a CRD and its instances in the same operation.
@@ -396,7 +426,7 @@ function main() {
     "ghcr.io/kptdev/porch-controllers:latest" \
     "${CONTROLLERS_IMAGE}"
 
-  if [[ -n "${DOCKERHUB_MIRROR}" ]]; then
+  if [[ -n "${DOCKERHUB_MIRROR}" ]] && [[ "${PORCH_POSTGRES_BACKEND,,}" != "cnpg" ]]; then
     customize_image \
     "docker.io/bitnamilegacy/postgresql:17.6.0-debian-12-r4" \
     "${DOCKERHUB_MIRROR}/bitnamilegacy/postgresql:17.6.0-debian-12-r4"
