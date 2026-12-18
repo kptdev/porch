@@ -15,15 +15,30 @@ See [Installing porchctl]({{% relref "/docs/3_getting_started/installing-porchct
 
 ## Global Flags
 
-These flags are available for all porchctl commands:
+These flags are available for all porchctl commands, including `version` and `completion`:
 
 | Flag | Description | Default |
 |------|-------------|---------|
-| `--kubeconfig string` | Path to kubeconfig file. Only required if out-of-cluster. Can also be set via `KUBECONFIG` environment variable. | |
 | `--log-flush-frequency duration` | Maximum seconds between log flushes | `5s` |
 | `--truncate-output` | Enable output truncation | `true` |
 | `-v, --v Level` | Log level verbosity | |
-| `-h, --help` | Help for porchctl | |
+| `-h, --help` | Help for the current command | |
+
+## Kubernetes Connection Flags
+
+These flags are shared by `repo` and `rpkg` and inherited by their subcommands. They are not root-level flags; specify them after `repo` or `rpkg`, or after a subcommand.
+
+| Flag | Description |
+|------|-------------|
+| `--as-uid string` | UID to impersonate for the operation |
+| `--cluster string` | Name of the kubeconfig cluster to use |
+| `--context string` | Name of the kubeconfig context to use |
+| `--disable-compression` | Opt-out of response compression |
+| `--kubeconfig string` | Path to kubeconfig file. Can also be set via the `KUBECONFIG` environment variable. |
+| `-n, --namespace string` | Namespace scope for this request |
+| `-s, --server string` | Address and port of Kubernetes API server |
+| `--tls-server-name string` | Server name for certificate validation |
+| `--user string` | Name of the kubeconfig user to use |
 
 ## Commands
 
@@ -49,18 +64,7 @@ Manage package repositories.
 
 ### Common Flags
 
-These flags are available for all `repo` subcommands:
-
-| Flag | Description |
-|------|-------------|
-| `--as-uid string` | UID to impersonate for the operation |
-| `--cluster string` | Name of the kubeconfig cluster to use |
-| `--context string` | Name of the kubeconfig context to use |
-| `--disable-compression` | Opt-out of response compression |
-| `-n, --namespace string` | Namespace scope for this request |
-| `-s, --server string` | Address and port of Kubernetes API server |
-| `--tls-server-name string` | Server name for certificate validation |
-| `--user string` | Name of the kubeconfig user to use |
+All `repo` subcommands inherit the [global flags](#global-flags) and [Kubernetes connection flags](#kubernetes-connection-flags).
 
 ---
 
@@ -253,21 +257,11 @@ Manage packages and package revisions.
 
 ### Common Flags
 
-These flags are available for all `rpkg` subcommands:
+All `rpkg` subcommands inherit the [global flags](#global-flags) and [Kubernetes connection flags](#kubernetes-connection-flags). They also inherit the following `rpkg`-specific flag:
 
 | Flag | Description |
 |------|-------------|
 | `--api-version string` | API version for PackageRevision resources: `v1alpha1` (default) or `v1alpha2`. Can also be set via the `PORCHCTL_API_VERSION` environment variable. See [API version behaviour](#api-version-behaviour) below. |
-| `--as-uid string` | UID to impersonate for the operation |
-| `--cluster string` | Name of the kubeconfig cluster to use |
-| `--context string` | Name of the kubeconfig context to use |
-| `--disable-compression` | Opt-out of response compression |
-| `--kubeconfig string` | Path to kubeconfig file |
-| `-n, --namespace string` | Namespace scope for this request |
-| `-s, --server string` | Address and port of Kubernetes API server |
-| `--tls-server-name string` | Server name for certificate validation |
-| `--user string` | Name of the kubeconfig user to use |
-| `-v, --v Level` | Log level verbosity |
 
 ### API version behaviour
 
