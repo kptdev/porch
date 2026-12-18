@@ -70,11 +70,15 @@ if [[ "${PREV_TAG}" =~ ^(.+)/v[0-9] ]]; then
   echo "Module release: listing only PRs that changed ${MODULE_DIR}/" >&2
 fi
 
-# PR numbers of first-parent (merged) commits, oldest first.
-mapfile -t PRS < <(git log --first-parent --reverse --format='%s' "${PREV_TAG}..${REF}" "${PATHSPEC[@]}" |
+# PR numbers of first-parent (merged) commits, oldest first. Written for bash 3.2
+# (macOS): no mapfile, and empty arrays are expanded with ${a[@]+...} under set -u.
+PRS=()
+while IFS= read -r pr; do
+  PRS+=("${pr}")
+done < <(git log --first-parent --reverse --format='%s' "${PREV_TAG}..${REF}" ${PATHSPEC[@]+"${PATHSPEC[@]}"} |
   grep -oE '\(#[0-9]+\)$' | tr -d '(#)')
 if [[ ${#PRS[@]} -eq 0 ]]; then
-  echo "ERROR: no PR merge commits found in ${PREV_TAG}..${REF} ${PATHSPEC[*]}" >&2
+  echo "ERROR: no PR merge commits found in ${PREV_TAG}..${REF} ${PATHSPEC[*]-}" >&2
   exit 1
 fi
 echo "Reading ${#PRS[@]} PRs from ${REPO}..." >&2
