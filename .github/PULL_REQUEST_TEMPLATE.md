@@ -19,15 +19,17 @@
 
 ---
 
-## Type of Change
-<!-- Check all that apply -->
-- [ ] Bug fix
-- [ ] New feature
-- [ ] Enhancement
-- [ ] Refactor
-- [ ] Documentation
-- [ ] Tests
-- [ ] Other: ________
+## Release Notes
+<!-- Tick exactly one. Used to generate the release notes and checked by CI. -->
+- [ ] Breaking change
+- [ ] Behavioral change
+- [ ] Feature
+- [ ] Fix
+- [ ] Dependency
+- [ ] Internal (docs, CI, tests, refactor)
+
+<!-- One line for users describing the change. Required unless Internal is ticked. -->
+Release note:
 
 ---
 

@@ -1,0 +1,99 @@
+# Copyright 2026 The kpt Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Checks API changes in a PR with scripts/util/check-api-changes.sh.
+# "API Check Summary" is the job to require: it passes when no API files change.
+name: PR API Check
+on:
+  pull_request:
+    # labeled/unlabeled re-run the check when a maintainer adds or removes api-check-override.
+    types: [opened, edited, reopened, synchronize, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      api: ${{ steps.filter.outputs.api }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d  # v4.0.3
+        id: filter
+        with:
+          # Same API files as check-api-changes.sh: a file counts if it matches a
+          # pattern and no "!" pattern.
+          predicate-quantifier: 'some-with-excludes'
+          filters: |
+            api:
+              - 'api/**/*.go'
+              - 'api/generated/crds/**'
+              - '!api/sql/**'
+              - '!**/*_test.go'
+              - '!**/testdata/**'
+
+  api-check:
+    name: api-check
+    runs-on: ubuntu-latest
+    needs: check-changes
+    if: needs.check-changes.outputs.api == 'true'
+    steps:
+      - name: Checkout Porch
+        uses: actions/checkout@v7
+        with:
+          # The merge commit and both parents, so HEAD^1 is the base branch.
+          fetch-depth: 2
+      - name: Set up Go
+        uses: kptdev/kpt/.github/actions/setup-go-kpt@main
+        with:
+          install-kpt: "false"
+      - name: Install apidiff
+        run: go install golang.org/x/exp/cmd/apidiff@v0.0.0-20261217223541-e6460879a3b2
+      - name: Check API changes
+        env:
+          # Passed through env, not interpolated into the script.
+          PR_BODY: ${{ github.event.pull_request.body }}
+          API_CHECK_OVERRIDE: ${{ contains(github.event.pull_request.labels.*.name, 'api-check-override') }}
+        run: |
+          # Run the check from the base branch so a PR cannot weaken the check it is
+          # checked by. A PR's own changes to these files take effect once merged.
+          script=./scripts/util/check-api-changes.sh
+          if git cat-file -e HEAD^1:scripts/util/check-api-changes.sh 2> /dev/null; then
+            mkdir -p "${RUNNER_TEMP}/check/scripts/util" "${RUNNER_TEMP}/check/scripts/lib"
+            git show HEAD^1:scripts/util/check-api-changes.sh > "${RUNNER_TEMP}/check/scripts/util/check-api-changes.sh"
+            git show HEAD^1:scripts/lib/release-notes.sh > "${RUNNER_TEMP}/check/scripts/lib/release-notes.sh"
+            script="${RUNNER_TEMP}/check/scripts/util/check-api-changes.sh"
+            echo "Using check-api-changes.sh from the base branch."
+          else
+            echo "Base branch has no check-api-changes.sh; using the PR's copy."
+          fi
+          bash "${script}" HEAD^1 HEAD
+
+  api-check-summary:
+    name: API Check Summary
+    if: always()
+    needs: [check-changes, api-check]
+    runs-on: ubuntu-latest
+    steps:
+      # Fail closed: a failed change detection must not count as "no API changes".
+      - run: exit 1
+        if: |
+          needs.check-changes.result != 'success' ||
+          (needs.check-changes.outputs.api == 'true' && needs.api-check.result != 'success')
+      - run: echo "API check passed or skipped"
