@@ -39,7 +39,7 @@ need analytics.
 
 ### CR Cache Setup
 
-CR Cache is enabled by default. No additional configuration required.
+CR Cache is the default for **porch-server** (`--cache-type`). The Repository Controller defaults to `DB` (`--repositories.cache-type`), so set `--repositories.cache-type=CR` on porch-controllers explicitly.
 
 **API Server:**
 ```yaml

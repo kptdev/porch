@@ -117,8 +117,8 @@ args:
 - --packagerevisions.max-concurrent-renders=20
 - --packagerevisions.render-requeue-delay=2s
 - --packagerevisions.repo-operation-retry-attempts=3
-- --packagerevisions.max-grpc-message-size=6MB
-- --packagerevisions.allow-direct-publication-from-draft=false
+- --max-request-body-size=6MiB                   # global flag, not prefixed
+- --allow-direct-publication-from-draft=false    # global flag, not prefixed
 ```
 
 **Configuration Parameters:**
@@ -129,8 +129,8 @@ args:
 | `max-concurrent-renders` | 20 | Maximum parallel render operations |
 | `render-requeue-delay` | 2s | Delay before requeue when render concurrency limit is reached |
 | `repo-operation-retry-attempts` | 3 | Retry count for git operations on transient failures |
-| `max-grpc-message-size` | 6MB | Maximum gRPC message size for function runner communication. Accepts a size with a unit (`KB`, `MB`, `GB`, in powers of 1024) or a number of bytes |
-| `allow-direct-publication-from-draft` | false | Allow Draft → Published. Requires matching `--allow-direct-publication-from-draft=true` on porch-server. Both flags default to `false` and must match. For kind/dev deploys, set `ALLOW_DIRECT_PUBLICATION_FROM_DRAFT=true`. See [Package Revision Lifecycle]({{% relref "/docs/2_concepts/package-revision-lifecycle" %}}). |
+
+The gRPC message size (`--max-request-body-size`, default `6MiB`, accepts a size with a unit or a number of bytes) and direct publication (`--allow-direct-publication-from-draft`, default `false`) are global flags with no `packagerevisions.` prefix. Direct publication must match porch-server. For kind/dev deploys, set `ALLOW_DIRECT_PUBLICATION_FROM_DRAFT=true`. See [Package Revision Lifecycle]({{% relref "/docs/2_concepts/package-revision-lifecycle" %}}).
 
 **Environment Variables:**
 
@@ -174,6 +174,8 @@ Example — override the certificate directory:
 args:
 - --cert-dir=/custom/path/to/certs
 ```
+
+Webhooks log through the controller-runtime logger, so `V(3)` messages appear only with `--log-verbosity=3` or higher, not with klog's `-v`. See [Global Configuration](#global-configuration). For an example, see [Fallback when selectors are not supported](../porch-webhooks/validation-rules.md#fallback-when-selectors-are-not-supported).
 
 For webhook TLS certificate setup and management, see [Webhook Certificate Management](../porch-webhooks/cert-manager-webhooks.md).
 

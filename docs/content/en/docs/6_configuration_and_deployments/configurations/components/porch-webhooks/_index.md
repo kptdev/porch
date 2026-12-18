@@ -15,6 +15,8 @@ Porch uses Kubernetes [validating webhooks](https://kubernetes.io/docs/reference
 
 See [Validation Rules](./validation-rules.md) for details on each check.
 
+Both webhooks find the existing resources they compare against through indexed lookups: the Repository CRD's `spec.git.repo` and `spec.git.branch` field selectors for Repositories, and an in-memory index for PackageRevision workspaces. See [Lookups and Field Selectors](./validation-rules.md#lookups-and-field-selectors).
+
 ## How It Works
 
 When you apply or modify a resource, Kubernetes routes the request to the ValidatingWebhookConfiguration, which calls the webhook in the porch-controllers pod. The webhook runs the validation and either admits the request (continues to etcd write) or denies it (returns error to user immediately).

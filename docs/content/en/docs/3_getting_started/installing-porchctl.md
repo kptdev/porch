@@ -42,7 +42,7 @@ This requires **root** permissions on the host machine.
 {{% /alert %}}
 
 ```bash
-tar -xzf porchctl_{{% params "latestTag" %}}_linux_amd64.tar.gz | sudo install -o root -g root -m 0755 porchctl /usr/local/bin/
+tar -xzf porchctl_{{% params "latestTag" %}}_linux_amd64.tar.gz && sudo install -o root -g root -m 0755 porchctl /usr/local/bin/
 ```
 
 {{% alert color="primary" title="Note:" %}}

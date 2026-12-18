@@ -31,7 +31,7 @@ For one-time syncs, the `observedRunOnceAt` field prevents duplicate syncs when 
 ```yaml
 status:
   conditions:
-  - type: RepositoryReady
+  - type: Ready
     status: "True"
     reason: Ready
     message: "Repository Ready"

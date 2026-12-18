@@ -28,7 +28,7 @@ import (
 const fnNamespace = "porch-fn-system"
 
 // deployedSetNamespaceGoTag is the goExecutor tag shipped in deployments/porch/23-function-configurations.yaml.
-const deployedSetNamespaceGoTag = "v0.4.5"
+const deployedSetNamespaceGoTag = "v0.4.8"
 
 var _ = Describe("FunctionConfig", Ordered, Label("content"), func() {
 	var env *testEnv

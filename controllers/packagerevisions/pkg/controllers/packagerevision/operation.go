@@ -47,7 +47,7 @@ func (r *PackageRevisionReconciler) finalizeDraftAndUpdateStatus(
 	}
 
 	if err := r.commitDraft(ctx, repoKey, draft, resources, operationType); err != nil {
-		return nil, r.setFailedConditionsAndLog(ctx, pr, operationType, err)
+		return r.requeueOrFailOperation(ctx, pr, operationType, err)
 	}
 
 	// Lock info for status; a failed read-back is filled in on a later reconcile.
@@ -117,10 +117,11 @@ func (r *PackageRevisionReconciler) requeueForRender(ctx context.Context, pr *po
 
 // requeueOrFailOperation requeues a source or subpackage operation whose repository is not
 // in the cache yet, with the same deadline as the content read path. Any other error fails it.
+// A requeue still returns err, so the step's telemetry records the failed attempt.
 func (r *PackageRevisionReconciler) requeueOrFailOperation(ctx context.Context, pr *porchv1alpha2.PackageRevision, operationType string, err error) (*ctrl.Result, error) {
 	if errors.Is(err, repository.ErrRepositoryNotFound) {
 		if result := r.requeueOrFailRender(ctx, pr, err, operationType); result != nil {
-			return result, nil
+			return result, err
 		}
 	}
 	return nil, r.setFailedConditionsAndLog(ctx, pr, operationType, err)

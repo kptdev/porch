@@ -14,7 +14,7 @@ The Porch server is the main API server component that handles package operation
 #### Core Server Arguments
 ```bash
 args:
-- --cache-directory=/cache/porch              # Directory for repository and package caches
+- --cache-directory=/cache/porch              # Directory for repository and package caches (Git clones are kept under git/, one directory per Git URL)
 - --cache-type=CR                             # Cache type: CR (Custom Resource) or DB (Database)
 - --function-runner=function-runner:9445      # Function runner gRPC service address
 - --max-request-body-size=6MB                 # Max request body size, with a unit or in bytes (6MB)
@@ -24,14 +24,13 @@ args:
 
 #### Lifecycle Policy
 
-`--allow-direct-publication-from-draft` defaults to `false`: Draft must go through Proposed before Published. Set it to `true` on **porch-server** and set `--packagerevisions.allow-direct-publication-from-draft=true` on **porch-controllers**. Both must match. See [Package Revision Lifecycle]({{% relref "/docs/2_concepts/package-revision-lifecycle" %}}).
+`--allow-direct-publication-from-draft` defaults to `false`: Draft must go through Proposed before Published. Set it to `true` on **porch-server** and set `--allow-direct-publication-from-draft=true` on **porch-controllers**. Both must match. See [Package Revision Lifecycle]({{% relref "/docs/2_concepts/package-revision-lifecycle" %}}).
 
 For kind/dev deploys, set `ALLOW_DIRECT_PUBLICATION_FROM_DRAFT=true` (environment, `.env`, or make argument) so `deployment-config` writes both flags. Example: `make run-in-kind-v1alpha2 ALLOW_DIRECT_PUBLICATION_FROM_DRAFT=true`.
 
 #### Repository Management Arguments
 ```bash
 args:
-- --repo-sync-frequency=10m                  # Repository sync frequency
 - --repo-operation-retry-attempts=3          # Retry attempts for repo operations
 - --retryable-git-errors=pattern1,pattern2   # Additional retryable git error patterns
 - --list-timeout-per-repo=20s                # Timeout per repository list request
@@ -145,18 +144,20 @@ resources:
 
 ## Health Checks
 
+The default manifests probe the HTTPS secure port (`4443`). Port `8080` is the pprof port.
+
 ```yaml
 livenessProbe:
   httpGet:
     path: /healthz
-    port: 8080
-  initialDelaySeconds: 30
-  periodSeconds: 10
+    port: 4443
+    scheme: HTTPS
+  periodSeconds: 30
 
 readinessProbe:
   httpGet:
     path: /readyz
-    port: 8080
-  initialDelaySeconds: 5
-  periodSeconds: 5
+    port: 4443
+    scheme: HTTPS
+  periodSeconds: 10
 ```

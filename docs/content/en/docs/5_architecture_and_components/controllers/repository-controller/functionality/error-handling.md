@@ -46,7 +46,7 @@ Repository status reflects the current state and provides visibility into sync t
 status:
   nextFullSyncTime: "2026-01-12T23:44:21Z"
   conditions:
-  - type: RepositoryReady
+  - type: Ready
     status: "True"
     message: "Repository Ready"
 ```
@@ -55,7 +55,7 @@ status:
 ```yaml
 status:
   conditions:
-  - type: RepositoryReady
+  - type: Ready
     status: "False"
     reason: Error
     message: "Failed to sync repository: authentication required"

@@ -112,7 +112,7 @@ Repository sync status is reflected in the Repository CR conditions:
 ```yaml
 status:
   conditions:
-  - type: RepositoryReady
+  - type: Ready
     status: "True"
     reason: Ready
     message: "Repository Ready"

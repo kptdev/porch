@@ -193,7 +193,7 @@ This command changes lifecycle from `Draft` to `Proposed` and signals that the p
 ![Diagram](/static/images/porch/guides/propose-workflow.drawio.svg)
 
 {{% alert title="Note" color="primary" %}}
-A lifecycle state change from `Draft` to `Proposed` means that in Git the package revision has moved from the `draft` branch to the `proposed` branch
+A lifecycle state change from `Draft` to `Proposed` means that in Git the package revision has moved from the `drafts/` branch to the `proposed/` branch
 {{% /alert %}}
 
 Verify the state change:

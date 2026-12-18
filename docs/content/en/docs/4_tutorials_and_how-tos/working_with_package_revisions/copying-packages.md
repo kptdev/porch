@@ -215,7 +215,7 @@ When you need to update a published PackageRevision in the same Repository:
 
 ```bash
 # Copy the latest published version
-porchctl rpkg copy porch-test.my-app.v2 my-app --namespace default --workspace v3
+porchctl rpkg copy porch-test.my-app.v2 --namespace default --workspace v3
 
 # Make changes
 porchctl rpkg pull porch-test.my-app.v3 ./my-app-v3 --namespace default
@@ -233,13 +233,13 @@ Create different workspace variations of the same base PackageRevision:
 
 ```bash
 # Copy for development environment
-porchctl rpkg copy porch-test.my-app.v1 my-app --namespace default --workspace dev
+porchctl rpkg copy porch-test.my-app.v1 --namespace default --workspace dev
 
 # Copy for staging environment
-porchctl rpkg copy porch-test.my-app.v1 my-app --namespace default --workspace staging
+porchctl rpkg copy porch-test.my-app.v1 --namespace default --workspace staging
 
 # Copy for production environment
-porchctl rpkg copy porch-test.my-app.v1 my-app --namespace default --workspace prod
+porchctl rpkg copy porch-test.my-app.v1 --namespace default --workspace prod
 ```
 
 ---
