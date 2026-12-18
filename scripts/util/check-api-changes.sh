@@ -56,10 +56,13 @@ ROOT=$(git rev-parse --show-toplevel)
 # crd_flatten prints the CRDs under CRD_DIR at a ref as tab-separated lines:
 #   N <file> <path>          a schema node (a key whose value is a map or list)
 #   V <file> <path> <value>  a validation keyword and its value
-# Paths join keys with "/". List items are "[name=<name>]" when the item has a
-# name key first (for example CRD versions), otherwise "[]". Block scalars
-# (descriptions) are skipped. Plain and quoted scalars wrapped over several
-# lines (long CEL rules) are joined. Assumes controller-gen's YAML layout.
+# Paths join keys with "/". CRD versions are "[name=<version>]" whatever the key
+# order; other list items are "[name=<name>]" when the item starts with a name
+# key, otherwise "[]". Every value inside a "default" counts, so structured
+# defaults are compared in full. Block scalars are skipped (descriptions) unless
+# they hold a validation value (for example a "rule: |-" CEL expression). Plain
+# and quoted scalars wrapped over several lines are joined. Assumes
+# controller-gen's YAML layout.
 crd_flatten() {
   local ref="$1" file
   git ls-tree -r --name-only "${ref}" -- "${CRD_DIR}/" | grep -E '\.ya?ml$' | while IFS= read -r file; do
@@ -69,23 +72,46 @@ crd_flatten() {
               "multipleOf minItems maxItems uniqueItems minProperties maxProperties format required " \
               "default rule", k, " ")
         for (i in k) validation[k[i]] = 1
-        depth = 0; pending = ""; inblock = 0
+        depth = 0; pending = ""; inblock = 0; vdepth = 0; nbuf = 0
       }
       function path(   p, i) { p = ""; for (i = 1; i <= depth; i++) p = p (i > 1 ? "/" : "") name[i]; return p }
-      function pop(ind) { while (depth > 0 && indent[depth] >= ind) depth-- }
-      function flush() { if (pending != "") { print "V\t" file "\t" pending "\t" pvalue; pending = "" } }
+      function child(kk) { return path() (depth ? "/" : "") kk }
+      # in_default is true inside a "default" keyword (not a property named "default").
+      function in_default(   i) {
+        for (i = 1; i <= depth; i++) if (name[i] == "default" && (i == 1 || name[i - 1] != "properties")) return 1
+        return 0
+      }
+      # Lines inside a CRD version are held until the version name is known.
+      function emit(line) { if (vdepth) buf[++nbuf] = line; else print line }
+      function vflush(   i, line) {
+        for (i = 1; i <= nbuf; i++) {
+          line = buf[i]
+          if (vname != "") sub(/spec\/versions\/\[\]/, "spec/versions/[name=" vname "]", line)
+          print line
+        }
+        nbuf = 0; vdepth = 0; vname = ""
+      }
+      function popped() { if (vdepth && depth < vdepth) vflush() }
+      function flush() { if (pending != "") { emit("V\t" file "\t" pending "\t" pvalue); pending = "" } }
       function key(text, ind,   kk, v) {
         kk = text; sub(/:.*/, "", kk)
         v = text; sub(/^[^:]*:[ ]?/, "", v)
-        if (v == "") { print "N\t" file "\t" path() (depth ? "/" : "") kk; depth++; indent[depth] = ind; name[depth] = kk; return }
-        if (v ~ /^[|>][-+]?$/) { inblock = 1; blockindent = ind; return }
-        scalarindent = ind
-        if (kk in validation) { pending = path() (depth ? "/" : "") kk; pvalue = v; pindent = ind }
+        if (vdepth && depth == vdepth && kk == "name") vname = v
+        if (v == "") { emit("N\t" file "\t" child(kk)); depth++; indent[depth] = ind; name[depth] = kk; return }
+        if (v ~ /^[|>][-+]?$/) {
+          inblock = 1; blockindent = ind
+          if ((kk in validation) || in_default()) { pending = child(kk); pvalue = ""; pindent = ind; pblock = 1 }
+          return
+        }
+        if ((kk in validation) || in_default()) { pending = child(kk); pvalue = v; pindent = ind; pblock = 0 }
       }
       /^[[:space:]]*(#|$)/ || /^---/ { next }
       {
         match($0, /^ */); ind = RLENGTH; text = substr($0, ind + 1)
-        if (inblock) { if (ind > blockindent) next; inblock = 0 }
+        if (inblock) {
+          if (ind > blockindent) { if (pblock) pvalue = pvalue (pvalue == "" ? "" : " ") text; next }
+          inblock = 0; pblock = 0
+        }
         iskey = text ~ /^[A-Za-z0-9_.$-]+:( |$)/
         isitem = text ~ /^- /
         if (!iskey && !isitem) {
@@ -98,23 +124,26 @@ crd_flatten() {
           while (depth > 0 && indent[depth] > ind) depth--
           if (depth > 0 && indent[depth] == ind && name[depth] ~ /^\[/) depth--
         } else {
-          pop(ind)
+          while (depth > 0 && indent[depth] >= ind) depth--
         }
+        popped()
         if (isitem) {
           item = substr(text, 3)
           if (item ~ /^[A-Za-z0-9_.$-]+:( |$)/) {
             v = item; sub(/^[^:]*:[ ]?/, "", v)
-            comp = (item ~ /^name:/) ? "[name=" v "]" : "[]"
+            isversion = (path() == "spec/versions")
+            comp = (!isversion && item ~ /^name:/) ? "[name=" v "]" : "[]"
             depth++; indent[depth] = ind; name[depth] = comp
+            if (isversion) { vdepth = depth; vname = "" }
             key(item, ind + 2)
-          } else if (depth > 0 && (name[depth] in validation)) {
-            print "V\t" file "\t" path() "[]\t" item
+          } else if (depth > 0 && ((name[depth] in validation) || in_default())) {
+            emit("V\t" file "\t" path() "[]\t" item)
           }
           next
         }
         key(text, ind)
       }
-      END { flush() }
+      END { flush(); if (vdepth) vflush() }
     '
   done | sort -u
 }
@@ -128,9 +157,12 @@ crd_validation_changes() {
   crd_flatten "${base}" > "${WORK_DIR}/crd-base.txt"
   crd_flatten "${head}" > "${WORK_DIR}/crd-head.txt"
   awk -F'\t' '
-    # property strips the keyword, list markers and x-kubernetes-validations from a path.
+    # property strips the keyword, list markers and x-kubernetes-validations from
+    # a path. Inside a structured default it is the property that owns the default.
     function property(p,   n, parts, i, out) {
-      n = split(p, parts, "/"); sub(/\[\]$/, "", parts[n]); n--
+      n = split(p, parts, "/")
+      for (i = 1; i <= n; i++) if (parts[i] == "default" && (i == 1 || parts[i - 1] != "properties")) { n = i; break }
+      sub(/\[\]$/, "", parts[n]); n--
       while (n > 0 && (parts[n] ~ /^\[/ || parts[n] == "x-kubernetes-validations")) n--
       out = ""; for (i = 1; i <= n; i++) out = out (i > 1 ? "/" : "") parts[i]
       return out
@@ -145,7 +177,8 @@ crd_validation_changes() {
     sed -E 's#: spec/versions/(\[[^]]*\])/schema/openAPIV3Schema/?#: \1 #' | sort
 }
 
-changed=$(git diff --name-only "${BASE}" "${HEAD}")
+# --no-renames lists both paths of a rename, so moving a file out of api/ counts.
+changed=$(git diff --no-renames --name-only "${BASE}" "${HEAD}")
 api_files=$(grep -E '^api/' <<< "${changed}" |
   grep -vE '^api/(sql/|go\.(mod|sum)$)|_test\.go$|/testdata/' |
   grep -E '\.go$|^api/generated/crds/' || true)
