@@ -54,12 +54,12 @@ Add `packagerevisions` to the `--reconcilers` flag on the controllers deployment
 --reconcilers=repositories,packagerevisions
 ```
 
-You can patch an existing deployment:
+You can append the flag to an existing deployment (the default deployment already passes `--config=/etc/porch/porch.yaml`, which must be kept):
 
 ```bash
 kubectl -n porch-system patch deployment porch-controllers \
   --type='json' \
-  -p='[{"op": "replace", "path": "/spec/template/spec/containers/0/args", "value": ["--reconcilers=repositories,packagerevisions"]}]'
+  -p='[{"op": "add", "path": "/spec/template/spec/containers/0/args/-", "value": "--reconcilers=repositories,packagerevisions"}]'
 ```
 
 ## Annotate Repositories for v1alpha2
@@ -182,7 +182,7 @@ Watch v1alpha2 CRD creation:
 kubectl get packagerevisions -l porch.kpt.dev/repository=my-repo -o wide
 
 # Check for errors
-kubectl logs -l app=porch-controller -c repository-controller --since=5m | grep -i "migration\|error"
+kubectl -n porch-system logs -l k8s-app=porch-controllers -c porch-controllers --since=5m | grep -i "migration\|error"
 
 # Check repository sync status
 kubectl describe repository my-repo

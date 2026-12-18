@@ -56,7 +56,7 @@ The lifecycle phase compares the desired lifecycle in `spec.lifecycle` with the 
 - Published → DeletionProposed (propose-delete)
 - DeletionProposed → Deleted (approve deletion)
 - DeletionProposed → Published (reject deletion)
-- Draft → Published when `--packagerevisions.allow-direct-publication-from-draft` is true on the controllers **and** `--allow-direct-publication-from-draft` is true on porch-server (both default to `false`; both must match)
+- Draft → Published when `--allow-direct-publication-from-draft` is true on the controllers **and** `--allow-direct-publication-from-draft` is true on porch-server (both default to `false`; both must match)
 
 **Invalid transitions:**
 - Draft → Published when those flags are off (the default; propose first)

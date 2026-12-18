@@ -133,7 +133,7 @@ The Engine enforces a strict state machine for package revision lifecycle:
 
 This is the starting state of a package when created and the default when no lifecycle is specified.
 It allows full modifications of tasks, resources, metadata or lifecycle.
-Packages in this state can always transition to Proposed. They can skip to Published only when `--allow-direct-publication-from-draft` is enabled on porch-server (and the matching `--packagerevisions.allow-direct-publication-from-draft` on porch-controllers). Both flags default to `false`.
+Packages in this state can always transition to Proposed. They can skip to Published only when `--allow-direct-publication-from-draft` is enabled on porch-server (and the matching `--allow-direct-publication-from-draft` on porch-controllers). Both flags default to `false`.
 
 #### Proposed State
 

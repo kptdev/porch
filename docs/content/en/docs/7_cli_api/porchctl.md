@@ -271,7 +271,7 @@ These flags are available for all `rpkg` subcommands:
 
 ### API version behaviour
 
-Setting `--api-version=v1alpha2` (or `PORCHCTL_API_VERSION=v1alpha2`) switches `rpkg clone` and `rpkg upgrade` to use the `porch.kpt.dev/v1alpha2` API. The flag has no effect on other subcommands.
+Setting `--api-version=v1alpha2` (or `PORCHCTL_API_VERSION=v1alpha2`) switches `rpkg init`, `clone`, `copy`, `get`, `propose`, `approve`, `reject`, `propose-delete`, `del` and `upgrade` to use the `porch.kpt.dev/v1alpha2` API. `rpkg pull` and `rpkg push` use the PackageRevisionResources API and are not affected by the flag.
 
 The key behavioural differences are:
 
@@ -348,7 +348,6 @@ porchctl rpkg clone SOURCE_PACKAGE NAME [flags]
 | `--workspace string` | Workspace name for new package | `v1` (must not be explicitly specified together with `--subpackage-dir`) |
 | `--directory string` | Directory within upstream repository (Git only) | |
 | `--ref string` | Branch, tag, or SHA in upstream repository (Git only) | |
-| `--strategy string` | Update strategy: `resource-merge`, `fast-forward`, `force-delete-replace`, `copy-merge` | `resource-merge` |
 | `--secret-ref string` | Secret name for basic auth (Git only) | |
 | `--subpackage-dir string` | Directory path into which the upstream package will be cloned as an independent subpackage. When set, `NAME` refers to the parent package revision (which must be in Draft state), and `--repository`/`--workspace` must not be specified. | |
 
@@ -362,8 +361,7 @@ Note that **--subpackage-dir** paths must follow the
 # Clone from existing package
 porchctl rpkg clone example-repo.example-package-name.example-workspace example-package-name-2 \
   --repository=example-repo-2 \
-  --workspace=example-workspace-2 \
-  --strategy=force-delete-replace
+  --workspace=example-workspace-2
 
 # Clone from Git repository
 porchctl rpkg clone https://github.com/repo/blueprint.git example-downstream-package \

@@ -31,7 +31,7 @@ When creating a PackageRevision, the webhook validates:
 
 **Resource pushes** through the PackageRevisionResources API are only accepted for `Draft` packages, as in `v1alpha1`.
 
-**Lifecycle transitions** must follow the valid state machine: `Draft → Proposed → Published → DeletionProposed`, and `Published ↔ DeletionProposed`. By default, `Draft` cannot skip to `Published`; enable direct publication with `--allow-direct-publication-from-draft` on **porch-server** and `--packagerevisions.allow-direct-publication-from-draft` on **porch-controllers** (both must match). You cannot downgrade (e.g., `Published` back to `Draft`).
+**Lifecycle transitions** must follow the valid state machine: `Draft → Proposed → Published → DeletionProposed`, and `Published ↔ DeletionProposed`. By default, `Draft` cannot skip to `Published`; enable direct publication with `--allow-direct-publication-from-draft` on both **porch-server** and **porch-controllers** (both must match). You cannot downgrade (e.g., `Published` back to `Draft`).
 
 **Render race prevention** blocks lifecycle changes while render is in progress or before content has been rendered. Wait for rendering to complete or push new content before changing lifecycle. It also blocks moving a `Draft` or `Proposed` package on when its last render failed (`Rendered=False`); fix the package and push it again to re-render. Package resources can only be changed in `Draft`, so move a `Proposed` package back to `Draft` first.
 
@@ -140,7 +140,7 @@ The workspace uniqueness check on CREATE needs the PackageRevisions with the sam
 
 **Workspace already exists**: Choose a different workspace name or delete the existing draft. List with `kubectl get packagerevisions -n namespace` to see what workspaces are in use.
 
-**Invalid lifecycle transition**: The default path is Draft → Proposed → Published (`porchctl rpkg propose` then `porchctl rpkg approve`). Draft → Published is rejected unless `--allow-direct-publication-from-draft` is true on porch-server and `--packagerevisions.allow-direct-publication-from-draft` is true on porch-controllers.
+**Invalid lifecycle transition**: The default path is Draft → Proposed → Published (`porchctl rpkg propose` then `porchctl rpkg approve`). Draft → Published is rejected unless `--allow-direct-publication-from-draft` is true on both porch-server and porch-controllers.
 
 **Cannot change lifecycle during render**: Wait for rendering to complete by checking `kubectl describe packagerevision <name> -n namespace`, or push new content and retry. After a `spec.packageMetadata` edit, the error is `cannot change lifecycle until the spec.packageMetadata change is written to the Kptfile`; retry after a few seconds.
 

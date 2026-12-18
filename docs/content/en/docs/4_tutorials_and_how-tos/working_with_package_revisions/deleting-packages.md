@@ -105,7 +105,7 @@ Draft PackageRevisions can be deleted immediately without any approval process:
 porchctl rpkg del porch-test.test-draft-package.draft-v1 --namespace=default
 ```
 
-This command immediately removes the Draft PackageRevision and deletes the corresponding Git branch (`draft/draft-v1`). No approval or confirmation is required.
+This command immediately removes the Draft PackageRevision and deletes the corresponding Git branch (`drafts/test-draft-package/draft-v1`). No approval or confirmation is required.
 
 Verify the deletion:
 
@@ -132,7 +132,7 @@ Proposed PackageRevisions can also be deleted directly:
 porchctl rpkg del porch-test.test-proposed-package.proposed-v1 --namespace=default
 ```
 
-This command immediately removes the Proposed PackageRevision and deletes the corresponding Git branch (`proposed/proposed-v1`). No approval process is required.
+This command immediately removes the Proposed PackageRevision and deletes the corresponding Git branch (`proposed/test-proposed-package/proposed-v1`). No approval process is required.
 
 Verify the deletion:
 
@@ -309,7 +309,7 @@ Upstream PackageRevisions cannot be deleted while downstream PackageRevisions re
 **Cannot delete Published PackageRevision directly:**
 
 ```bash
-Error: cannot delete published package revision directly, use propose-delete first
+Error: published PackageRevisions must be proposed for deletion by setting spec.lifecycle to 'DeletionProposed' prior to deletion
 ```
 
 - Use `porchctl rpkg propose-delete` first, then `porchctl rpkg del`
