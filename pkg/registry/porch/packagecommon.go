@@ -188,7 +188,7 @@ func (r *packageCommon) getRepositoryObj(ctx context.Context, repositoryID types
 		if apierrors.IsNotFound(err) {
 			return nil, apierrors.NewNotFound(configapi.TypeRepository.GroupResource(), repositoryID.Name)
 		}
-		return nil, apierrors.NewInternalError(fmt.Errorf("error getting repository %v: %w", repositoryID, err))
+		return nil, WrapIfNotApiError(fmt.Errorf("error getting repository %v: %w", repositoryID, err))
 	}
 	return &repositoryObj, nil
 }
@@ -199,12 +199,12 @@ func (r *packageCommon) getRepoPkgRev(ctx context.Context, name string) (reposit
 
 	namespace, namespaced := genericapirequest.NamespaceFrom(ctx)
 	if !namespaced {
-		return nil, fmt.Errorf("namespace must be specified")
+		return nil, apierrors.NewBadRequest("namespace must be specified")
 	}
 
 	prKey, err := key.PkgRevK8sName2Key(namespace, name)
 	if err != nil {
-		return nil, err
+		return nil, apierrors.NewBadRequest(err.Error())
 	}
 
 	repositoryObj, err := r.getRepositoryObj(ctx, types.NamespacedName{Name: prKey.RKey().Name, Namespace: prKey.RKey().Namespace})
@@ -231,12 +231,12 @@ func (r *packageCommon) getPackage(ctx context.Context, name string) (repository
 
 	namespace, namespaced := genericapirequest.NamespaceFrom(ctx)
 	if !namespaced {
-		return nil, fmt.Errorf("namespace must be specified")
+		return nil, apierrors.NewBadRequest("namespace must be specified")
 	}
 
 	pkgKey, err := key.PkgK8sName2Key(namespace, name)
 	if err != nil {
-		return nil, err
+		return nil, apierrors.NewBadRequest(err.Error())
 	}
 
 	repositoryObj, err := r.getRepositoryObj(ctx, types.NamespacedName{Name: pkgKey.RKey().Name, Namespace: pkgKey.RKey().Namespace})
@@ -349,7 +349,7 @@ func (r *packageCommon) updatePackageRevision(ctx context.Context, name string, 
 
 	prKey, err := key.PkgRevK8sName2Key(namespace, name)
 	if err != nil {
-		return nil, false, oldLifecycle, err
+		return nil, false, oldLifecycle, apierrors.NewBadRequest(err.Error())
 	}
 	if isCreate {
 		if newApiPkgRev.Spec.RepositoryName == "" {
@@ -364,7 +364,7 @@ func (r *packageCommon) updatePackageRevision(ctx context.Context, name string, 
 		if apierrors.IsNotFound(err) {
 			return nil, false, oldLifecycle, apierrors.NewNotFound(configapi.TypeRepository.GroupResource(), repositoryID.Name)
 		}
-		return nil, false, oldLifecycle, apierrors.NewInternalError(fmt.Errorf("error getting repository %v: %w", repositoryID, err))
+		return nil, false, oldLifecycle, WrapIfNotApiError(fmt.Errorf("error getting repository %v: %w", repositoryID, err))
 	}
 
 	if isV1Alpha2Repo(&repositoryObj) {
@@ -468,7 +468,7 @@ func (r *packageCommon) validateDelete(ctx context.Context, deleteValidation res
 
 	prKey, err := key.PkgRevK8sName2Key(namespace, name)
 	if err != nil {
-		return nil, err
+		return nil, apierrors.NewBadRequest(err.Error())
 	}
 
 	repositoryObj, err := r.getRepositoryObj(ctx, types.NamespacedName{Name: prKey.RKey().Name, Namespace: prKey.RKey().Namespace})
