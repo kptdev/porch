@@ -25,7 +25,8 @@
 # must already be removed. A non-whitespace separator keeps empty fields.
 release_notes_parse() {
   awk '
-    /^##[[:space:]]*[Rr]elease [Nn]otes[[:space:]]*$/ { sec = 1; next }
+    # Same heading match as the workflow: case-insensitive, surrounding whitespace allowed.
+    tolower($0) ~ /^[[:space:]]*##[[:space:]]*release notes[[:space:]]*$/ { sec = 1; next }
     sec && (/^##[[:space:]]/ || /^---[[:space:]]*$/) { sec = 0 }
     sec && /^[[:space:]]*-[[:space:]]*\[[xX]\]/ {
       line = $0
