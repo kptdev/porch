@@ -1295,7 +1295,7 @@ func TestValidateUpdateOperationRenderPending(t *testing.T) {
 	upstream := &v1alpha2.UpstreamPackage{UpstreamRef: &v1alpha2.PackageRevisionRef{Name: "upstream.pkg.v1"}}
 	clone := &v1alpha2.PackageSource{CloneFrom: upstream}
 	subpackageClone := &v1alpha2.SubpackageOperation{SubpackageDir: "my-subpkg", CloneFrom: upstream}
-	const subpackageCloneHash = "sha256:3c5c4a7fce5d8ce8197be413bd8ca3c3193185fafe50fe501335084b8c2bb98a"
+	subpackageCloneHash := SubpackageOperationHash(subpackageClone)
 	rendered := func(status metav1.ConditionStatus) []metav1.Condition {
 		return []metav1.Condition{{Type: v1alpha2.ConditionRendered, Status: status, Reason: v1alpha2.ReasonPending}}
 	}
@@ -1387,6 +1387,16 @@ func TestValidateUpdateOperationRenderPending(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestSubpackageOperationHash tests the hash matches what earlier controllers recorded in status.
+func TestSubpackageOperationHash(t *testing.T) {
+	upstream := &v1alpha2.UpstreamPackage{UpstreamRef: &v1alpha2.PackageRevisionRef{Name: "upstream.pkg.v1"}}
+	op := &v1alpha2.SubpackageOperation{SubpackageDir: "my-subpkg", CloneFrom: upstream}
+
+	assert.Equal(t, "sha256:3c5c4a7fce5d8ce8197be413bd8ca3c3193185fafe50fe501335084b8c2bb98a", SubpackageOperationHash(op))
+	assert.NotEqual(t, SubpackageOperationHash(op),
+		SubpackageOperationHash(&v1alpha2.SubpackageOperation{SubpackageDir: "other-subpkg", CloneFrom: upstream}))
 }
 
 // TestValidateUpdateNoLifecycleChange tests ValidateUpdate allows when lifecycle unchanged.

@@ -16,6 +16,8 @@ package webhooks
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,11 +33,13 @@ import (
 	"github.com/kptdev/porch/pkg/lifecycle"
 	admissionv1 "k8s.io/api/admission/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
+	"sigs.k8s.io/kustomize/kyaml/yaml"
 )
 
 // PackageRevisionValidator validates v1alpha2 PackageRevision CRDs.
@@ -522,9 +526,38 @@ func (v *PackageRevisionValidator) validateRenderRacePrevention(from v1alpha2.Pa
 				return fmt.Errorf("cannot change lifecycle because the last render failed: %s", c.Message)
 			}
 		}
+		if reason, pending := OperationRenderPending(pr); pending {
+			return fmt.Errorf("cannot change lifecycle until %s", reason)
+		}
 	}
 
 	return nil
+}
+
+// OperationRenderPending reports whether content from spec.source or spec.subpackageOperation is
+// not yet written or rendered, and what it waits for.
+func OperationRenderPending(pr *v1alpha2.PackageRevision) (string, bool) {
+	switch {
+	case pr.Spec.Source != nil && pr.Status.CreationSource == "":
+		return "spec.source is applied and rendered", true
+	case pr.Spec.SubpackageOperation != nil &&
+		SubpackageOperationHash(pr.Spec.SubpackageOperation) != pr.Status.LastSubpackageOperationHash:
+		return "spec.subpackageOperation is applied and rendered", true
+	case (pr.Status.CreationSource != "" || pr.Status.LastSubpackageOperationHash != "") &&
+		!apimeta.IsStatusConditionTrue(pr.Status.Conditions, v1alpha2.ConditionRendered):
+		return "the source or subpackage operation's content is rendered", true
+	}
+	return "", false
+}
+
+// SubpackageOperationHash returns the status.lastSubpackageOperationHash recorded once op has run.
+func SubpackageOperationHash(op *v1alpha2.SubpackageOperation) string {
+	b, err := yaml.Marshal(op)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
 // validateUpstreamReferences checks if any other PackageRevisions reference this one as upstream.

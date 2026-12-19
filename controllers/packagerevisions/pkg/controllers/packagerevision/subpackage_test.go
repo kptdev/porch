@@ -24,6 +24,7 @@ import (
 	"github.com/kptdev/porch/api/porch/key"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
 	configtypes "github.com/kptdev/porch/config/types"
+	"github.com/kptdev/porch/controllers/packagerevisions/pkg/webhooks"
 	mockclient "github.com/kptdev/porch/test/mockery/mocks/external/sigs.k8s.io/controller-runtime/pkg/client"
 	mockrepository "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/repository"
 	"github.com/stretchr/testify/assert"
@@ -68,7 +69,7 @@ func TestShouldSkipSubpackageOperationAlreadyExecuted(t *testing.T) {
 			},
 		},
 	}
-	pr.Status.LastSubpackageOperationHash = r.getSubpackageOperationHash(pr)
+	pr.Status.LastSubpackageOperationHash = webhooks.SubpackageOperationHash(pr.Spec.SubpackageOperation)
 
 	assert.True(t, r.shouldSkipSubpackageOperation(pr))
 }
@@ -90,63 +91,6 @@ func TestShouldSkipSubpackageOperationDifferentHash(t *testing.T) {
 	}
 
 	assert.False(t, r.shouldSkipSubpackageOperation(pr))
-}
-
-func TestGetSubpackageOperationHashDeterministic(t *testing.T) {
-	r := &PackageRevisionReconciler{}
-	pr := &porchv1alpha2.PackageRevision{
-		Spec: porchv1alpha2.PackageRevisionSpec{
-			SubpackageOperation: &porchv1alpha2.SubpackageOperation{
-				SubpackageDir: "my-subpkg",
-				CloneFrom: &porchv1alpha2.UpstreamPackage{
-					UpstreamRef: &porchv1alpha2.PackageRevisionRef{Name: "upstream.pkg.v1"},
-				},
-			},
-		},
-	}
-
-	hash1 := r.getSubpackageOperationHash(pr)
-	hash2 := r.getSubpackageOperationHash(pr)
-	assert.Equal(t, hash1, hash2)
-	assert.Contains(t, hash1, "sha256:")
-}
-
-func TestGetSubpackageOperationHashNilOperation(t *testing.T) {
-	r := &PackageRevisionReconciler{}
-	pr := &porchv1alpha2.PackageRevision{
-		Status: porchv1alpha2.PackageRevisionStatus{
-			LastSubpackageOperationHash: "sha256:previous-hash",
-		},
-	}
-
-	hash := r.getSubpackageOperationHash(pr)
-	assert.Equal(t, "sha256:previous-hash", hash)
-}
-
-func TestGetSubpackageOperationHashDifferentForDifferentOps(t *testing.T) {
-	r := &PackageRevisionReconciler{}
-	pr1 := &porchv1alpha2.PackageRevision{
-		Spec: porchv1alpha2.PackageRevisionSpec{
-			SubpackageOperation: &porchv1alpha2.SubpackageOperation{
-				SubpackageDir: "subpkg-a",
-				CloneFrom: &porchv1alpha2.UpstreamPackage{
-					UpstreamRef: &porchv1alpha2.PackageRevisionRef{Name: "upstream.pkg.v1"},
-				},
-			},
-		},
-	}
-	pr2 := &porchv1alpha2.PackageRevision{
-		Spec: porchv1alpha2.PackageRevisionSpec{
-			SubpackageOperation: &porchv1alpha2.SubpackageOperation{
-				SubpackageDir: "subpkg-b",
-				CloneFrom: &porchv1alpha2.UpstreamPackage{
-					UpstreamRef: &porchv1alpha2.PackageRevisionRef{Name: "upstream.pkg.v1"},
-				},
-			},
-		},
-	}
-
-	assert.NotEqual(t, r.getSubpackageOperationHash(pr1), r.getSubpackageOperationHash(pr2))
 }
 
 const minimalKptfile = `apiVersion: kpt.dev/v1
@@ -617,7 +561,7 @@ func TestSubpackageOperationIdempotentOnRepeat(t *testing.T) {
 	assert.Contains(t, result1, "my-subpkg/resource.yaml")
 
 	// Simulate the controller writing the hash to status after successful execution.
-	pr.Status.LastSubpackageOperationHash = r.getSubpackageOperationHash(pr)
+	pr.Status.LastSubpackageOperationHash = webhooks.SubpackageOperationHash(pr.Spec.SubpackageOperation)
 
 	// Second invocation: same SubpackageOperation still on spec — should be skipped.
 	assert.True(t, r.shouldSkipSubpackageOperation(pr), "second invocation with same operation should be skipped")
@@ -668,7 +612,7 @@ func TestReconcileSubpackageOperationSkippedWhenAlreadyExecuted(t *testing.T) {
 		},
 	}
 	// Pre-set the hash so the operation is considered already executed.
-	pr.Status.LastSubpackageOperationHash = r.getSubpackageOperationHash(pr)
+	pr.Status.LastSubpackageOperationHash = webhooks.SubpackageOperationHash(pr.Spec.SubpackageOperation)
 
 	result, err := r.reconcileSubpackageOperation(t.Context(), pr, testRepoKey)
 	assert.NoError(t, err)
@@ -831,7 +775,7 @@ func TestReconcileSubpackageOperationSuccessfulClone(t *testing.T) {
 
 	// updateStatusWithRetry reads back the PR to verify LastSubpackageOperationHash landed.
 	// Compute expected hash before calling reconcile.
-	expectedHash := r.getSubpackageOperationHash(pr)
+	expectedHash := webhooks.SubpackageOperationHash(pr.Spec.SubpackageOperation)
 	mockClient.EXPECT().Get(mock.Anything, client.ObjectKey{Name: "test-pr", Namespace: "default"}, mock.AnythingOfType("*v1alpha2.PackageRevision")).
 		Run(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) {
 			obj.(*porchv1alpha2.PackageRevision).Status.LastSubpackageOperationHash = expectedHash
@@ -1122,7 +1066,7 @@ func TestReconcileSubpackageOperationSuccessWritesHash(t *testing.T) {
 		Status: porchv1alpha2.PackageRevisionStatus{CreationSource: "init"},
 	}
 
-	expectedHash := r.getSubpackageOperationHash(pr)
+	expectedHash := webhooks.SubpackageOperationHash(pr.Spec.SubpackageOperation)
 
 	// updateStatusWithRetry reads back the PR to verify LastSubpackageOperationHash landed.
 	mockClient.EXPECT().Get(mock.Anything, client.ObjectKey{Name: "test-pr", Namespace: "default"}, mock.AnythingOfType("*v1alpha2.PackageRevision")).
