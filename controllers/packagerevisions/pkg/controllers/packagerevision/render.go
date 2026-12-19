@@ -59,7 +59,12 @@ func (r *PackageRevisionReconciler) reconcileRender(ctx context.Context, pr *por
 
 	requested, annotationTrigger, sourceTrigger := renderTrigger(pr)
 	if sourceTrigger && pr.Spec.Lifecycle != porchv1alpha2.PackageRevisionLifecycleDraft {
-		sourceTrigger = porchv1alpha2.LifecycleIsDraft(r.cachedLifecycle(ctx, pr, repoKey))
+		_, current, err := r.getMeasuredPackageContent(ctx, pr, repoKey)
+		if err != nil {
+			result := r.handleContentReadError(ctx, pr, err)
+			return &result, nil
+		}
+		sourceTrigger = porchv1alpha2.LifecycleIsDraft(current)
 	}
 	if !annotationTrigger && !sourceTrigger {
 		if r.lifecycleMatchesCache(ctx, pr, repoKey) && shouldRefreshRenderedWithoutRender(pr) {
@@ -121,18 +126,15 @@ func (r *PackageRevisionReconciler) lifecycleMatchesCache(ctx context.Context, p
 	if r.ContentAccess == nil {
 		return true
 	}
-	return r.cachedLifecycle(ctx, pr, repoKey) == pr.Spec.Lifecycle
-}
 
-func (r *PackageRevisionReconciler) cachedLifecycle(ctx context.Context, pr *porchv1alpha2.PackageRevision, repoKey key.RepositoryKey) porchv1alpha2.PackageRevisionLifecycle {
 	var err error
 	defer measurePkgRevGet(ctx, pr)(&err)
 
 	content, err := r.ContentAccess.GetPackageContent(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName)
 	if err != nil {
-		return ""
+		return false
 	}
-	return porchv1alpha2.PackageRevisionLifecycle(content.Lifecycle(ctx))
+	return string(content.Lifecycle(ctx)) == string(pr.Spec.Lifecycle)
 }
 
 // renderTrigger determines if rendering is needed.

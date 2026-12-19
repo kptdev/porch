@@ -1374,6 +1374,28 @@ func TestReconcileRenderSkipsPublishedContent(t *testing.T) {
 	assert.Nil(t, result)
 }
 
+// TestReconcileRenderRequeuesOnContentReadFailure tests that a failed backend lookup for a
+// pending source render requeues instead of skipping the render as if the content were published.
+func TestReconcileRenderRequeuesOnContentReadFailure(t *testing.T) {
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	mockCache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").
+		Return(nil, errors.New("package not found in cache"))
+	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	mockClient := mockclient.NewMockClient(t)
+	mockClient.EXPECT().Status().Return(mockStatusWriter)
+
+	r := newTestReconciler(t, mockClient, mockCache)
+	r.Renderer = &mockRenderer{resources: map[string]string{"Kptfile": "rendered"}}
+	pr := renderTestPR("", "", "", "clone", metav1.ConditionUnknown)
+	pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecycleProposed
+
+	result, err := r.reconcileRender(t.Context(), pr, testRepoKey)
+	assert.NoError(t, err)
+	require.NotNil(t, result)
+	assert.NotZero(t, result.RequeueAfter)
+}
+
 func TestReconcileRenderAnnotationTrigger(t *testing.T) {
 	ctx := t.Context()
 	rendered := map[string]string{"Kptfile": "rendered"}

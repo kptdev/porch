@@ -743,11 +743,11 @@ func TestReconcileSubpackageOperationSuccessfulClone(t *testing.T) {
 	// Read back after close
 	mockCache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(afterCloseContent, nil).Once()
 
-	// finalizeDraftAndUpdateStatus calls updateStatus + updateRenderStatus (2 Status() calls)
+	// finalizeDraftAndUpdateStatus writes the completion hash and Rendered=Unknown in one status patch
 	// updateStatusWithRetry also does a Get to verify the hash landed.
 	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
-	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Times(2)
-	mockClient.EXPECT().Status().Return(mockStatusWriter).Times(2)
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+	mockClient.EXPECT().Status().Return(mockStatusWriter).Once()
 
 	r := &PackageRevisionReconciler{
 		Client:        mockClient,
@@ -1041,8 +1041,8 @@ func TestReconcileSubpackageOperationSuccessWritesHash(t *testing.T) {
 			if capturedStatus.LastSubpackageOperationHash == "" {
 				capturedStatus = obj.(*porchv1alpha2.PackageRevision).Status
 			}
-		}).Return(nil).Times(2)
-	mockClient.EXPECT().Status().Return(mockStatusWriter).Times(2)
+		}).Return(nil).Once()
+	mockClient.EXPECT().Status().Return(mockStatusWriter).Once()
 
 	r := &PackageRevisionReconciler{
 		Client:        mockClient,
