@@ -977,7 +977,6 @@ func TestV1Alpha2DoSubpackageUpgrade(t *testing.T) {
 		assert.NoError(t, err)
 		assert.NotNil(t, parentPR.Spec.SubpackageOperation)
 		assert.Equal(t, "my-subpkg", parentPR.Spec.SubpackageOperation.SubpackageDir)
-		assert.Equal(t, upstreamV1.Name, parentPR.Spec.SubpackageOperation.Upgrade.OldUpstream.Name)
 		assert.Equal(t, upstreamV2.Name, parentPR.Spec.SubpackageOperation.Upgrade.NewUpstream.Name)
 		assert.Equal(t, parentPR.Name, parentPR.Spec.SubpackageOperation.Upgrade.CurrentPackage.Name)
 	})
@@ -1270,7 +1269,6 @@ func TestV1Alpha2DoSubpackageUpgradeByRef(t *testing.T) {
 		err := r.doSubpackageUpgrade(parentPR)
 		assert.NoError(t, err)
 		assert.NotNil(t, parentPR.Spec.SubpackageOperation)
-		assert.Equal(t, upstreamV1.Name, parentPR.Spec.SubpackageOperation.Upgrade.OldUpstream.Name)
 		assert.Equal(t, upstreamV2.Name, parentPR.Spec.SubpackageOperation.Upgrade.NewUpstream.Name)
 	})
 
@@ -1311,7 +1309,7 @@ func TestV1Alpha2DoSubpackageUpgradeByRef(t *testing.T) {
 		}
 		err := r.doSubpackageUpgrade(parentPR)
 		assert.NoError(t, err)
-		assert.Equal(t, upstreamV1.Name, parentPR.Spec.SubpackageOperation.Upgrade.OldUpstream.Name)
+		assert.Equal(t, upstreamV2.Name, parentPR.Spec.SubpackageOperation.Upgrade.NewUpstream.Name)
 	})
 }
 
@@ -1354,7 +1352,6 @@ func TestV1Alpha2LoadUpgradeWorkingSet(t *testing.T) {
 	cloned := makeV2Pr(ns, "local-repo", "clone", 1, porchv1alpha2.PackageRevisionLifecyclePublished, cloneSource(origV1.Name))
 	upgraded := makeV2Pr(ns, "local-repo", "clone", 2, porchv1alpha2.PackageRevisionLifecyclePublished,
 		&porchv1alpha2.PackageSource{Upgrade: &porchv1alpha2.PackageUpgradeSpec{
-			OldUpstream: porchv1alpha2.PackageRevisionRef{Name: origV1.Name},
 			NewUpstream: porchv1alpha2.PackageRevisionRef{Name: origV2.Name},
 		}})
 	copied := makeV2Pr(ns, "local-repo", "copy", 1, porchv1alpha2.PackageRevisionLifecyclePublished,

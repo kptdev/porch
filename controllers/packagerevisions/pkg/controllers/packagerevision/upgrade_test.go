@@ -21,7 +21,6 @@ func TestGetUpgradeFromSource(t *testing.T) {
 		Spec: porchv1alpha2.PackageRevisionSpec{
 			Source: &porchv1alpha2.PackageSource{
 				Upgrade: &porchv1alpha2.PackageUpgradeSpec{
-					OldUpstream: porchv1alpha2.PackageRevisionRef{Name: "upstream.pkg.v1"},
 					NewUpstream: porchv1alpha2.PackageRevisionRef{Name: "upstream.pkg.v2"},
 				},
 			},
@@ -29,7 +28,6 @@ func TestGetUpgradeFromSource(t *testing.T) {
 	}
 
 	result := r.getUpgrade(pr)
-	assert.Equal(t, "upstream.pkg.v1", result.OldUpstream.Name)
 	assert.Equal(t, "upstream.pkg.v2", result.NewUpstream.Name)
 }
 
@@ -39,14 +37,12 @@ func TestGetUpgradeFromSubpackageOperation(t *testing.T) {
 		Spec: porchv1alpha2.PackageRevisionSpec{
 			Source: &porchv1alpha2.PackageSource{
 				Upgrade: &porchv1alpha2.PackageUpgradeSpec{
-					OldUpstream: porchv1alpha2.PackageRevisionRef{Name: "source-old"},
 					NewUpstream: porchv1alpha2.PackageRevisionRef{Name: "source-new"},
 				},
 			},
 			SubpackageOperation: &porchv1alpha2.SubpackageOperation{
 				SubpackageDir: "my-subpkg",
 				Upgrade: &porchv1alpha2.PackageUpgradeSpec{
-					OldUpstream: porchv1alpha2.PackageRevisionRef{Name: "subpkg-old"},
 					NewUpstream: porchv1alpha2.PackageRevisionRef{Name: "subpkg-new"},
 				},
 			},
@@ -54,7 +50,6 @@ func TestGetUpgradeFromSubpackageOperation(t *testing.T) {
 	}
 
 	result := r.getUpgrade(pr)
-	assert.Equal(t, "subpkg-old", result.OldUpstream.Name)
 	assert.Equal(t, "subpkg-new", result.NewUpstream.Name)
 }
 
@@ -65,14 +60,12 @@ func TestGetUpgradeFromSubpackageWithoutCreationSource(t *testing.T) {
 		Spec: porchv1alpha2.PackageRevisionSpec{
 			Source: &porchv1alpha2.PackageSource{
 				Upgrade: &porchv1alpha2.PackageUpgradeSpec{
-					OldUpstream: porchv1alpha2.PackageRevisionRef{Name: "source-old"},
 					NewUpstream: porchv1alpha2.PackageRevisionRef{Name: "source-new"},
 				},
 			},
 			SubpackageOperation: &porchv1alpha2.SubpackageOperation{
 				SubpackageDir: "my-subpkg",
 				Upgrade: &porchv1alpha2.PackageUpgradeSpec{
-					OldUpstream: porchv1alpha2.PackageRevisionRef{Name: "subpkg-old"},
 					NewUpstream: porchv1alpha2.PackageRevisionRef{Name: "subpkg-new"},
 				},
 			},
@@ -80,7 +73,7 @@ func TestGetUpgradeFromSubpackageWithoutCreationSource(t *testing.T) {
 	}
 
 	result := r.getUpgrade(pr)
-	assert.Equal(t, "subpkg-old", result.OldUpstream.Name)
+	assert.Equal(t, "subpkg-new", result.NewUpstream.Name)
 }
 
 func TestGetPackageRevisionForUpgradeSource(t *testing.T) {
@@ -393,12 +386,12 @@ func expectUpgradeGet(mc *mockclient.MockClient, name, repo, pkg, ws string, lif
 		})
 }
 
-// The content cache is left nil on purpose: if upgradePackage skipped the
-// upstream validation it would go on to read package content and panic.
+// The content cache only serves the current package: if upgradePackage skipped
+// the upstream validation it would go on to read upstream content and the mock
+// would fail the test.
 func TestUpgradePackageRejectsMismatchedUpstreams(t *testing.T) {
 	published := porchv1alpha2.PackageRevisionLifecyclePublished
 	upgrade := &porchv1alpha2.PackageUpgradeSpec{
-		OldUpstream:    porchv1alpha2.PackageRevisionRef{Name: "upstream.pkg.v1"},
 		NewUpstream:    porchv1alpha2.PackageRevisionRef{Name: "upstream.other.v2"},
 		CurrentPackage: porchv1alpha2.PackageRevisionRef{Name: "downstream.pkg.v1"},
 	}
@@ -408,7 +401,9 @@ func TestUpgradePackageRejectsMismatchedUpstreams(t *testing.T) {
 		expectUpgradeGet(mc, "upstream.pkg.v1", "upstream", "pkg", "v1", published)
 		expectUpgradeGet(mc, "upstream.other.v2", "upstream", "other", "v2", published)
 		expectUpgradeGet(mc, "downstream.pkg.v1", "downstream", "pkg", "v1", published)
-		r := &PackageRevisionReconciler{Client: mc}
+		cache := mockrepository.NewMockPackageContentAccess(t)
+		expectContent(t, cache, "downstream", "v1", map[string]string{"Kptfile": currentKptfile})
+		r := &PackageRevisionReconciler{Client: mc, ContentAccess: cache}
 
 		pr := &porchv1alpha2.PackageRevision{
 			ObjectMeta: metav1.ObjectMeta{Name: "downstream.pkg.v2", Namespace: "default"},
@@ -428,7 +423,9 @@ func TestUpgradePackageRejectsMismatchedUpstreams(t *testing.T) {
 		expectUpgradeGet(mc, "upstream.pkg.v1", "upstream", "pkg", "v1", published)
 		expectUpgradeGet(mc, "upstream.other.v2", "upstream", "other", "v2", published)
 		expectUpgradeGet(mc, "downstream.pkg.v1", "downstream", "pkg", "v1", porchv1alpha2.PackageRevisionLifecycleDraft)
-		r := &PackageRevisionReconciler{Client: mc}
+		cache := mockrepository.NewMockPackageContentAccess(t)
+		expectContent(t, cache, "downstream", "v1", map[string]string{"sub/Kptfile": currentKptfile})
+		r := &PackageRevisionReconciler{Client: mc, ContentAccess: cache}
 
 		pr := &porchv1alpha2.PackageRevision{
 			ObjectMeta: metav1.ObjectMeta{Name: "downstream.pkg.v2", Namespace: "default"},

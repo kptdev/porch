@@ -136,7 +136,6 @@ func TestUpstreamNames(t *testing.T) {
 			name: "upgrade reports the new upstream only",
 			pr: &porchv1alpha2.PackageRevision{Spec: porchv1alpha2.PackageRevisionSpec{Source: &porchv1alpha2.PackageSource{
 				Upgrade: &porchv1alpha2.PackageUpgradeSpec{
-					OldUpstream: porchv1alpha2.PackageRevisionRef{Name: "vendor.v1"},
 					NewUpstream: porchv1alpha2.PackageRevisionRef{Name: "vendor.v2"},
 				},
 			}}},

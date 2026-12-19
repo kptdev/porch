@@ -75,7 +75,6 @@ func sourceStepCases() map[string]sourceStepCase {
 		},
 		"upgrade": {
 			spec: porchv1alpha2.PackageRevisionSpec{Source: &porchv1alpha2.PackageSource{Upgrade: &porchv1alpha2.PackageUpgradeSpec{
-				OldUpstream:    porchv1alpha2.PackageRevisionRef{Name: "upstream.v1"},
 				NewUpstream:    porchv1alpha2.PackageRevisionRef{Name: "upstream.v2"},
 				CurrentPackage: porchv1alpha2.PackageRevisionRef{Name: "current.v1"},
 			}}},

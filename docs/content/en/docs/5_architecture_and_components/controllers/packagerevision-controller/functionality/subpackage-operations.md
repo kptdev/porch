@@ -48,8 +48,6 @@ spec:
   subpackageOperation:
     subpackageDir: components/networking
     upgrade:
-      oldUpstream:
-        name: blueprints.networking.v1
       newUpstream:
         name: blueprints.networking.v2
       currentPackage:
@@ -59,8 +57,8 @@ spec:
 
 The controller:
 
-1. Reads the old upstream, new upstream, and current package resources
-2. Extracts the subpackage resources from the current package (stripping the `subpackageDir/` prefix)
+1. Reads the current package resources and extracts the subpackage resources (stripping the `subpackageDir/` prefix)
+2. Reads the old upstream named by the subpackage `Kptfile` (see [source-execution.md]({{% relref "source-execution.md" %}})) and the new upstream
 3. Performs a 3-way merge using the specified strategy (default: `resource-merge`)
 4. Updates the subpackage `Kptfile` upstream/upstreamLock to reference the new upstream
 5. Rewrites the merged subpackage resources back under `subpackageDir/` in the parent package

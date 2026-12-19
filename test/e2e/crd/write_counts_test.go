@@ -89,7 +89,7 @@ var _ = Describe("Write counts", Ordered, Label("writecount"), func() {
 		upstreamV1 := crdName(testBlueprintsRepo, "basens", "v1")
 		upstreamV2 := crdName(testBlueprintsRepo, "basens", "v2")
 		v1 := newPackageRevision(env.Namespace, porchTestRepo, "wc-pkg", "v1", withCloneFromRef(upstreamV1))
-		v2 := newPackageRevision(env.Namespace, porchTestRepo, "wc-pkg", "v2", withUpgrade(upstreamV1, upstreamV2, v1.Name))
+		v2 := newPackageRevision(env.Namespace, porchTestRepo, "wc-pkg", "v2", withUpgrade(upstreamV2, v1.Name))
 		cm := map[string]string{"wc.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: wc\ndata:\n  k: v\n"}
 
 		for _, rev := range []struct {
