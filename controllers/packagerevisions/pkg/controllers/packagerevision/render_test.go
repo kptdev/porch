@@ -24,6 +24,7 @@ import (
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
 	configtypes "github.com/kptdev/porch/config/types"
+	"github.com/kptdev/porch/controllers/packagerevisions/pkg/webhooks"
 	"github.com/kptdev/porch/internal/telemetry"
 	mockclient "github.com/kptdev/porch/test/mockery/mocks/external/sigs.k8s.io/controller-runtime/pkg/client"
 	mockprrstore "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/prrstore"
@@ -81,9 +82,46 @@ func TestRenderTrigger(t *testing.T) {
 			wantAnno: false, wantSource: false,
 		},
 		{
-			name: "no trigger — not Draft",
+			name: "no annotation trigger — not Draft",
+			pr: func() *porchv1alpha2.PackageRevision {
+				pr := prWithRenderState("v1", "", "", "", "")
+				pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecycleProposed
+				return pr
+			}(),
+			wantAnno: false, wantSource: false,
+		},
+		{
+			name: "source trigger — Proposed before the source render ran",
 			pr: func() *porchv1alpha2.PackageRevision {
 				pr := prWithRenderState("v1", "", "", "init", metav1.ConditionUnknown)
+				pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecycleProposed
+				return pr
+			}(),
+			wantAnno: false, wantSource: true,
+		},
+		{
+			name: "source trigger — Published after the source render failed",
+			pr: func() *porchv1alpha2.PackageRevision {
+				pr := prWithRenderState("", "", "", "clone", metav1.ConditionFalse)
+				pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecyclePublished
+				return pr
+			}(),
+			wantAnno: false, wantSource: true,
+		},
+		{
+			name: "source trigger — Published before the subpackage operation rendered",
+			pr: func() *porchv1alpha2.PackageRevision {
+				pr := prWithRenderState("", "", "", "", metav1.ConditionUnknown)
+				pr.Status.LastSubpackageOperationHash = "hash"
+				pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecyclePublished
+				return pr
+			}(),
+			wantAnno: false, wantSource: true,
+		},
+		{
+			name: "no source trigger — not Draft, already rendered",
+			pr: func() *porchv1alpha2.PackageRevision {
+				pr := prWithRenderState("", "", "", "clone", metav1.ConditionTrue)
 				pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecyclePublished
 				return pr
 			}(),
@@ -547,6 +585,98 @@ func TestValidateRenderStateBeforePublishRenderFailed(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			err := r.validateRenderStateBeforePublish(newPR(tt.status), tt.current)
+			if tt.wantErr != "" {
+				assert.ErrorContains(t, err, tt.wantErr)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+// TestValidateRenderStateBeforePublishOperationRenderPending tests publish waits for operation content to render.
+func TestValidateRenderStateBeforePublishOperationRenderPending(t *testing.T) {
+	r := &PackageRevisionReconciler{}
+
+	upstream := &porchv1alpha2.UpstreamPackage{UpstreamRef: &porchv1alpha2.PackageRevisionRef{Name: "upstream.pkg.v1"}}
+	newPR := func(source, subpackage bool, status porchv1alpha2.PackageRevisionStatus) *porchv1alpha2.PackageRevision {
+		pr := &porchv1alpha2.PackageRevision{
+			ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
+			Status:     status,
+		}
+		if source {
+			pr.Spec.Source = &porchv1alpha2.PackageSource{CloneFrom: upstream}
+		}
+		if subpackage {
+			pr.Spec.SubpackageOperation = &porchv1alpha2.SubpackageOperation{SubpackageDir: "my-subpkg", CloneFrom: upstream}
+		}
+		return pr
+	}
+	rendered := func(status metav1.ConditionStatus) []metav1.Condition {
+		return []metav1.Condition{renderedCondition(1, status, porchv1alpha2.ReasonPending, "")}
+	}
+	subpackageRan := func(status metav1.ConditionStatus) *porchv1alpha2.PackageRevision {
+		pr := newPR(false, true, porchv1alpha2.PackageRevisionStatus{Conditions: rendered(status)})
+		pr.Status.LastSubpackageOperationHash = webhooks.SubpackageOperationHash(pr.Spec.SubpackageOperation)
+		return pr
+	}
+
+	tests := []struct {
+		name    string
+		pr      *porchv1alpha2.PackageRevision
+		current porchv1alpha2.PackageRevisionLifecycle
+		wantErr string
+	}{
+		{
+			name:    "source not applied",
+			pr:      newPR(true, false, porchv1alpha2.PackageRevisionStatus{}),
+			current: porchv1alpha2.PackageRevisionLifecycleDraft,
+			wantErr: "waiting until spec.source is applied and rendered",
+		},
+		{
+			name:    "source not rendered, draft",
+			pr:      newPR(true, false, porchv1alpha2.PackageRevisionStatus{CreationSource: "clone", Conditions: rendered(metav1.ConditionUnknown)}),
+			current: porchv1alpha2.PackageRevisionLifecycleDraft,
+			wantErr: "waiting until the source or subpackage operation's content is rendered",
+		},
+		{
+			name:    "source not rendered, proposed",
+			pr:      newPR(true, false, porchv1alpha2.PackageRevisionStatus{CreationSource: "clone"}),
+			current: porchv1alpha2.PackageRevisionLifecycleProposed,
+			wantErr: "content is rendered",
+		},
+		{
+			name:    "subpackage operation not applied",
+			pr:      newPR(false, true, porchv1alpha2.PackageRevisionStatus{Conditions: rendered(metav1.ConditionTrue)}),
+			current: porchv1alpha2.PackageRevisionLifecycleProposed,
+			wantErr: "waiting until spec.subpackageOperation is applied and rendered",
+		},
+		{
+			name:    "subpackage operation not rendered",
+			pr:      subpackageRan(metav1.ConditionUnknown),
+			current: porchv1alpha2.PackageRevisionLifecycleDraft,
+			wantErr: "content is rendered",
+		},
+		{
+			name:    "source not rendered, already published",
+			pr:      newPR(true, false, porchv1alpha2.PackageRevisionStatus{CreationSource: "clone", Conditions: rendered(metav1.ConditionUnknown)}),
+			current: porchv1alpha2.PackageRevisionLifecycleDeletionProposed,
+		},
+		{
+			name:    "source rendered",
+			pr:      newPR(true, false, porchv1alpha2.PackageRevisionStatus{CreationSource: "clone", Conditions: rendered(metav1.ConditionTrue)}),
+			current: porchv1alpha2.PackageRevisionLifecycleProposed,
+		},
+		{
+			name:    "subpackage operation rendered",
+			pr:      subpackageRan(metav1.ConditionTrue),
+			current: porchv1alpha2.PackageRevisionLifecycleDraft,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := r.validateRenderStateBeforePublish(tt.pr, tt.current)
 			if tt.wantErr != "" {
 				assert.ErrorContains(t, err, tt.wantErr)
 			} else {
@@ -1221,6 +1351,49 @@ func TestReconcileRenderSubpackageOperationTrigger(t *testing.T) {
 	result, err := r.reconcileRender(ctx, pr, testRepoKey)
 	assert.NoError(t, err)
 	assert.Nil(t, result)
+}
+
+// TestReconcileRenderSkipsPublishedContent tests the source trigger does not render published content.
+func TestReconcileRenderSkipsPublishedContent(t *testing.T) {
+	mockContent := mockrepository.NewMockPackageContent(t)
+	mockContent.EXPECT().Lifecycle(mock.Anything).Return(string(porchv1alpha2.PackageRevisionLifecyclePublished))
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	mockCache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(mockContent, nil)
+
+	r := &PackageRevisionReconciler{
+		Client:        mockclient.NewMockClient(t),
+		ContentAccess: mockCache,
+		Renderer:      &mockRenderer{resources: map[string]string{"Kptfile": "rendered"}},
+		PRRStore:      mockprrstore.NewMockPRRStore(t),
+	}
+	pr := renderTestPR("", "", "", "clone", metav1.ConditionUnknown)
+	pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecyclePublished
+
+	result, err := r.reconcileRender(t.Context(), pr, testRepoKey)
+	assert.NoError(t, err)
+	assert.Nil(t, result)
+}
+
+// TestReconcileRenderRequeuesOnContentReadFailure tests that a failed backend lookup for a
+// pending source render requeues instead of skipping the render as if the content were published.
+func TestReconcileRenderRequeuesOnContentReadFailure(t *testing.T) {
+	mockCache := mockrepository.NewMockPackageContentAccess(t)
+	mockCache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").
+		Return(nil, errors.New("package not found in cache"))
+	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	mockClient := mockclient.NewMockClient(t)
+	mockClient.EXPECT().Status().Return(mockStatusWriter)
+
+	r := newTestReconciler(t, mockClient, mockCache)
+	r.Renderer = &mockRenderer{resources: map[string]string{"Kptfile": "rendered"}}
+	pr := renderTestPR("", "", "", "clone", metav1.ConditionUnknown)
+	pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecycleProposed
+
+	result, err := r.reconcileRender(t.Context(), pr, testRepoKey)
+	assert.NoError(t, err)
+	require.NotNil(t, result)
+	assert.NotZero(t, result.RequeueAfter)
 }
 
 func TestReconcileRenderAnnotationTrigger(t *testing.T) {

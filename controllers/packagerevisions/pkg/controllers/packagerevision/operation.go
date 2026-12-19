@@ -56,12 +56,23 @@ func (r *PackageRevisionReconciler) finalizeDraftAndUpdateStatus(
 		log.FromContext(ctx).Error(err, "failed to read back package content after source execution", "name", pr.Name)
 	}
 
+	// Rendered=Unknown goes in the same patch as the completion marker: a stale Rendered=True
+	// next to the new marker would let the lifecycle guards pass and skip the render.
 	if err := r.updateStatusWithRetry(ctx, pr, content, creationSource, subpackageOperationHash,
-		readyCondition(pr.Generation, metav1.ConditionFalse, porchv1alpha2.ReasonPending, "awaiting render")); err != nil {
+		readyCondition(pr.Generation, metav1.ConditionFalse, porchv1alpha2.ReasonPending, "awaiting render"),
+		awaitingRenderCondition(pr)); err != nil {
 		return r.handleCompletionNotConfirmed(ctx, pr, creationSource, subpackageOperationHash, operationType, err)
 	}
 
-	return r.requeueForRender(ctx, pr, operationType), nil
+	// RequeueAfter, not Requeue: no watch event would wake a dropped requeue, leaving
+	// the draft stuck "awaiting render".
+	log.FromContext(ctx).V(3).Info("source operation completed, draft closed; awaiting render",
+		"name", pr.Name, "operation", operationType, "requeueAfter", reconciledRetryInterval)
+	return &ctrl.Result{RequeueAfter: reconciledRetryInterval}, nil
+}
+
+func awaitingRenderCondition(pr *porchv1alpha2.PackageRevision) metav1.Condition {
+	return renderedCondition(pr.Generation, metav1.ConditionUnknown, porchv1alpha2.ReasonPending, "awaiting render")
 }
 
 // commitDraft writes resources to the draft and closes it, committing the change to git.
@@ -92,27 +103,10 @@ func (r *PackageRevisionReconciler) handleCompletionNotConfirmed(
 			pkgerrors.Wrap(err, "completion status not confirmed"))
 	}
 	r.updateStatus(ctx, pr, nil, creationSource, subpackageOperationHash,
-		transientRetryCondition(pr, "awaiting completion-status confirmation"))
+		transientRetryCondition(pr, "awaiting completion-status confirmation"), awaitingRenderCondition(pr))
 	log.V(4).Info("completion-status confirmation deferred; requeuing",
 		"name", pr.Name, "operation", operationType, "retryAfter", reconciledRetryInterval)
 	return &ctrl.Result{RequeueAfter: reconciledRetryInterval}, nil
-}
-
-// requeueForRender marks the package as awaiting render and requeues so render runs next.
-func (r *PackageRevisionReconciler) requeueForRender(ctx context.Context, pr *porchv1alpha2.PackageRevision, operationType string) *ctrl.Result {
-	log := log.FromContext(ctx)
-
-	// Best effort: a dropped marker doesn't block render, which the requeue below retries.
-	if err := r.updateRenderStatus(ctx, pr, "", "",
-		renderedCondition(pr.Generation, metav1.ConditionUnknown, porchv1alpha2.ReasonPending, "awaiting render")); err != nil {
-		log.Error(err, "failed to set Rendered=Unknown marker after draft close; render will be retried via requeue", "name", pr.Name)
-	}
-
-	// RequeueAfter, not Requeue: no watch event would wake a dropped requeue, leaving
-	// the draft stuck "awaiting render".
-	log.V(3).Info("source operation completed, draft closed; awaiting render",
-		"name", pr.Name, "operation", operationType, "requeueAfter", reconciledRetryInterval)
-	return &ctrl.Result{RequeueAfter: reconciledRetryInterval}
 }
 
 // requeueOrFailOperation requeues a source or subpackage operation whose repository is not

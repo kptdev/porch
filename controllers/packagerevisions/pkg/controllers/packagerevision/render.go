@@ -25,6 +25,7 @@ import (
 	"github.com/kptdev/kpt/pkg/kptfile/kptfileutil"
 	"github.com/kptdev/porch/api/porch/key"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
+	"github.com/kptdev/porch/controllers/packagerevisions/pkg/webhooks"
 	"github.com/kptdev/porch/pkg/repository"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -57,6 +58,14 @@ func (r *PackageRevisionReconciler) reconcileRender(ctx context.Context, pr *por
 	}
 
 	requested, annotationTrigger, sourceTrigger := renderTrigger(pr)
+	if sourceTrigger && pr.Spec.Lifecycle != porchv1alpha2.PackageRevisionLifecycleDraft {
+		_, current, err := r.getMeasuredPackageContent(ctx, pr, repoKey)
+		if err != nil {
+			result := r.handleContentReadError(ctx, pr, err)
+			return &result, nil
+		}
+		sourceTrigger = porchv1alpha2.LifecycleIsDraft(current)
+	}
 	if !annotationTrigger && !sourceTrigger {
 		if r.lifecycleMatchesCache(ctx, pr, repoKey) && shouldRefreshRenderedWithoutRender(pr) {
 			// Best-effort: updateRenderStatus logs the failure.
@@ -129,16 +138,13 @@ func (r *PackageRevisionReconciler) lifecycleMatchesCache(ctx context.Context, p
 }
 
 // renderTrigger determines if rendering is needed.
-// Render only applies to Draft packages
-// Returns the annotation value (requested), and which trigger fired.
 func renderTrigger(pr *porchv1alpha2.PackageRevision) (requested string, annotation, source bool) {
+	_, source = webhooks.OperationRenderPending(pr)
 	if pr.Spec.Lifecycle != porchv1alpha2.PackageRevisionLifecycleDraft {
-		return "", false, false
+		return "", false, source
 	}
 	requested = pr.Annotations[porchv1alpha2.AnnotationRenderRequest]
 	annotation = requested != "" && requested != pr.Status.ObservedPrrResourceVersion
-	// A source or subpackage operation changed the content; render until it succeeds.
-	source = (pr.Status.CreationSource != "" || pr.Status.LastSubpackageOperationHash != "") && !isRenderedTrue(pr)
 	return
 }
 
@@ -473,6 +479,9 @@ func (r *PackageRevisionReconciler) validateRenderStateBeforePublish(pr *porchv1
 	if current == porchv1alpha2.PackageRevisionLifecycleDraft || current == porchv1alpha2.PackageRevisionLifecycleProposed {
 		if message, failed := renderFailure(pr); failed {
 			return fmt.Errorf("render failed: %s", message)
+		}
+		if reason, pending := webhooks.OperationRenderPending(pr); pending {
+			return fmt.Errorf("waiting until %s", reason)
 		}
 	}
 

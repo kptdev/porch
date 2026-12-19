@@ -33,7 +33,7 @@ When creating a PackageRevision, the webhook validates:
 
 **Lifecycle transitions** must follow the valid state machine: `Draft → Proposed → Published → DeletionProposed`, and `Published ↔ DeletionProposed`. By default, `Draft` cannot skip to `Published`; enable direct publication with `--allow-direct-publication-from-draft` on both **porch-server** and **porch-controllers** (both must match). You cannot downgrade (e.g., `Published` back to `Draft`).
 
-**Render race prevention** blocks lifecycle changes while render is in progress or before content has been rendered. Wait for rendering to complete or push new content before changing lifecycle. It also blocks moving a `Draft` or `Proposed` package on when its last render failed (`Rendered=False`); fix the package and push it again to re-render. Package resources can only be changed in `Draft`, so move a `Proposed` package back to `Draft` first.
+**Render race prevention** blocks lifecycle changes while render is in progress or before content has been rendered. Wait for rendering to complete or push new content before changing lifecycle. It also blocks moving a `Draft` or `Proposed` package on when its last render failed (`Rendered=False`); fix the package and push it again to re-render. A package with `spec.source` or `spec.subpackageOperation` also waits until the controller has applied the operation and rendered its content (`Rendered=True`). Package resources can only be changed in `Draft`, so move a `Proposed` package back to `Draft` first.
 
 ### DELETE
 
@@ -142,7 +142,7 @@ The workspace uniqueness check on CREATE needs the PackageRevisions with the sam
 
 **Invalid lifecycle transition**: The default path is Draft → Proposed → Published (`porchctl rpkg propose` then `porchctl rpkg approve`). Draft → Published is rejected unless `--allow-direct-publication-from-draft` is true on both porch-server and porch-controllers.
 
-**Cannot change lifecycle during render**: Wait for rendering to complete by checking `kubectl describe packagerevision <name> -n namespace`, or push new content and retry. After a `spec.packageMetadata` edit, the error is `cannot change lifecycle until the spec.packageMetadata change is written to the Kptfile`; retry after a few seconds.
+**Cannot change lifecycle during render**: Wait for rendering to complete by checking `kubectl describe packagerevision <name> -n namespace`, or push new content and retry. After a `spec.packageMetadata` edit, the error is `cannot change lifecycle until the spec.packageMetadata change is written to the Kptfile`; retry after a few seconds. After a clone, copy, upgrade, init or subpackage operation, the error names the operation, for example `cannot change lifecycle until spec.source is applied and rendered`; retry once `Rendered` is `True`.
 
 **Proposed package stuck with `render not yet observed`**: Earlier Porch versions could leave a package `Ready=False` with this message after it was proposed straight after a metadata edit, or pushed to while `Proposed`. Move it back to `Draft`, wait for `Ready`, then propose it again.
 
