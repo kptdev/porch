@@ -22,6 +22,7 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -518,4 +519,14 @@ func (r *RepositoryReconciler) InitializeSyncLimiter() {
 		r.Cfg.MaxConcurrentSyncs = 100 // Default limit
 	}
 	r.syncLimiter = make(chan struct{}, r.Cfg.MaxConcurrentSyncs)
+	if r.Cfg.MaxConcurrentColdOpens > 0 {
+		r.coldOpenLimiter = make(chan struct{}, r.Cfg.MaxConcurrentColdOpens)
+	}
+}
+
+// coldOpenRetryAfter spreads the retries of opens waiting for a slot over 2-5s. A fixed short retry
+// re-queues every waiting repository in lockstep, which at thousands of repositories is a constant
+// stream of reconciles that only find the limiter full again.
+func coldOpenRetryAfter() time.Duration {
+	return wait.Jitter(2*time.Second, 1.5)
 }

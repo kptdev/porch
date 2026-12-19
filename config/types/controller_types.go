@@ -43,7 +43,10 @@ type RepositoryController struct {
 	FullSyncFrequency       Duration `default:"1h" usage:"Frequency of full repository sync"`
 	MaxConcurrentReconciles int      `default:"200" usage:"Maximum number of concurrent repository reconciles"`
 	MaxConcurrentSyncs      int      `default:"100" usage:"Maximum number of concurrent sync operations"`
-	SyncStaleTimeout        Duration `default:"20m" usage:"Timeout for considering a sync stale"`
+	// MaxConcurrentColdOpens, when > 0, limits cold-start opens separately from syncs and spreads their
+	// retries, so a shard restart or a gained batch of repositories does not flood the git server.
+	MaxConcurrentColdOpens int      `usage:"Maximum number of concurrent cold-start repository opens, with spread retries; 0 shares max-concurrent-syncs"`
+	SyncStaleTimeout       Duration `default:"20m" usage:"Timeout for considering a sync stale"`
 	// TODO: move to global, duplicated in Server and PackageRevisionController.
 	RepoOperationRetryAttempts int `default:"3" usage:"Number of retry attempts for git operations"`
 

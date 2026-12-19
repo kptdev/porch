@@ -22,12 +22,14 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"slices"
 
 	"github.com/kptdev/porch/controllers/functionconfigs"
+	"github.com/kptdev/porch/controllers/sharding"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -35,6 +37,7 @@ import (
 	"go.opentelemetry.io/otel"
 
 	"github.com/spf13/pflag"
+	"k8s.io/apimachinery/pkg/types"
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	"k8s.io/klog/v2"
@@ -110,6 +113,7 @@ type Initializer interface {
 
 //+kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+//+kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch  // Needed to watch the shard count
 
 func main() {
 	if err := run(context.Background()); err != nil {
@@ -275,8 +279,18 @@ func enableReconcilers(ctx context.Context, mgr ctrl.Manager, enabledReconcilers
 	enabled := strings.Split(enabledReconcilersString, ",")
 	var started []string
 
+	// Initialize sharding from the StatefulSet, if the controllers run as one.
+	shard, err := initializeSharding(mgr)
+	if err != nil {
+		return err
+	}
+
+	// Assign shared Sharding to both reconcilers (always, regardless of watcher setup).
+	repoReconciler.Shard = shard
+	prReconciler.Shard = shard
+
 	// Set up repo controller first — it creates the shared cache.
-	started, err := setupReconciler(mgr, enabled, repoReconciler, started)
+	started, err = setupReconciler(mgr, enabled, repoReconciler, started)
 	if err != nil {
 		return err
 	}
@@ -286,7 +300,9 @@ func enableReconcilers(ctx context.Context, mgr ctrl.Manager, enabledReconcilers
 		if repoReconciler.Cache == nil {
 			return fmt.Errorf("%s reconciler requires %s reconciler (shared cache)", prReconciler.Name(), repoReconciler.Name())
 		}
-		prReconciler.ContentAccess = content.NewAccessor(repoReconciler.Cache, repoReconciler.PRRStore)
+		// A shard reads clone and upgrade upstreams from repositories another shard owns.
+		prReconciler.ContentAccess = content.NewAccessor(repoReconciler.Cache, repoReconciler.PRRStore,
+			content.WithUnownedReads(mgr.GetClient(), shard.Owns))
 		prReconciler.PRRStore = repoReconciler.PRRStore
 
 		// The PR controller is a v1alpha2/DB-cache feature; it has no meaning
@@ -324,6 +340,58 @@ func enableReconcilers(ctx context.Context, mgr ctrl.Manager, enabledReconcilers
 		klog.Infof("enabled reconcilers: %v", strings.Join(started, ","))
 	}
 	return nil
+}
+
+// initializeSharding derives shard identity from pod name and StatefulSet, and records
+// the StatefulSet the controllers watch for count changes. Returns a configured Sharding (sharding may be
+// disabled if pod is a Deployment or StatefulSet discovery fails).
+func initializeSharding(mgr ctrl.Manager) (*sharding.Sharding, error) {
+	// Derive shard identity from pod name and StatefulSet count.
+	// Count is discovered from StatefulSet spec.replicas: sharding is off unless replicas > 1.
+	podName := sharding.PodNameFromEnv()
+	shardID, err := sharding.ResolveShardID(podName)
+	if err != nil {
+		return nil, fmt.Errorf("resolving shard id: %w", err)
+	}
+
+	// Create shared Sharding for both reconcilers. Prime from StatefulSet first.
+	shard := sharding.NewSharding(shardID, 1)
+
+	// Try to discover StatefulSet name. On Deployment pods this fails (no numeric ordinal),
+	// which is fine — sharding will be disabled anyway.
+	stsName, err := controllerStatefulSetName()
+	if err != nil {
+		// Not a StatefulSet pod; sharding disabled.
+		klog.V(3).Infof("not a StatefulSet pod, sharding disabled: %v", err)
+		return shard, nil
+	}
+
+	// StatefulSet pod detected — discover its namespace.
+	ns, err := controllerNamespace()
+	if err != nil {
+		// Namespace discovery failed — likely not in-cluster or misconfigured.
+		// Sharding is off.
+		klog.Warningf("namespace discovery failed, sharding disabled: %v", err)
+		return shard, nil
+	}
+
+	// Namespace discovered — read the initial shard count.
+	membership := sharding.NewMembershipProvider(mgr.GetClient(), ns, stsName, shard)
+	if err := membership.Prime(context.Background(), mgr.GetAPIReader()); err != nil {
+		// Failed to read StatefulSet (either not found, forbidden, or other error).
+		// Sharding disabled. Continue without watching the StatefulSet.
+		// The controller will still work; it just won't be sharded.
+		klog.Warningf("StatefulSet %s/%s read failed, sharding disabled: %v", ns, stsName, err)
+		return shard, nil
+	}
+
+	// The controllers watch this StatefulSet for count changes, also from 1 replica so a later scale-up shards.
+	shard.StatefulSet = types.NamespacedName{Namespace: ns, Name: stsName}
+	if !shard.Disabled() {
+		klog.Infof("sharding enabled: shard %d of %d (pod %q)", shard.ShardID, shard.NumShards(), podName)
+	}
+
+	return shard, nil
 }
 
 func setupReconciler(mgr ctrl.Manager, enabled []string, r Reconciler, started []string) ([]string, error) {
@@ -397,7 +465,49 @@ func prePopulateFunctionConfigStore(reader client.Reader, store *functionconfigs
 	klog.Infof("FunctionConfig store pre-populated with %d configs", len(fcList.Items))
 }
 
-// --- Helpers ---
+// --- Helper functions ---
+
+// controllerStatefulSetName derives the StatefulSet name from the pod name.
+// For StatefulSet pods named "porch-controllers-0", "porch-controllers-1", etc.,
+// returns "porch-controllers". For non-StatefulSet pods, returns the pod name as-is.
+func controllerStatefulSetName() (string, error) {
+	podName := sharding.PodNameFromEnv()
+	if podName == "" {
+		return "", fmt.Errorf("pod name not available")
+	}
+	// StatefulSet pod names are "name-ordinal". Extract the name part.
+	if i := strings.LastIndex(podName, "-"); i > 0 {
+		if _, err := strconv.Atoi(podName[i+1:]); err == nil {
+			// Valid ordinal suffix: this is a StatefulSet pod.
+			return podName[:i], nil
+		}
+	}
+	// Not a StatefulSet pod; use the pod name as the workload name.
+	return podName, nil
+}
+
+// controllerNamespace reads the ServiceAccount namespace file injected into every pod.
+// This is the authoritative source for the pod's own namespace.
+func controllerNamespace() (string, error) {
+	ns, err := readNamespaceFile()
+	if err != nil {
+		return "", fmt.Errorf("read namespace from ServiceAccount: %w", err)
+	}
+	if ns = strings.TrimSpace(ns); ns != "" {
+		return ns, nil
+	}
+	return "", fmt.Errorf("namespace file is empty")
+}
+
+// readNamespaceFile reads the ServiceAccount namespace file.
+// Extracted for testability; can be mocked in tests.
+var readNamespaceFile = func() (string, error) {
+	b, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
 
 func buildReconcilerMap(reconcilers ...Reconciler) map[string]Reconciler {
 	m := make(map[string]Reconciler, len(reconcilers))

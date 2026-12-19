@@ -68,6 +68,7 @@ func (r *PackageRevisionReconciler) reconcileSource(ctx context.Context, pr *por
 	// TODO: CreateNewDraft always receives lifecycle=Draft — consider removing the lifecycle parameter from the interface.
 	draft, err := r.ContentAccess.CreateNewDraft(ctx, repoKey, pr.Spec.PackageName, pr.Spec.WorkspaceName, string(porchv1alpha2.PackageRevisionLifecycleDraft))
 	if err != nil {
+		// The repository may not be open yet (controller just started); that is retried like action errors.
 		return r.requeueOrFailOperation(ctx, pr, sourceOperationType, pkgerrors.Wrapf(err, "create draft"))
 	}
 

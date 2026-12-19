@@ -3,6 +3,7 @@ package packagerevision
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
+	"github.com/kptdev/porch/controllers/sharding"
 	mockclient "github.com/kptdev/porch/test/mockery/mocks/external/sigs.k8s.io/controller-runtime/pkg/client"
 	mockprrstore "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/prrstore"
 	mockrepository "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/repository"
@@ -84,6 +86,7 @@ func newTestReconciler(t *testing.T, mockClient *mockclient.MockClient, cache *m
 		ContentAccess: cache,
 		Cfg:           cfg,
 		GCfg:          gcfg,
+		Shard:         sharding.NewSharding(0, 1), // Start with sharding disabled
 	}
 }
 
@@ -1841,4 +1844,45 @@ func TestPersistAndSyncKptfileDiscardsSupersededPartialOutput(t *testing.T) {
 		map[string]string{"Kptfile": withGate}, "v-base")
 
 	assert.Equal(t, "v-base", writtenAgainst)
+}
+
+func handoffPR(name, repo string, generation int64, ready, rendered metav1.ConditionStatus) porchv1alpha2.PackageRevision {
+	pr := porchv1alpha2.PackageRevision{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: name, Generation: generation},
+		Spec:       porchv1alpha2.PackageRevisionSpec{RepositoryName: repo},
+	}
+	for t, st := range map[string]metav1.ConditionStatus{porchv1alpha2.ConditionReady: ready, porchv1alpha2.ConditionRendered: rendered} {
+		pr.Status.Conditions = append(pr.Status.Conditions, metav1.Condition{Type: t, Status: st, ObservedGeneration: generation})
+	}
+	return pr
+}
+
+// After a shard-count change only unsettled revisions of gained repositories are re-queued.
+func TestGainedUnsettledRevisions(t *testing.T) {
+	shard := sharding.NewSharding(0, 2)
+	var gainedRepo, keptRepo string
+	for i := 0; gainedRepo == "" || keptRepo == ""; i++ {
+		name := fmt.Sprintf("repo-%d", i)
+		switch {
+		case !shard.OwnedAt("ns", name, 2) && shard.OwnedAt("ns", name, 3):
+			gainedRepo = name
+		case shard.OwnedAt("ns", name, 2) && shard.OwnedAt("ns", name, 3):
+			keptRepo = name
+		}
+	}
+	settled := handoffPR("settled", gainedRepo, 2, metav1.ConditionTrue, metav1.ConditionTrue)
+	pending := handoffPR("pending", gainedRepo, 2, metav1.ConditionFalse, metav1.ConditionTrue)
+	stale := handoffPR("stale-generation", gainedRepo, 2, metav1.ConditionTrue, metav1.ConditionTrue)
+	stale.Generation = 3
+	deleting := handoffPR("deleting", gainedRepo, 2, metav1.ConditionTrue, metav1.ConditionTrue)
+	deleting.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+	kept := handoffPR("kept-owner", keptRepo, 2, metav1.ConditionFalse, metav1.ConditionFalse)
+
+	got := gainedUnsettledRevisions(shard, []porchv1alpha2.PackageRevision{settled, pending, stale, deleting, kept}, 2, 3)
+
+	var names []string
+	for _, pr := range got {
+		names = append(names, pr.Name)
+	}
+	assert.ElementsMatch(t, []string{"pending", "stale-generation", "deleting"}, names)
 }

@@ -18,9 +18,11 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/kptdev/porch/api/porch/key"
 	porchapi "github.com/kptdev/porch/api/porch/v1alpha1"
+	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
 	"github.com/kptdev/porch/pkg/repository"
 	mockcachetypes "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/cache/types"
@@ -29,6 +31,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 // --- NewAccessor ---
@@ -613,4 +619,107 @@ func TestIsKnownLifecycle(t *testing.T) {
 	assert.True(t, isKnownLifecycle("DeletionProposed"))
 	assert.False(t, isKnownLifecycle(""))
 	assert.False(t, isKnownLifecycle("Bogus"))
+}
+
+// --- reads of repositories this process has not opened ---
+
+func unownedPR(lifecycle porchv1alpha2.PackageRevisionLifecycle, selfLock *porchv1alpha2.Locator) *porchv1alpha2.PackageRevision {
+	prKey := key.PackageRevisionKey{PkgKey: key.PackageKey{RepoKey: testRepoKey, Package: testPkg}, WorkspaceName: testWS}
+	published := metav1.NewTime(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
+	return &porchv1alpha2.PackageRevision{
+		ObjectMeta: metav1.ObjectMeta{Namespace: testRepoKey.Namespace, Name: prKey.K8SName()},
+		Spec:       porchv1alpha2.PackageRevisionSpec{RepositoryName: testRepoKey.Name, PackageName: testPkg, WorkspaceName: testWS, Lifecycle: lifecycle},
+		Status:     porchv1alpha2.PackageRevisionStatus{Revision: 3, SelfLock: selfLock, PublishedBy: "alice", PublishedAt: &published},
+	}
+}
+
+func unownedAccessor(t *testing.T, store *mockprrstore.MockPRRStore, objs ...client.Object) *accessor {
+	scheme := runtime.NewScheme()
+	require.NoError(t, porchv1alpha2.AddToScheme(scheme))
+	mockCache := mockcachetypes.NewMockCache(t)
+	mockGetRepoNotFound(mockCache)
+	return NewAccessor(mockCache, store, WithUnownedReads(fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build(), func(string, string) bool { return false })).(*accessor)
+}
+
+var testSelfLock = &porchv1alpha2.Locator{Type: "git", Git: &porchv1alpha2.GitLock{
+	Repo: "https://example.com/blueprints.git", Directory: testPkg, Ref: testPkg + "/v3", Commit: "abc123",
+}}
+
+func TestGetPackageContent_UnownedPublishedReadsStoreAndStatus(t *testing.T) {
+	store := mockprrstore.NewMockPRRStore(t)
+	pr := unownedPR(porchv1alpha2.PackageRevisionLifecyclePublished, testSelfLock)
+	files := map[string]string{"Kptfile": "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: " + testPkg + "\n", "cm.yaml": "x"}
+	store.EXPECT().GetResources(mock.Anything, mock.MatchedBy(func(k key.PackageRevisionKey) bool {
+		return k.K8SName() == pr.Name && k.K8SNS() == pr.Namespace
+	})).Return(files, nil)
+
+	content, err := unownedAccessor(t, store, pr).GetPackageContent(context.Background(), testRepoKey, testPkg, testWS)
+	require.NoError(t, err)
+
+	got, err := content.GetResourceContents(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, files, got)
+	assert.Equal(t, string(porchv1alpha2.PackageRevisionLifecyclePublished), content.Lifecycle(context.Background()))
+	assert.Equal(t, 3, content.Key().Revision)
+
+	upstream, lock, err := content.GetLock(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "abc123", lock.Git.Commit)
+	assert.Equal(t, testSelfLock.Git.Ref, upstream.Git.Ref)
+	assert.Equal(t, testSelfLock.Git.Repo, upstream.Git.Repo)
+
+	when, by := content.GetCommitInfo()
+	assert.Equal(t, "alice", by)
+	assert.False(t, when.IsZero())
+}
+
+// Drafts and missing revisions keep waiting for their own repository: only published revisions are served.
+func TestGetPackageContent_UnownedNotPublishedOrMissingKeepsNotFound(t *testing.T) {
+	for name, objs := range map[string][]client.Object{
+		"draft":   {unownedPR(porchv1alpha2.PackageRevisionLifecycleDraft, testSelfLock)},
+		"missing": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := unownedAccessor(t, mockprrstore.NewMockPRRStore(t), objs...).GetPackageContent(context.Background(), testRepoKey, testPkg, testWS)
+			assert.ErrorIs(t, err, repository.ErrRepositoryNotFound)
+		})
+	}
+}
+
+// Before the owning controller has synced, the lock or content may be missing; that is retryable, not empty.
+func TestGetPackageContent_UnownedNotReady(t *testing.T) {
+	_, err := unownedAccessor(t, mockprrstore.NewMockPRRStore(t), unownedPR(porchv1alpha2.PackageRevisionLifecyclePublished, nil)).
+		GetPackageContent(context.Background(), testRepoKey, testPkg, testWS)
+	assert.ErrorIs(t, err, repository.ErrContentNotReady)
+	assert.True(t, repository.IsTransientError(err))
+
+	store := mockprrstore.NewMockPRRStore(t)
+	store.EXPECT().GetResources(mock.Anything, mock.Anything).Return(map[string]string{}, nil)
+	content, err := unownedAccessor(t, store, unownedPR(porchv1alpha2.PackageRevisionLifecyclePublished, testSelfLock)).
+		GetPackageContent(context.Background(), testRepoKey, testPkg, testWS)
+	require.NoError(t, err)
+	_, err = content.GetResourceContents(context.Background())
+	assert.ErrorIs(t, err, repository.ErrContentNotReady)
+}
+
+// Without the option, a repository that is not open stays an error, as before.
+func TestGetPackageContent_UnownedReadsOff(t *testing.T) {
+	mockCache := mockcachetypes.NewMockCache(t)
+	mockGetRepoNotFound(mockCache)
+	_, err := NewAccessor(mockCache, mockprrstore.NewMockPRRStore(t)).GetPackageContent(context.Background(), testRepoKey, testPkg, testWS)
+	assert.ErrorIs(t, err, repository.ErrRepositoryNotFound)
+}
+
+// A shard still opening its own repository keeps waiting for it rather than reading through the fallback.
+func TestGetPackageContent_OwnedRepositoryIsNotReadThroughFallback(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, porchv1alpha2.AddToScheme(scheme))
+	mockCache := mockcachetypes.NewMockCache(t)
+	mockGetRepoNotFound(mockCache)
+	reader := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(unownedPR(porchv1alpha2.PackageRevisionLifecyclePublished, testSelfLock)).Build()
+	cc := NewAccessor(mockCache, mockprrstore.NewMockPRRStore(t), WithUnownedReads(reader, func(string, string) bool { return true }))
+
+	_, err := cc.GetPackageContent(context.Background(), testRepoKey, testPkg, testWS)
+	assert.ErrorIs(t, err, repository.ErrRepositoryNotFound)
 }
