@@ -2,7 +2,7 @@ module github.com/kptdev/porch
 
 go 1.26.12
 
-replace k8s.io/apiserver v0.37.0 => ./third_party/k8s.io/apiserver-v0.37.0
+replace k8s.io/apiserver v0.37.4 => ./third_party/k8s.io/apiserver-v0.37.4
 
 require (
 	cel.dev/cel-go v0.33.4
@@ -53,15 +53,15 @@ require (
 	google.golang.org/grpc v1.85.1
 	google.golang.org/protobuf v1.36.12
 	gopkg.in/yaml.v3 v3.0.1
-	k8s.io/api v0.37.0
-	k8s.io/apimachinery v0.37.0
-	k8s.io/apiserver v0.37.0
-	k8s.io/cli-runtime v0.37.0
-	k8s.io/client-go v0.37.0
-	k8s.io/component-base v0.37.0
+	k8s.io/api v0.37.4
+	k8s.io/apimachinery v0.37.4
+	k8s.io/apiserver v0.37.4
+	k8s.io/cli-runtime v0.37.4
+	k8s.io/client-go v0.37.4
+	k8s.io/component-base v0.37.4
 	k8s.io/klog/v2 v2.140.0
-	k8s.io/kube-aggregator v0.37.0
-	k8s.io/kubectl v0.37.0
+	k8s.io/kube-aggregator v0.37.4
+	k8s.io/kubectl v0.37.4
 	k8s.io/utils v0.0.0-20260626114624-be93311217bd
 	sigs.k8s.io/controller-runtime v0.25.3
 	sigs.k8s.io/kustomize/kyaml v0.21.2
@@ -175,7 +175,7 @@ require (
 	go.etcd.io/etcd/api/v3 v3.7.0 // indirect
 	go.etcd.io/etcd/client/pkg/v3 v3.7.0 // indirect
 	go.etcd.io/etcd/client/v3 v3.7.0 // indirect
-	go.mongodb.org/mongo-driver/v2 v2.6.0 // indirect
+	go.mongodb.org/mongo-driver/v2 v2.11.0 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.2 // indirect
 	go.opentelemetry.io/contrib/propagators/aws v1.48.0 // indirect
 	go.opentelemetry.io/contrib/propagators/b3 v1.48.0 // indirect
@@ -215,10 +215,10 @@ require (
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1 // indirect
 	gopkg.in/warnings.v0 v0.1.2 // indirect
 	gopkg.in/yaml.v2 v2.4.0 // indirect
-	k8s.io/apiextensions-apiserver v0.37.0 // indirect
-	k8s.io/kms v0.37.0 // indirect
+	k8s.io/apiextensions-apiserver v0.37.4 // indirect
+	k8s.io/kms v0.37.4 // indirect
 	k8s.io/kube-openapi v0.0.0-20260721132016-d427ff9ee9ad // indirect
-	k8s.io/streaming v0.37.0 // indirect
+	k8s.io/streaming v0.37.4 // indirect
 	sigs.k8s.io/apiserver-network-proxy/konnectivity-client v0.36.0 // indirect
 	sigs.k8s.io/cli-utils v0.37.2 // indirect
 	sigs.k8s.io/json v0.0.0-20250730193827-2d320260d730 // indirect
