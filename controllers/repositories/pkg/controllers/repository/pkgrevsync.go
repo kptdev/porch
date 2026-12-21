@@ -123,6 +123,9 @@ func (r *RepositoryReconciler) applyDesiredPackageRevisions(ctx context.Context,
 	managed := 0
 	var failures []packageRevisionSyncFailure
 	latestByName := computeLatestRevisions(ctx, pkgRevs)
+	// The last sync may have failed to seed a package that was already seeded, so check them all again.
+	lastSync := findPkgRevSyncCondition(repo)
+	lastSyncFailed := lastSync != nil && lastSync.Status == metav1.ConditionFalse
 
 	for _, pkgRev := range pkgRevs {
 		name := pkgRev.KubeObjectName()
@@ -139,7 +142,7 @@ func (r *RepositoryReconciler) applyDesiredPackageRevisions(ctx context.Context,
 		}
 
 		managed++
-		if err := r.applyDesiredPackageRevision(ctx, repo, pkgRev, ex, latestByName[name], v1Meta[name]); err != nil {
+		if err := r.applyDesiredPackageRevision(ctx, repo, pkgRev, ex, latestByName[name], v1Meta[name], lastSyncFailed); err != nil {
 			// Retried on the next sync.
 			failures = append(failures, packageRevisionSyncFailure{Name: name, Err: err})
 		}
@@ -149,9 +152,10 @@ func (r *RepositoryReconciler) applyDesiredPackageRevisions(ctx context.Context,
 }
 
 // applyDesiredPackageRevision creates or updates the PackageRevision for pkgRev.
-// ex is the existing PackageRevision, or nil if there is none.
+// ex is the existing PackageRevision, or nil if there is none. reseed checks the seed
+// fields again even if ex is already seeded.
 func (r *RepositoryReconciler) applyDesiredPackageRevision(ctx context.Context, repo *configapi.Repository, pkgRev repository.PackageRevision,
-	ex *porchv1alpha2.PackageRevision, isLatest bool, v1Meta metav1.ObjectMeta) error {
+	ex *porchv1alpha2.PackageRevision, isLatest bool, v1Meta metav1.ObjectMeta, reseed bool) error {
 	log := log.FromContext(ctx)
 	isUpdate := ex != nil
 	desired := buildPackageRevision(ctx, repo, pkgRev, isLatest)
@@ -169,8 +173,14 @@ func (r *RepositoryReconciler) applyDesiredPackageRevision(ctx context.Context, 
 	}
 
 	// applySeedFields reads the Kptfile from git, so skip it when already seeded.
-	if !repoFieldsUpToDate || !isSeeded(ex) {
-		if err := r.applySeedFields(ctx, pkgRev, desired, v1Meta); err != nil {
+	if !repoFieldsUpToDate || !isSeeded(ex) || reseed {
+		current := desired
+		if repoFieldsUpToDate && isSeeded(ex) {
+			// Compare against the live object, so seed fields that already match are not patched.
+			current = ex.DeepCopy()
+			current.TypeMeta = desired.TypeMeta
+		}
+		if err := r.applySeedFields(ctx, pkgRev, current, v1Meta); err != nil {
 			return err
 		}
 	}
@@ -251,8 +261,9 @@ func (r *RepositoryReconciler) applySeedFields(ctx context.Context, pkgRev repos
 	lifecycle := porchv1alpha2.PackageRevisionLifecycle(pkgRev.Lifecycle(ctx))
 	kf, err := pkgRev.GetKptfile(ctx)
 	if err != nil {
-		// Proceed with an empty Kptfile; seed fields degrade to defaults.
-		log.V(3).Info("Could not read Kptfile for seeding", "name", crd.Name, "err", err)
+		// Seeding defaults would set status.revision, and later syncs would skip the package as seeded.
+		log.Error(err, "Failed to read Kptfile for seeding", "name", crd.Name)
+		return fmt.Errorf("failed to read Kptfile for seeding: %w", err)
 	}
 
 	desiredReadinessGates := porchv1alpha2.KptfileToReadinessGates(kf)

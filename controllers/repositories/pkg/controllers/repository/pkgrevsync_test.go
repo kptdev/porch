@@ -16,6 +16,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -91,6 +92,7 @@ type fakePackageRevision struct {
 	key          key.PackageRevisionKey
 	lifecycle    porchv1alpha1.PackageRevisionLifecycle
 	kptfile      kptfilev1.KptFile
+	kptfileErr   error
 	upstreamLock kptfilev1.Locator
 	selfLock     kptfilev1.Locator
 	commitTime   time.Time
@@ -133,7 +135,7 @@ func (f *fakePackageRevision) GetUpstreamLock(_ context.Context) (kptfilev1.Upst
 	return kptfilev1.Upstream{}, f.upstreamLock, nil
 }
 func (f *fakePackageRevision) GetKptfile(_ context.Context) (kptfilev1.KptFile, error) {
-	return f.kptfile, nil
+	return f.kptfile, f.kptfileErr
 }
 func (f *fakePackageRevision) GetLock(_ context.Context) (kptfilev1.Upstream, kptfilev1.Locator, error) {
 	return kptfilev1.Upstream{}, f.selfLock, nil
@@ -489,6 +491,10 @@ func TestSyncPackageRevisions(t *testing.T) {
 		}
 	}
 
+	unreadablePkgRev := newFakePkgRev("unreadable-pkg", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
+	unreadablePkgRev.key.Revision = 1
+	unreadablePkgRev.kptfileErr = errors.New("object not found")
+
 	// Pre-build the "up to date" resource for the skip test
 	upToDatePR := buildPackageRevision(ctx, repo, draftPkgRev, false)
 
@@ -664,6 +670,16 @@ func TestSyncPackageRevisions(t *testing.T) {
 			},
 		},
 		{
+			name:           "unreadable Kptfile reported as failure and nothing is seeded",
+			expectTotal:    1,
+			expectFailures: []string{"my-repo.unreadable-pkg.v1"},
+			pkgRevs:        []repository.PackageRevision{unreadablePkgRev},
+			setupMocks: func(t *testing.T, m *mockclient.MockClient) {
+				mockListReturning(m, nil)
+				mockApplySuccess(t, m)
+			},
+		},
+		{
 			name:        "seed conflict (fields owned by the PR controller) is not a failure",
 			expectTotal: 1,
 			pkgRevs:     []repository.PackageRevision{seedPkgRev},
@@ -730,6 +746,62 @@ func TestAddInvalidWorkspaceFailures(t *testing.T) {
 	require.Len(t, result.Failures, 1)
 	assert.Equal(t, "my-repo.bad-pkg.invalid_1", result.Failures[0].Name)
 	assert.ErrorContains(t, result.Failures[0].Err, `invalid workspace name "invalid_1"`)
+}
+
+// TestSyncPackageRevisionsReseedsAfterFailedSync covers a seed failure on a package that already
+// has status.revision and up-to-date repo-owned fields: only the condition shows it needs seeding.
+func TestSyncPackageRevisionsReseedsAfterFailedSync(t *testing.T) {
+	ctx := t.Context()
+
+	pkgRev := newFakePkgRev("seeded-pkg", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
+	pkgRev.key.Revision = 1
+	pkgRev.meta = metav1.ObjectMeta{Labels: map[string]string{"team": "networking"}}
+
+	tests := []struct {
+		name        string
+		lastSync    metav1.ConditionStatus
+		labelSeeded bool
+		seedErr     error
+		expectPatch bool
+	}{
+		{name: "seeds the missing label after a failed sync", lastSync: metav1.ConditionFalse, expectPatch: true},
+		{name: "reports the failure again if seeding still fails", lastSync: metav1.ConditionFalse, seedErr: errors.New("webhook denied"), expectPatch: true},
+		{name: "does not patch a matching package after a failed sync", lastSync: metav1.ConditionFalse, labelSeeded: true},
+		{name: "skips seeded packages after a clean sync", lastSync: metav1.ConditionTrue},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := newTestRepo()
+			repo.Status.Conditions = []metav1.Condition{{Type: configapi.RepositoryPackageRevisionsSynced, Status: tt.lastSync}}
+
+			existing := buildPackageRevision(ctx, repo, pkgRev, true)
+			existing.TypeMeta = metav1.TypeMeta{} // typed List results have no TypeMeta
+			existing.Status.Revision = 1
+			if tt.labelSeeded {
+				existing.Labels["team"] = "networking"
+			}
+
+			mockClient := mockclient.NewMockClient(t)
+			mockListReturning(mockClient, []porchv1alpha2.PackageRevision{*existing})
+			if tt.expectPatch {
+				mockClient.EXPECT().Patch(mock.Anything, mock.MatchedBy(func(pr *porchv1alpha2.PackageRevision) bool {
+					return pr.Kind == "PackageRevision" && pr.Labels["team"] == "networking"
+				}), mock.Anything, mock.Anything).Return(tt.seedErr).Once()
+			}
+
+			r := &RepositoryReconciler{Client: mockClient}
+			result, err := r.syncPackageRevisions(ctx, repo, []repository.PackageRevision{pkgRev}, nil)
+
+			require.NoError(t, err)
+			if tt.seedErr != nil {
+				require.Len(t, result.Failures, 1)
+				assert.ErrorIs(t, result.Failures[0].Err, tt.seedErr)
+				return
+			}
+			assert.Empty(t, result.Failures)
+		})
+	}
 }
 
 // --- Tests: applyPackageRevision ---
