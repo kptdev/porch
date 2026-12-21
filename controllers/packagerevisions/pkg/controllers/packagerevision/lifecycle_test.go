@@ -37,6 +37,7 @@ import (
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
 	"github.com/kptdev/porch/pkg/repository"
 	mockclient "github.com/kptdev/porch/test/mockery/mocks/external/sigs.k8s.io/controller-runtime/pkg/client"
+	mockprrstore "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/prrstore"
 	mockrepository "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/repository"
 )
 
@@ -280,6 +281,100 @@ func TestReconcileLifecycleTransitionRenderFailed(t *testing.T) {
 			} else {
 				assert.Equal(t, ctrl.Result{}, result)
 			}
+		})
+	}
+}
+
+// TestReconcileRendersSourceContentAfterSpecLeftDraft tests source content renders before the lifecycle advances.
+func TestReconcileRendersSourceContentAfterSpecLeftDraft(t *testing.T) {
+	tests := []struct {
+		name     string
+		desired  porchv1alpha2.PackageRevisionLifecycle
+		current  string
+		rendered metav1.ConditionStatus
+		next     string
+	}{
+		{"Proposed before the source render", porchv1alpha2.PackageRevisionLifecycleProposed, "Draft", metav1.ConditionUnknown, "Proposed"},
+		{"Published after the source render failed", porchv1alpha2.PackageRevisionLifecyclePublished, "Draft", metav1.ConditionFalse, "Proposed"},
+		{"Published while the content is Proposed", porchv1alpha2.PackageRevisionLifecyclePublished, "Proposed", metav1.ConditionUnknown, "Published"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "test-pr", Namespace: "default"}}
+			renderedResources := map[string]string{"Kptfile": "rendered"}
+
+			stored := &porchv1alpha2.PackageRevision{
+				ObjectMeta: readyObjectMeta("test-pr", "default", "my-repo"),
+				Spec: porchv1alpha2.PackageRevisionSpec{
+					PackageName:    "my-pkg",
+					RepositoryName: "my-repo",
+					WorkspaceName:  "ws-1",
+					Lifecycle:      tt.desired,
+					Source: &porchv1alpha2.PackageSource{CloneFrom: &porchv1alpha2.UpstreamPackage{
+						UpstreamRef: &porchv1alpha2.PackageRevisionRef{Name: "upstream.pkg.v1"},
+					}},
+				},
+				Status: porchv1alpha2.PackageRevisionStatus{
+					CreationSource: "clone",
+					Conditions: []metav1.Condition{
+						renderedCondition(1, tt.rendered, porchv1alpha2.ReasonPending, "awaiting render"),
+					},
+				},
+			}
+			readStored := func(_ context.Context, _ types.NamespacedName, obj client.Object, _ ...client.GetOption) {
+				*obj.(*porchv1alpha2.PackageRevision) = *stored.DeepCopy()
+			}
+
+			mockClient := mockclient.NewMockClient(t)
+			mockClient.EXPECT().Get(mock.Anything, req.NamespacedName, mock.AnythingOfType("*v1alpha2.PackageRevision")).Run(readStored).Return(nil)
+			mockReader := mockclient.NewMockReader(t)
+			mockReader.EXPECT().Get(mock.Anything, req.NamespacedName, mock.AnythingOfType("*v1alpha2.PackageRevision")).Run(readStored).Return(nil)
+
+			mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+			mockStatusWriter.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything, mock.Anything).
+				Run(func(_ context.Context, obj client.Object, _ client.Patch, _ ...client.SubResourcePatchOption) {
+					for _, c := range obj.(*porchv1alpha2.PackageRevision).Status.Conditions {
+						apimeta.SetStatusCondition(&stored.Status.Conditions, c)
+					}
+				}).Return(nil)
+			mockClient.EXPECT().Status().Return(mockStatusWriter)
+
+			mockContent := mockrepository.NewMockPackageContent(t)
+			mockContent.EXPECT().Lifecycle(mock.Anything).Return(tt.current)
+			setupMockContentDefaults(mockContent)
+			updatedContent := mockrepository.NewMockPackageContent(t)
+			updatedContent.EXPECT().Lifecycle(mock.Anything).Return(tt.next).Maybe()
+			setupMockContentDefaults(updatedContent)
+
+			mockCache := mockrepository.NewMockPackageContentAccess(t)
+			mockCache.EXPECT().GetPackageContent(mock.Anything, mock.Anything, "my-pkg", "ws-1").Return(mockContent, nil)
+			mockCache.EXPECT().UpdateLifecycle(mock.Anything, mock.Anything, "my-pkg", "ws-1", tt.next).
+				Run(func(context.Context, key.RepositoryKey, string, string, string) {
+					assert.True(t, apimeta.IsStatusConditionTrue(stored.Status.Conditions, porchv1alpha2.ConditionRendered),
+						"lifecycle advanced before the content rendered")
+				}).Return(updatedContent, nil).Once()
+
+			mockPRRStore := mockprrstore.NewMockPRRStore(t)
+			mockPRRStore.EXPECT().GetResourceVersion(mock.Anything, mock.Anything).Return("v1", nil)
+			mockPRRStore.EXPECT().WriteResourcesIfUnchanged(mock.Anything, mock.Anything, renderedResources, "v1").Return("v2", false, nil).Once()
+
+			mockCache.EXPECT().GetMainPackageContent(mock.Anything, mock.Anything, "my-pkg", "ws-1").Return(mockMainContent(t), nil).Maybe()
+			mockClient.EXPECT().Get(mock.Anything, types.NamespacedName{Namespace: "default", Name: "my-repo"}, mock.AnythingOfType("*v1alpha1.Repository")).
+				Return(apierrors.NewNotFound(schema.GroupResource{}, "my-repo")).Maybe()
+			mockClient.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+			mockClient.EXPECT().List(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevisionList"), mock.Anything, mock.Anything).Return(nil).Maybe()
+
+			r := newTestReconciler(t, mockClient, mockCache)
+			r.GCfg.LifecyclePolicy.AllowDirectPublicationFromDraft = false
+			r.Renderer = &mockRenderer{resources: renderedResources}
+			r.PRRStore = mockPRRStore
+			r.apiReader = mockReader
+
+			_, err := r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			assert.True(t, apimeta.IsStatusConditionTrue(stored.Status.Conditions, porchv1alpha2.ConditionRendered))
 		})
 	}
 }

@@ -248,7 +248,6 @@ type finalizeHarness struct {
 	draft         *fakeDraftSlim
 	readyPatches  []porchv1alpha2.PackageRevisionStatus
 	renderPatches []porchv1alpha2.PackageRevisionStatus
-	renderErr     error
 	markerVisible bool
 }
 
@@ -273,7 +272,7 @@ func newFinalizeHarness(t *testing.T) *finalizeHarness {
 			for _, o := range opts {
 				if fo, ok := o.(client.FieldOwner); ok && string(fo) == fieldManagerPRControllerRender {
 					h.renderPatches = append(h.renderPatches, st)
-					return h.renderErr
+					return nil
 				}
 			}
 			h.readyPatches = append(h.readyPatches, st)
@@ -299,8 +298,12 @@ func (h *finalizeHarness) run(t *testing.T, creationSource, hash string) (*ctrl.
 }
 
 func readyOf(st porchv1alpha2.PackageRevisionStatus) metav1.Condition {
+	return conditionOf(st, porchv1alpha2.ConditionReady)
+}
+
+func conditionOf(st porchv1alpha2.PackageRevisionStatus, conditionType string) metav1.Condition {
 	for _, c := range st.Conditions {
-		if c.Type == porchv1alpha2.ConditionReady {
+		if c.Type == conditionType {
 			return c
 		}
 	}
@@ -338,12 +341,10 @@ func TestFinalizeDraftSuccess(t *testing.T) {
 			assert.Equal(t, metav1.ConditionFalse, ready.Status)
 			assert.Equal(t, porchv1alpha2.ReasonPending, ready.Reason)
 			assert.Equal(t, "awaiting render", ready.Message)
-			require.Len(t, h.renderPatches, 1)
-			require.Len(t, h.renderPatches[0].Conditions, 1)
-			rendered := h.renderPatches[0].Conditions[0]
-			assert.Equal(t, porchv1alpha2.ConditionRendered, rendered.Type)
+			rendered := conditionOf(h.readyPatches[0], porchv1alpha2.ConditionRendered)
 			assert.Equal(t, metav1.ConditionUnknown, rendered.Status)
 			assert.Equal(t, "awaiting render", rendered.Message)
+			assert.Empty(t, h.renderPatches)
 		})
 	}
 }
@@ -388,27 +389,31 @@ func TestFinalizeDraftReadBackFails(t *testing.T) {
 	assert.Equal(t, &ctrl.Result{RequeueAfter: reconciledRetryInterval}, result)
 	require.Len(t, h.readyPatches, 1)
 	assert.Equal(t, "init", h.readyPatches[0].CreationSource)
-	assert.Len(t, h.renderPatches, 1)
+	assert.Equal(t, metav1.ConditionUnknown, conditionOf(h.readyPatches[0], porchv1alpha2.ConditionRendered).Status)
 }
 
-// TestFinalizeDraftRenderMarkerFails checks that failing to set Rendered=Unknown is
-// best effort: the operation still succeeds and requeues for render.
-func TestFinalizeDraftRenderMarkerFails(t *testing.T) {
+// TestFinalizeDraftInvalidatesPreviousRender checks that a subpackage operation on a package
+// that was already Rendered=True never leaves the new hash next to the old Rendered=True:
+// the one patch that records the hash also sets Rendered=Unknown.
+func TestFinalizeDraftInvalidatesPreviousRender(t *testing.T) {
 	h := newFinalizeHarness(t)
-	h.renderErr = errors.New("conflict")
-	content := mockrepository.NewMockPackageContent(t)
-	content.EXPECT().Lifecycle(mock.Anything).Return("Draft").Maybe()
-	setupMockContentDefaults(content)
+	h.pr.Status.Conditions = []metav1.Condition{
+		renderedCondition(h.pr.Generation, metav1.ConditionTrue, porchv1alpha2.ReasonRendered, ""),
+	}
 	h.cache.EXPECT().CloseDraft(mock.Anything, testRepoKey, h.draft, 0).Return(nil)
-	h.cache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(content, nil)
+	h.cache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(nil, errors.New("cache miss"))
 
-	result, err := h.run(t, "init", "")
+	_, err := h.run(t, "", "sha256:abc")
 
 	require.NoError(t, err)
-	assert.Equal(t, &ctrl.Result{RequeueAfter: reconciledRetryInterval}, result)
-	assert.Len(t, h.renderPatches, 1)
+	for _, patch := range append(h.readyPatches, h.renderPatches...) {
+		if patch.LastSubpackageOperationHash == "sha256:abc" {
+			assert.Equal(t, metav1.ConditionUnknown, conditionOf(patch, porchv1alpha2.ConditionRendered).Status,
+				"the patch recording the hash must also invalidate the previous render")
+		}
+	}
+	require.NotEmpty(t, h.readyPatches)
 }
-
 // TestFinalizeDraftMarkerNotConfirmed checks the committed-but-unconfirmed path: within the
 // deadline it requeues in the transient-retry state and keeps the marker; past the deadline
 // it fails. Each case waits out the in-reconcile readback window (statusReadbackDeadline).

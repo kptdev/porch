@@ -16,8 +16,6 @@ package packagerevision
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"path"
 	"strings"
@@ -27,10 +25,10 @@ import (
 	porchapi "github.com/kptdev/porch/api/porch"
 	"github.com/kptdev/porch/api/porch/key"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
+	"github.com/kptdev/porch/controllers/packagerevisions/pkg/webhooks"
 	pkgerrors "github.com/pkg/errors"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log"
-	"sigs.k8s.io/kustomize/kyaml/yaml"
 )
 
 // reconcileSubpackageOperation handles a one-time subpackage operation from spec.
@@ -92,7 +90,7 @@ func (r *PackageRevisionReconciler) reconcileSubpackageOperation(ctx context.Con
 	}
 
 	// having separate lines for assign & return ensures err is available to the deferred telemetry call above
-	result, err := r.finalizeDraftAndUpdateStatus(ctx, pr, repoKey, draft, parentResources, "", r.getSubpackageOperationHash(pr))
+	result, err := r.finalizeDraftAndUpdateStatus(ctx, pr, repoKey, draft, parentResources, "", webhooks.SubpackageOperationHash(pr.Spec.SubpackageOperation))
 	return result, err
 }
 
@@ -223,7 +221,7 @@ func (r *PackageRevisionReconciler) shouldSkipSubpackageOperation(pr *porchv1alp
 		return true
 	}
 
-	subpackageOperationHash := r.getSubpackageOperationHash(pr)
+	subpackageOperationHash := webhooks.SubpackageOperationHash(pr.Spec.SubpackageOperation)
 
 	if subpackageOperationHash == "" {
 		return false
@@ -234,26 +232,6 @@ func (r *PackageRevisionReconciler) shouldSkipSubpackageOperation(pr *porchv1alp
 	}
 
 	return false
-}
-
-// getSubpackageOperationHash returns a hash of spec.subpackageOperation for idempotency.
-// The hash covers the spec struct as stored in the CR — it does not resolve upstream
-// content. If upstreamRef points to a draft PackageRevision whose content is mutated
-// without changing its name, the hash is unchanged and the operation is skipped.
-// To force re-execution, change any field in spec.subpackageOperation (e.g. point
-// upstreamRef at a new revision).
-func (r *PackageRevisionReconciler) getSubpackageOperationHash(pr *porchv1alpha2.PackageRevision) string {
-	if pr.Spec.SubpackageOperation == nil {
-		return pr.Status.LastSubpackageOperationHash
-	}
-
-	subpackageOperationBytes, err := yaml.Marshal(pr.Spec.SubpackageOperation)
-	if err != nil {
-		return ""
-	}
-
-	subpackageOperationHash := sha256.Sum256(subpackageOperationBytes)
-	return "sha256:" + hex.EncodeToString(subpackageOperationHash[:])
 }
 
 func (r *PackageRevisionReconciler) parentSubpackageFound(subpackageDir, resourceKey string) string {

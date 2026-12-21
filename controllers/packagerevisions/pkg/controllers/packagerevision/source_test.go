@@ -1409,8 +1409,8 @@ func TestSourceSuccessDoesNotWriteSubpackageHash(t *testing.T) {
 			if s.CreationSource != "" {
 				capturedStatus = s
 			}
-		}).Return(nil).Times(2)
-	mockClient.EXPECT().Status().Return(mockStatusWriter).Times(2)
+		}).Return(nil).Once()
+	mockClient.EXPECT().Status().Return(mockStatusWriter).Once()
 
 	// updateStatusWithRetry Get — return PR with CreationSource set to confirm patch landed.
 	mockClient.EXPECT().Get(mock.Anything, types.NamespacedName{Name: "test-pr", Namespace: "default"}, mock.AnythingOfType("*v1alpha2.PackageRevision")).

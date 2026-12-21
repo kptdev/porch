@@ -1288,6 +1288,117 @@ func TestValidateUpdateLastRenderFailed(t *testing.T) {
 	}
 }
 
+// TestValidateUpdateOperationRenderPending tests ValidateUpdate waits for operation content to render.
+func TestValidateUpdateOperationRenderPending(t *testing.T) {
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
+
+	upstream := &v1alpha2.UpstreamPackage{UpstreamRef: &v1alpha2.PackageRevisionRef{Name: "upstream.pkg.v1"}}
+	clone := &v1alpha2.PackageSource{CloneFrom: upstream}
+	subpackageClone := &v1alpha2.SubpackageOperation{SubpackageDir: "my-subpkg", CloneFrom: upstream}
+	subpackageCloneHash := SubpackageOperationHash(subpackageClone)
+	rendered := func(status metav1.ConditionStatus) []metav1.Condition {
+		return []metav1.Condition{{Type: v1alpha2.ConditionRendered, Status: status, Reason: v1alpha2.ReasonPending}}
+	}
+
+	packages := []struct {
+		name    string
+		spec    v1alpha2.PackageRevisionSpec
+		status  v1alpha2.PackageRevisionStatus
+		wantErr string
+	}{
+		{
+			name:    "source not applied",
+			spec:    v1alpha2.PackageRevisionSpec{Source: clone},
+			wantErr: "cannot change lifecycle until spec.source is applied and rendered",
+		},
+		{
+			name:    "source not rendered",
+			spec:    v1alpha2.PackageRevisionSpec{Source: clone},
+			status:  v1alpha2.PackageRevisionStatus{CreationSource: "clone", Conditions: rendered(metav1.ConditionUnknown)},
+			wantErr: "cannot change lifecycle until the source or subpackage operation's content is rendered",
+		},
+		{
+			name:    "source applied, no Rendered condition yet",
+			spec:    v1alpha2.PackageRevisionSpec{Source: clone},
+			status:  v1alpha2.PackageRevisionStatus{CreationSource: "clone"},
+			wantErr: "content is rendered",
+		},
+		{
+			name:    "subpackage operation not applied",
+			spec:    v1alpha2.PackageRevisionSpec{SubpackageOperation: subpackageClone},
+			status:  v1alpha2.PackageRevisionStatus{Conditions: rendered(metav1.ConditionTrue)},
+			wantErr: "cannot change lifecycle until spec.subpackageOperation is applied and rendered",
+		},
+		{
+			name: "subpackage operation changed since it last ran",
+			spec: v1alpha2.PackageRevisionSpec{SubpackageOperation: subpackageClone},
+			status: v1alpha2.PackageRevisionStatus{
+				LastSubpackageOperationHash: "sha256:previous", Conditions: rendered(metav1.ConditionTrue),
+			},
+			wantErr: "spec.subpackageOperation is applied and rendered",
+		},
+		{
+			name: "subpackage operation not rendered",
+			spec: v1alpha2.PackageRevisionSpec{SubpackageOperation: subpackageClone},
+			status: v1alpha2.PackageRevisionStatus{
+				LastSubpackageOperationHash: subpackageCloneHash, Conditions: rendered(metav1.ConditionUnknown),
+			},
+			wantErr: "content is rendered",
+		},
+		{
+			name:   "source rendered",
+			spec:   v1alpha2.PackageRevisionSpec{Source: clone},
+			status: v1alpha2.PackageRevisionStatus{CreationSource: "clone", Conditions: rendered(metav1.ConditionTrue)},
+		},
+		{
+			name: "subpackage operation rendered",
+			spec: v1alpha2.PackageRevisionSpec{SubpackageOperation: subpackageClone},
+			status: v1alpha2.PackageRevisionStatus{
+				LastSubpackageOperationHash: subpackageCloneHash, Conditions: rendered(metav1.ConditionTrue),
+			},
+		},
+	}
+
+	transitions := []struct {
+		from, to v1alpha2.PackageRevisionLifecycle
+		gated    bool
+	}{
+		{v1alpha2.PackageRevisionLifecycleDraft, v1alpha2.PackageRevisionLifecycleProposed, true},
+		{v1alpha2.PackageRevisionLifecycleDraft, v1alpha2.PackageRevisionLifecyclePublished, true},
+		{v1alpha2.PackageRevisionLifecycleProposed, v1alpha2.PackageRevisionLifecyclePublished, true},
+		{v1alpha2.PackageRevisionLifecycleProposed, v1alpha2.PackageRevisionLifecycleDraft, false},
+		{v1alpha2.PackageRevisionLifecycleDeletionProposed, v1alpha2.PackageRevisionLifecyclePublished, false},
+	}
+
+	for _, p := range packages {
+		for _, tr := range transitions {
+			t.Run(p.name+", "+string(tr.from)+" to "+string(tr.to), func(t *testing.T) {
+				oldPR := &v1alpha2.PackageRevision{Spec: *p.spec.DeepCopy(), Status: *p.status.DeepCopy()}
+				oldPR.Spec.Lifecycle = tr.from
+				newPR := oldPR.DeepCopy()
+				newPR.Spec.Lifecycle = tr.to
+
+				_, err := validator.ValidateUpdate(context.Background(), oldPR, newPR)
+				if p.wantErr != "" && tr.gated {
+					assert.ErrorContains(t, err, p.wantErr)
+				} else {
+					assert.NoError(t, err)
+				}
+			})
+		}
+	}
+}
+
+// TestSubpackageOperationHash tests the hash matches what earlier controllers recorded in status.
+func TestSubpackageOperationHash(t *testing.T) {
+	upstream := &v1alpha2.UpstreamPackage{UpstreamRef: &v1alpha2.PackageRevisionRef{Name: "upstream.pkg.v1"}}
+	op := &v1alpha2.SubpackageOperation{SubpackageDir: "my-subpkg", CloneFrom: upstream}
+
+	assert.Equal(t, "sha256:3c5c4a7fce5d8ce8197be413bd8ca3c3193185fafe50fe501335084b8c2bb98a", SubpackageOperationHash(op))
+	assert.NotEqual(t, SubpackageOperationHash(op),
+		SubpackageOperationHash(&v1alpha2.SubpackageOperation{SubpackageDir: "other-subpkg", CloneFrom: upstream}))
+}
+
 // TestValidateUpdateNoLifecycleChange tests ValidateUpdate allows when lifecycle unchanged.
 func TestValidateUpdateNoLifecycleChange(t *testing.T) {
 	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
