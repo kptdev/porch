@@ -1,0 +1,87 @@
+# Copyright 2026 The kpt Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Checks that the PR description has a completed "Release Notes" section.
+# scripts/lib/release-notes.sh parses the same section with the same rules.
+name: PR Release Notes Check
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+permissions:
+  contents: read
+jobs:
+  release-notes:
+    name: release-notes
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Release Notes section
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            // Bot PRs (Dependabot) are classified by author in the release notes script.
+            if (pr.user.type === 'Bot') {
+              core.info(`Skipping bot PR by ${pr.user.login}`);
+              return;
+            }
+
+            const categories = ['Breaking change', 'Behavioral change', 'Feature', 'Fix', 'Dependency', 'Internal'];
+            const body = (pr.body || '').replace(/\r/g, '').replace(/<!--[\s\S]*?-->/g, '');
+            const lines = body.split('\n');
+            const start = lines.findIndex(l => /^##\s*Release Notes\s*$/i.test(l.trim()));
+            if (start < 0) {
+              core.setFailed('The PR description has no "## Release Notes" section. Copy it from .github/PULL_REQUEST_TEMPLATE.md.');
+              return;
+            }
+            let end = lines.findIndex((l, i) => i > start && (/^##\s/.test(l) || /^---\s*$/.test(l)));
+            if (end < 0) end = lines.length;
+            const section = lines.slice(start + 1, end);
+
+            const ticked = section
+              .map(l => l.match(/^\s*-\s*\[[xX]\]\s*(.+)$/))
+              .filter(Boolean)
+              .map(m => m[1].trim());
+            const problems = [];
+            if (ticked.length !== 1) {
+              problems.push(`Tick exactly one Release Notes box (found ${ticked.length}).`);
+            }
+            const category = ticked.length === 1
+              ? categories.find(c => ticked[0].toLowerCase().startsWith(c.toLowerCase()))
+              : undefined;
+            if (ticked.length === 1 && !category) {
+              problems.push(`Unknown Release Notes box "${ticked[0]}". Use one of: ${categories.join(', ')}.`);
+            }
+
+            const noteLine = section.find(l => /^\s*Release note:/i.test(l));
+            const note = noteLine ? noteLine.replace(/^\s*Release note:\s*/i, '').trim() : '';
+            if (category && category !== 'Internal' && !note) {
+              problems.push('Fill in "Release note:" with one line for users (only optional for Internal).');
+            }
+
+            if (problems.length > 0) {
+              core.setFailed(problems.join('\n'));
+              return;
+            }
+            core.info(`Release Notes OK: ${category}${note ? ` - ${note}` : ''}`);
+
+  # The job to require, named like the other required "... Summary" checks.
+  release-notes-summary:
+    name: Release Notes Summary
+    if: always()
+    needs: [release-notes]
+    runs-on: ubuntu-latest
+    steps:
+      - run: exit 1
+        if: needs.release-notes.result != 'success'
+      - run: echo "Release Notes check passed"
