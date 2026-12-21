@@ -165,7 +165,7 @@ func kptfileFromResources(resources map[string]string) (kptfilev1.KptFile, error
 	}
 	kf, err := kptfileutil.DecodeKptfile(strings.NewReader(kfString))
 	if err != nil {
-		return kptfilev1.KptFile{}, fmt.Errorf("decode Kptfile: %w", err)
+		return kptfilev1.KptFile{}, fmt.Errorf("error decoding Kptfile: %w", err)
 	}
 	return *kf, nil
 }

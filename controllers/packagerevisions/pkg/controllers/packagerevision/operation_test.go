@@ -54,6 +54,36 @@ func publishedUpstream(name string) porchv1alpha2.PackageRevision {
 	}
 }
 
+// cloneSourceOf returns the source of a package cloned from the named upstream
+// package revision.
+func cloneSourceOf(upstreamName string) *porchv1alpha2.PackageSource {
+	return &porchv1alpha2.PackageSource{CloneFrom: &porchv1alpha2.UpstreamPackage{
+		UpstreamRef: &porchv1alpha2.PackageRevisionRef{Name: upstreamName},
+	}}
+}
+
+// expectReadableCurrentPackage makes published package "downstream.pkg.v1", cloned from
+// "upstream.pkg.v1", available to look up and read.
+func expectReadableCurrentPackage(t *testing.T, mc *mockclient.MockClient, cache *mockrepository.MockPackageContentAccess) {
+	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "downstream.pkg.v1"}, &porchv1alpha2.PackageRevision{}).
+		RunAndReturn(func(_ context.Context, k client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+			pr := obj.(*porchv1alpha2.PackageRevision)
+			pr.Name = k.Name
+			pr.Namespace = "default"
+			pr.Spec.PackageName = "pkg"
+			pr.Spec.RepositoryName = "downstream"
+			pr.Spec.WorkspaceName = "v1"
+			pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecyclePublished
+			pr.Spec.Source = cloneSourceOf("upstream.pkg.v1")
+			return nil
+		})
+	content := mockrepository.NewMockPackageContent(t)
+	content.EXPECT().GetResourceContents(mock.Anything).Return(map[string]string{
+		"Kptfile": "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: pkg\n",
+	}, nil)
+	cache.EXPECT().GetPackageContent(mock.Anything, key.RepositoryKey{Namespace: "default", Name: "downstream"}, "pkg", "v1").Return(content, nil)
+}
+
 type sourceStepCase struct {
 	spec      porchv1alpha2.PackageRevisionSpec
 	reconcile func(*PackageRevisionReconciler, context.Context, *porchv1alpha2.PackageRevision) (*ctrl.Result, error)
@@ -417,8 +447,8 @@ func TestFinalizeDraftMarkerNotConfirmed(t *testing.T) {
 
 			last := h.readyPatches[len(h.readyPatches)-1]
 			assert.Equal(t, tc.wantReason, readyOf(last).Reason)
-			assert.Empty(t, h.renderPatches, "render is not marked until the marker is confirmed")
 			if tc.wantRequeue {
+				assert.Empty(t, h.renderPatches, "render is not marked until the marker is confirmed")
 				require.NoError(t, err)
 				assert.Equal(t, &ctrl.Result{RequeueAfter: reconciledRetryInterval}, result)
 				assert.Equal(t, "init", last.CreationSource, "the retry keeps re-asserting the marker")
@@ -426,6 +456,13 @@ func TestFinalizeDraftMarkerNotConfirmed(t *testing.T) {
 			} else {
 				assert.Nil(t, result)
 				assert.ErrorContains(t, err, tc.wantErrorMsg)
+				// A terminal failure marks Rendered=False, written by the render field manager.
+				require.Len(t, h.renderPatches, 1)
+				require.Len(t, h.renderPatches[0].Conditions, 1)
+				rendered := h.renderPatches[0].Conditions[0]
+				assert.Equal(t, porchv1alpha2.ConditionRendered, rendered.Type)
+				assert.Equal(t, metav1.ConditionFalse, rendered.Status)
+				assert.Equal(t, porchv1alpha2.ReasonFailed, rendered.Reason)
 			}
 		})
 	}

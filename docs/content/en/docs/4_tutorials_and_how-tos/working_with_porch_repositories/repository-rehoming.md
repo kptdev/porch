@@ -213,8 +213,18 @@ The porchctl paths below match on these URLs, so each can miss an upstream after
   URL can therefore hide available updates. v1alpha2 discovery matches by name, except for raw
   Git URL clones.
 
-Everything else uses names. Upgrading a main package created by a clone or an upgrade uses
-names only, in both API versions.
+Everything else for a main package uses names.
+
+Porch also compares URLs when it validates a subpackage upgrade request, before merging:
+
+- **v1alpha2:** only for subpackages cloned from a raw Git URL, whose Kptfiles have no `upstream.ref`. Others are matched
+  by name.
+- **v1alpha1:** for all subpackages, including those with `upstream.ref`. The URL in the
+  subpackage Kptfile's `upstream.git` is compared with the current URL of the old upstream's
+  Repository. After a rehome they differ, and the upgrade is rejected with
+  `invalid upstream package reference`.
+
+`porchctl rpkg upgrade --force` skips this validation, and may be the only recourse for a subpackage with only a raw Git URL for upstream.
 
 ## How Porch resolves packages after a rehome
 

@@ -22,6 +22,9 @@ import (
 )
 
 func TestLoadPrecedence(t *testing.T) {
+	// temporarily unset NAME as it is commonly set by the shell
+	t.Setenv("NAME", "")
+
 	const file = "name: from-file\n"
 	var fromFile struct {
 		Name string `env:"*" default:"from-default"`
