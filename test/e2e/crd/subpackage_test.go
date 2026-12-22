@@ -248,7 +248,7 @@ var _ = Describe("Subpackage", Ordered, Label("lifecycle"), func() {
 			}).WithTimeout(defaultTimeout).WithPolling(defaultInterval).Should(Succeed())
 
 			By("upgrading subpackage in dir1 succeeds")
-			Expect(upgradeSubpackage(env.Ctx, parentPR, cloneePRV1.Name, cloneePRV2.Name, subpackageDir1)).To(Succeed())
+			Expect(upgradeSubpackage(env.Ctx, parentPR, cloneePRV2.Name, subpackageDir1)).To(Succeed())
 			waitForReady(env.Ctx, parentPR)
 
 			By("verifying Kptfile ref is v2")
@@ -258,7 +258,7 @@ var _ = Describe("Subpackage", Ordered, Label("lifecycle"), func() {
 			}).WithTimeout(defaultTimeout).WithPolling(defaultInterval).Should(Succeed())
 
 			By("upgrading subpackage in nonexistent nested dir fails")
-			Expect(upgradeSubpackage(env.Ctx, parentPR, cloneePRV1.Name, cloneePRV2.Name, subpackageDir2)).To(Succeed())
+			Expect(upgradeSubpackage(env.Ctx, parentPR, cloneePRV2.Name, subpackageDir2)).To(Succeed())
 			Eventually(func(g Gomega) {
 				g.Expect(k8sClient.Get(env.Ctx, client.ObjectKeyFromObject(parentPR), parentPR)).To(Succeed())
 				g.Expect(parentPR.Status.Conditions).To(ContainElement(SatisfyAll(
@@ -269,7 +269,7 @@ var _ = Describe("Subpackage", Ordered, Label("lifecycle"), func() {
 			}).WithTimeout(defaultTimeout).WithPolling(defaultInterval).Should(Succeed())
 
 			By("upgrading subpackage in nonexistent sibling dir fails")
-			Expect(upgradeSubpackage(env.Ctx, parentPR, cloneePRV1.Name, cloneePRV2.Name, subpackageDir3)).To(Succeed())
+			Expect(upgradeSubpackage(env.Ctx, parentPR, cloneePRV2.Name, subpackageDir3)).To(Succeed())
 			Eventually(func(g Gomega) {
 				g.Expect(k8sClient.Get(env.Ctx, client.ObjectKeyFromObject(parentPR), parentPR)).To(Succeed())
 				g.Expect(parentPR.Status.Conditions).To(ContainElement(SatisfyAll(
@@ -310,25 +310,18 @@ var _ = Describe("Subpackage", Ordered, Label("lifecycle"), func() {
 			waitForReady(env.Ctx, parentPR)
 
 			By("rejecting a new upstream from another package")
-			Expect(upgradeSubpackage(env.Ctx, parentPR, cloneePRV1.Name, otherPR.Name, subpackageDir)).To(Succeed())
+			Expect(upgradeSubpackage(env.Ctx, parentPR, otherPR.Name, subpackageDir)).To(Succeed())
 			waitForReadyFalseWithMessageContaining(env.Ctx, parentPR, "not a revision of the same package")
 
 			By("rejecting a current package that is not the package being upgraded")
 			Expect(upgradeSubpackageWithSpec(parentPR, subpackageDir, porchv1alpha2.PackageUpgradeSpec{
-				OldUpstream:    porchv1alpha2.PackageRevisionRef{Name: cloneePRV1.Name},
 				NewUpstream:    porchv1alpha2.PackageRevisionRef{Name: cloneePRV2.Name},
 				CurrentPackage: porchv1alpha2.PackageRevisionRef{Name: cloneePRV1.Name},
 			})).To(Succeed())
 			waitForReadyFalseWithMessageContaining(env.Ctx, parentPR, "is not the package revision being upgraded")
 
-			// Relies on OldUpstream in the request; remove when OldUpstream is removed from the API.
-			By("rejecting an old upstream that is not the revision the subpackage was cloned from")
-			Expect(upgradeSubpackage(env.Ctx, parentPR, cloneePRV2.Name, cloneePRV2.Name, subpackageDir)).To(Succeed())
-			waitForReadyFalseWithMessageContaining(env.Ctx, parentPR, "does not match the actual (local) upstream package revision")
-
 			By("letting a forced upgrade to another package through")
 			Expect(upgradeSubpackageWithSpec(parentPR, subpackageDir, porchv1alpha2.PackageUpgradeSpec{
-				OldUpstream:    porchv1alpha2.PackageRevisionRef{Name: cloneePRV1.Name},
 				NewUpstream:    porchv1alpha2.PackageRevisionRef{Name: otherPR.Name},
 				CurrentPackage: porchv1alpha2.PackageRevisionRef{Name: parentPR.Name},
 				Strategy:       porchv1alpha2.ForceDeleteReplace,
@@ -407,7 +400,7 @@ var _ = Describe("Subpackage", Ordered, Label("lifecycle"), func() {
 
 			By("upgrading all 4 subpackages to v2")
 			for i, dir := range subpkgDirs {
-				Expect(upgradeSubpackage(env.Ctx, parentPR, cloneePRs[i].Name, cloneePRsV2[i].Name, dir)).To(Succeed())
+				Expect(upgradeSubpackage(env.Ctx, parentPR, cloneePRsV2[i].Name, dir)).To(Succeed())
 				waitForReady(env.Ctx, parentPR)
 			}
 
@@ -427,7 +420,7 @@ var _ = Describe("Subpackage", Ordered, Label("lifecycle"), func() {
 
 			By("upgrading all 4 subpackages to v3 in parent v2")
 			for i, dir := range subpkgDirs {
-				Expect(upgradeSubpackage(env.Ctx, parentPRV2, cloneePRsV2[i].Name, cloneePRsV3[i].Name, dir)).To(Succeed())
+				Expect(upgradeSubpackage(env.Ctx, parentPRV2, cloneePRsV3[i].Name, dir)).To(Succeed())
 				waitForReady(env.Ctx, parentPRV2)
 			}
 
@@ -560,7 +553,7 @@ var _ = Describe("Subpackage", Ordered, Label("lifecycle"), func() {
 			waitForReady(env.Ctx, parentPR)
 
 			By("upgrading subpackage from v1 to v2 with force-delete-replace strategy")
-			Expect(upgradeSubpackageWithStrategy(parentPR, cloneePRV1.Name, cloneePRV2.Name, subpackageDir, porchv1alpha2.ForceDeleteReplace)).To(Succeed())
+			Expect(upgradeSubpackageWithStrategy(parentPR, cloneePRV2.Name, subpackageDir, porchv1alpha2.ForceDeleteReplace)).To(Succeed())
 			waitForReady(env.Ctx, parentPR)
 
 			By("verifying subpackage Kptfile references v2")
@@ -690,15 +683,15 @@ var _ = Describe("Subpackage", Ordered, Label("lifecycle"), func() {
 			}).WithTimeout(defaultTimeout).WithPolling(defaultInterval).Should(Succeed())
 
 			By("upgrading subpackage-1 succeeds")
-			Expect(upgradeSubpackage(env.Ctx, parentPR, cloneePR1V1.Name, cloneePR1V2.Name, subpackageDir1)).To(Succeed())
+			Expect(upgradeSubpackage(env.Ctx, parentPR, cloneePR1V2.Name, subpackageDir1)).To(Succeed())
 			waitForReady(env.Ctx, parentPR)
 
 			By("upgrading renamed subpackage succeeds")
-			Expect(upgradeSubpackage(env.Ctx, parentPR, cloneePR2V1.Name, cloneePR2V2.Name, renamedSubpkgDir)).To(Succeed())
+			Expect(upgradeSubpackage(env.Ctx, parentPR, cloneePR2V2.Name, renamedSubpkgDir)).To(Succeed())
 			waitForReady(env.Ctx, parentPR)
 
 			By("upgrading removed subpackage-2 fails")
-			Expect(upgradeSubpackage(env.Ctx, parentPR, cloneePR2V1.Name, cloneePR2V2.Name, subpackageDir2)).To(Succeed())
+			Expect(upgradeSubpackage(env.Ctx, parentPR, cloneePR2V2.Name, subpackageDir2)).To(Succeed())
 			Eventually(func(g Gomega) {
 				g.Expect(k8sClient.Get(env.Ctx, client.ObjectKeyFromObject(parentPR), parentPR)).To(Succeed())
 				g.Expect(parentPR.Status.Conditions).To(ContainElement(SatisfyAll(
@@ -709,7 +702,7 @@ var _ = Describe("Subpackage", Ordered, Label("lifecycle"), func() {
 			}).WithTimeout(defaultTimeout).WithPolling(defaultInterval).Should(Succeed())
 
 			By("upgrading removed subpackage-3 fails")
-			Expect(upgradeSubpackage(env.Ctx, parentPR, cloneePR3V1.Name, cloneePR3V2.Name, subpackageDir3)).To(Succeed())
+			Expect(upgradeSubpackage(env.Ctx, parentPR, cloneePR3V2.Name, subpackageDir3)).To(Succeed())
 			Eventually(func(g Gomega) {
 				g.Expect(k8sClient.Get(env.Ctx, client.ObjectKeyFromObject(parentPR), parentPR)).To(Succeed())
 				g.Expect(parentPR.Status.Conditions).To(ContainElement(SatisfyAll(
@@ -762,7 +755,7 @@ func simpleSubpackageCloneAndUpgrade(env *testEnv, repo, subpackageDir string) {
 	}).WithTimeout(defaultTimeout).WithPolling(defaultInterval).Should(Succeed())
 
 	By("upgrading subpackage from v1 to v2")
-	Expect(upgradeSubpackage(env.Ctx, parentPR, cloneePRV1.Name, cloneePRV2.Name, subpackageDir)).To(Succeed())
+	Expect(upgradeSubpackage(env.Ctx, parentPR, cloneePRV2.Name, subpackageDir)).To(Succeed())
 	waitForReady(env.Ctx, parentPR)
 
 	By("verifying subpackage Kptfile references clonee-pkg/v2")
@@ -778,7 +771,7 @@ func simpleSubpackageCloneAndUpgrade(env *testEnv, repo, subpackageDir string) {
 	DeferCleanup(deletePackage, env.Ctx, parentPRV2)
 
 	By("upgrading subpackage from v2 to v3 in parent v2")
-	Expect(upgradeSubpackage(env.Ctx, parentPRV2, cloneePRV2.Name, cloneePRV3.Name, subpackageDir)).To(Succeed())
+	Expect(upgradeSubpackage(env.Ctx, parentPRV2, cloneePRV3.Name, subpackageDir)).To(Succeed())
 	waitForReady(env.Ctx, parentPRV2)
 
 	By("verifying subpackage Kptfile references clonee-pkg/v3")
@@ -824,14 +817,13 @@ func cloneSubpackage(ctx interface{ Done() <-chan struct{} }, pr *porchv1alpha2.
 }
 
 // upgradeSubpackage sets SubpackageOperation.Upgrade on an existing PackageRevision.
-func upgradeSubpackage(ctx interface{ Done() <-chan struct{} }, pr *porchv1alpha2.PackageRevision, oldUpstreamName, newUpstreamName, subpackageDir string) error {
-	return upgradeSubpackageWithStrategy(pr, oldUpstreamName, newUpstreamName, subpackageDir, "")
+func upgradeSubpackage(ctx interface{ Done() <-chan struct{} }, pr *porchv1alpha2.PackageRevision, newUpstreamName, subpackageDir string) error {
+	return upgradeSubpackageWithStrategy(pr, newUpstreamName, subpackageDir, "")
 }
 
 // upgradeSubpackageWithStrategy sets SubpackageOperation.Upgrade with an explicit merge strategy.
-func upgradeSubpackageWithStrategy(pr *porchv1alpha2.PackageRevision, oldUpstreamName, newUpstreamName, subpackageDir string, strategy porchv1alpha2.PackageMergeStrategy) error {
+func upgradeSubpackageWithStrategy(pr *porchv1alpha2.PackageRevision, newUpstreamName, subpackageDir string, strategy porchv1alpha2.PackageMergeStrategy) error {
 	return upgradeSubpackageWithSpec(pr, subpackageDir, porchv1alpha2.PackageUpgradeSpec{
-		OldUpstream:    porchv1alpha2.PackageRevisionRef{Name: oldUpstreamName},
 		NewUpstream:    porchv1alpha2.PackageRevisionRef{Name: newUpstreamName},
 		CurrentPackage: porchv1alpha2.PackageRevisionRef{Name: pr.Name},
 		Strategy:       strategy,

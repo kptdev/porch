@@ -70,7 +70,7 @@ spec:
 
 ## Upgrade
 
-Performs a 3-way merge between the old upstream, new upstream, and current local package. Supports multiple merge strategies:
+Performs a 3-way merge between the old upstream, new upstream, and current local package. The old upstream is the package revision named by `upstream.ref` in the current package's `Kptfile`. A `Kptfile` without that ref is matched to the published package revision with the same repository, package directory and locked commit, or the same git ref when no commit is locked. Supports multiple merge strategies:
 
 | Strategy | Behaviour |
 |----------|-----------|

@@ -37,7 +37,7 @@ func (r *PackageRevisionReconciler) getDraftPackageRevision(ctx context.Context,
 	if err := r.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &pr); err != nil {
 		return nil, fmt.Errorf("failed to get package %q: %w", name, err)
 	}
-	if pr.Spec.Lifecycle != porchv1alpha2.PackageRevisionLifecycleDraft {
+	if !porchv1alpha2.LifecycleIsDraft(pr.Spec.Lifecycle) {
 		return nil, fmt.Errorf("package %q must be a draft", name)
 	}
 	return &pr, nil

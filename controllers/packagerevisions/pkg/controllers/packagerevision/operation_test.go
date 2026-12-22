@@ -79,7 +79,7 @@ func expectReadableCurrentPackage(t *testing.T, mc *mockclient.MockClient, cache
 		})
 	content := mockrepository.NewMockPackageContent(t)
 	content.EXPECT().GetResourceContents(mock.Anything).Return(map[string]string{
-		"Kptfile": "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: pkg\n",
+		"Kptfile": currentKptfile,
 	}, nil)
 	cache.EXPECT().GetPackageContent(mock.Anything, key.RepositoryKey{Namespace: "default", Name: "downstream"}, "pkg", "v1").Return(content, nil)
 }
@@ -105,7 +105,6 @@ func sourceStepCases() map[string]sourceStepCase {
 		},
 		"upgrade": {
 			spec: porchv1alpha2.PackageRevisionSpec{Source: &porchv1alpha2.PackageSource{Upgrade: &porchv1alpha2.PackageUpgradeSpec{
-				OldUpstream:    porchv1alpha2.PackageRevisionRef{Name: "upstream.v1"},
 				NewUpstream:    porchv1alpha2.PackageRevisionRef{Name: "upstream.v2"},
 				CurrentPackage: porchv1alpha2.PackageRevisionRef{Name: "current.v1"},
 			}}},

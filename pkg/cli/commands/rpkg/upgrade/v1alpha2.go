@@ -369,7 +369,6 @@ func (r *v1alpha2Runner) doSubpackageUpgrade(parentPR *porchv1alpha2.PackageRevi
 	parentPR.Spec.SubpackageOperation = &porchv1alpha2.SubpackageOperation{
 		SubpackageDir: r.subpackageDir,
 		Upgrade: &porchv1alpha2.PackageUpgradeSpec{
-			OldUpstream:    porchv1alpha2.PackageRevisionRef{Name: oldUpstreamPr.Name},
 			NewUpstream:    porchv1alpha2.PackageRevisionRef{Name: newUpstreamPr.Name},
 			CurrentPackage: porchv1alpha2.PackageRevisionRef{Name: parentPR.Name},
 			Strategy:       porchv1alpha2.PackageMergeStrategy(r.strategy),
@@ -417,7 +416,7 @@ func (r *v1alpha2Runner) doUpgrade(pr *porchv1alpha2.PackageRevision) (*porchv1a
 		return nil, pkgerrors.Errorf("new upstream package revision %s is not published", newUpstreamPr.Name)
 	}
 
-	newPr := r.buildUpgradePackageRevision(pr, oldUpstreamPr, newUpstreamPr)
+	newPr := r.buildUpgradePackageRevision(pr, newUpstreamPr)
 	if err := r.client.Create(r.ctx, newPr); err != nil {
 		return nil, pkgerrors.Wrapf(err, "failed to create package revision %q", newPr.Name)
 	}
@@ -456,7 +455,7 @@ func (r *v1alpha2Runner) resolveNewUpstream(pkgName, repoName string) (*porchv1a
 	return pr, nil
 }
 
-func (r *v1alpha2Runner) buildUpgradePackageRevision(pr, oldUpstream, newUpstream *porchv1alpha2.PackageRevision) *porchv1alpha2.PackageRevision {
+func (r *v1alpha2Runner) buildUpgradePackageRevision(pr, newUpstream *porchv1alpha2.PackageRevision) *porchv1alpha2.PackageRevision {
 	return &porchv1alpha2.PackageRevision{
 		TypeMeta: metav1.TypeMeta{
 			Kind:       "PackageRevision",
@@ -473,7 +472,6 @@ func (r *v1alpha2Runner) buildUpgradePackageRevision(pr, oldUpstream, newUpstrea
 			Lifecycle:      porchv1alpha2.PackageRevisionLifecycleDraft,
 			Source: &porchv1alpha2.PackageSource{
 				Upgrade: &porchv1alpha2.PackageUpgradeSpec{
-					OldUpstream:    porchv1alpha2.PackageRevisionRef{Name: oldUpstream.Name},
 					NewUpstream:    porchv1alpha2.PackageRevisionRef{Name: newUpstream.Name},
 					CurrentPackage: porchv1alpha2.PackageRevisionRef{Name: pr.Name},
 					Strategy:       porchv1alpha2.PackageMergeStrategy(r.strategy),

@@ -20,7 +20,6 @@ import (
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 var _ = Describe("Clone", Ordered, Label("lifecycle"), func() {
@@ -194,7 +193,6 @@ var _ = Describe("Clone", Ordered, Label("lifecycle"), func() {
 			By("creating upgrade from v1 to v2")
 			upgraded := newPackageRevision(env.Namespace, downstreamRepo, "basens", "v2-merge",
 				withUpgrade(
-					crdName(upstreamRepo, "basens", "v1"),
 					crdName(upstreamRepo, "basens", "v2"),
 					downV1.Name,
 				))
@@ -225,7 +223,6 @@ var _ = Describe("Clone", Ordered, Label("lifecycle"), func() {
 			By("creating force-delete-replace upgrade")
 			upgraded := newPackageRevision(env.Namespace, downstreamRepo, "basens", "v2-force",
 				withUpgradeStrategy(
-					crdName(upstreamRepo, "basens", "v1"),
 					crdName(upstreamRepo, "basens", "v2"),
 					downV1.Name,
 					porchv1alpha2.ForceDeleteReplace,
@@ -253,7 +250,6 @@ var _ = Describe("Clone", Ordered, Label("lifecycle"), func() {
 			By("creating fast-forward upgrade")
 			upgraded := newPackageRevision(env.Namespace, downstreamRepo, "basens", "v2-ff",
 				withUpgradeStrategy(
-					crdName(upstreamRepo, "basens", "v1"),
 					crdName(upstreamRepo, "basens", "v2"),
 					downV1.Name,
 					porchv1alpha2.FastForward,
@@ -281,7 +277,6 @@ var _ = Describe("Clone", Ordered, Label("lifecycle"), func() {
 			By("creating copy-merge upgrade")
 			upgraded := newPackageRevision(env.Namespace, downstreamRepo, "basens", "v2-cm",
 				withUpgradeStrategy(
-					crdName(upstreamRepo, "basens", "v1"),
 					crdName(upstreamRepo, "basens", "v2"),
 					downV1.Name,
 					porchv1alpha2.CopyMerge,
@@ -292,31 +287,6 @@ var _ = Describe("Clone", Ordered, Label("lifecycle"), func() {
 			By("verifying v2 content present")
 			resources := getPRRResources(env.Ctx, env.Namespace, upgraded.Name)
 			Expect(resources).To(HaveKey("resourcequota.yaml"))
-		})
-
-		It("should fail upgrade with non-existent oldUpstream", func() {
-			By("waiting for basens/v2 discovery")
-			triggerRepoSync(env.Ctx, env.Namespace, upstreamRepo)
-			waitForDiscovery(env.Ctx, env.Namespace, crdName(upstreamRepo, "basens", "v2"))
-
-			By("cloning basens/v1 to downstream and publishing")
-			downV1 := newPackageRevision(env.Namespace, downstreamRepo, "basens", "up-v1",
-				withCloneFromRef(crdName(upstreamRepo, "basens", "v1")))
-			Expect(k8sClient.Create(env.Ctx, downV1)).To(Succeed())
-			waitForReady(env.Ctx, downV1)
-			publishPackage(env.Ctx, downV1)
-
-			By("creating upgrade with non-existent oldUpstream")
-			bad := newPackageRevision(env.Namespace, downstreamRepo, "basens", "bad-old",
-				withUpgrade("does-not-exist", crdName(upstreamRepo, "basens", "v2"), downV1.Name))
-			Expect(k8sClient.Create(env.Ctx, bad)).To(Succeed())
-			waitForReadyFalse(env.Ctx, bad)
-
-			By("verifying error message mentions old upstream")
-			Expect(k8sClient.Get(env.Ctx, client.ObjectKeyFromObject(bad), bad)).To(Succeed())
-			readyCond := findCondition(bad.Status.Conditions, porchv1alpha2.ConditionReady)
-			Expect(readyCond).NotTo(BeNil())
-			Expect(readyCond.Message).To(ContainSubstring("old upstream"))
 		})
 
 		It("should reject upgrades whose upstreams do not belong to the package", func() {
@@ -334,19 +304,11 @@ var _ = Describe("Clone", Ordered, Label("lifecycle"), func() {
 
 			By("rejecting a new upstream from another package")
 			otherPkg := newPackageRevision(env.Namespace, downstreamRepo, "basens", "mismatch-other-pkg",
-				withUpgrade(crdName(upstreamRepo, "basens", "v1"), crdName(upstreamRepo, "nstest", "v1"), downV1.Name))
+				withUpgrade(crdName(upstreamRepo, "nstest", "v1"), downV1.Name))
 			Expect(k8sClient.Create(env.Ctx, otherPkg)).To(Succeed())
 			DeferCleanup(deletePackage, env.Ctx, otherPkg)
 			waitForReadyFalseWithMessageContaining(env.Ctx, otherPkg, "invalid upstream package reference")
 			Expect(otherPkg.Status.CreationSource).To(BeEmpty())
-
-			// TODO: Relies on OldUpstream in the request; remove when OldUpstream is removed from the API.
-			By("rejecting an old upstream that is not the revision the package was cloned from")
-			wrongOld := newPackageRevision(env.Namespace, downstreamRepo, "basens", "mismatch-wrong-old",
-				withUpgrade(crdName(upstreamRepo, "basens", "v2"), crdName(upstreamRepo, "basens", "v2"), downV1.Name))
-			Expect(k8sClient.Create(env.Ctx, wrongOld)).To(Succeed())
-			DeferCleanup(deletePackage, env.Ctx, wrongOld)
-			waitForReadyFalseWithMessageContaining(env.Ctx, wrongOld, "does not match the actual (local) upstream package revision")
 		})
 
 		It("should let a forced upgrade through despite mismatched upstreams", func() {
@@ -364,7 +326,6 @@ var _ = Describe("Clone", Ordered, Label("lifecycle"), func() {
 			By("forcing an upgrade to another package")
 			forced := newPackageRevision(env.Namespace, downstreamRepo, "basens", "forced-other-pkg",
 				withUpgradeSpec(porchv1alpha2.PackageUpgradeSpec{
-					OldUpstream:    porchv1alpha2.PackageRevisionRef{Name: crdName(upstreamRepo, "basens", "v1")},
 					NewUpstream:    porchv1alpha2.PackageRevisionRef{Name: crdName(upstreamRepo, "nstest", "v1")},
 					CurrentPackage: porchv1alpha2.PackageRevisionRef{Name: downV1.Name},
 					Strategy:       porchv1alpha2.ForceDeleteReplace,

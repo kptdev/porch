@@ -16,11 +16,13 @@ package packagerevision
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"strings"
 
 	kptfilev1 "github.com/kptdev/kpt/api/kptfile/v1"
+	"github.com/kptdev/kpt/pkg/kptfile/kptfileutil"
 	"github.com/kptdev/kpt/pkg/lib/kptops"
 	porchapi "github.com/kptdev/porch/api/porch"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
@@ -39,10 +41,6 @@ import (
 // point at the new upstream.
 func (r *PackageRevisionReconciler) upgradePackage(ctx context.Context, pr *porchv1alpha2.PackageRevision) (map[string]string, error) {
 	upgrade := r.getUpgrade(pr)
-
-	log := log.FromContext(ctx)
-	log.V(1).Info("upgrading package", "oldUpstream", upgrade.OldUpstream.Name,
-		"newUpstream", upgrade.NewUpstream.Name, "current", upgrade.CurrentPackage.Name)
 
 	strategy := string(upgrade.Strategy)
 	if strategy == "" {
@@ -69,7 +67,7 @@ func (r *PackageRevisionReconciler) upgradePackage(ctx context.Context, pr *porc
 	if err != nil {
 		return nil, pkgerrors.Wrapf(err, "failed to read package resources for upgrade")
 	}
-	currentUpstreamPR, err := r.getPublishedPackageRevision(ctx, pr.Namespace, upgrade.OldUpstream.Name)
+	currentUpstreamPR, err := r.getCurrentUpstream(ctx, pr.Namespace, currentResources[kptfilev1.KptFileName])
 	if err != nil {
 		return nil, pkgerrors.Wrapf(err, "old upstream")
 	}
@@ -79,12 +77,18 @@ func (r *PackageRevisionReconciler) upgradePackage(ctx context.Context, pr *porc
 	}
 	if subpackageDir == "" {
 		err = r.validateUpgradeUpstreams(ctx, upgrade, currentUpstreamPR, targetUpstreamPR, currentPR)
-	} else {
-		err = r.validateSubpackageUpgradeUpstreams(ctx, upgrade, currentUpstreamPR, targetUpstreamPR, subpackageDir, currentResources)
+	} else if !upgrade.ForceUpgrade {
+		// The subpackage Kptfile is the only record of its upstream, and
+		// currentUpstreamPR was just read from it.
+		err = validateSamePackage(currentUpstreamPR, targetUpstreamPR)
 	}
 	if err != nil {
 		return nil, pkgerrors.Wrap(err, errInvalidUpstream)
 	}
+
+	log := log.FromContext(ctx)
+	log.V(1).Info("upgrading package", "currentUpstream", currentUpstreamPR.Name,
+		"targetUpstream", targetUpstreamPR.Name, "current", currentPR.Name)
 
 	// Read content and resources. Retain new upstream content for lock extraction.
 	currentUpstreamResources, err := r.getPackageResources(ctx, currentUpstreamPR)
@@ -223,42 +227,6 @@ func validateSubpackageCurrentPackage(pr *porchv1alpha2.PackageRevision, upgrade
 	return nil
 }
 
-// validateSubpackageUpgradeUpstreams checks that:
-//   - the new upstream is a revision of the same package as the old upstream
-//   - the old upstream is what the subpackage was cloned from, per the upstream in its Kptfile (in
-//     subpackageResources): ref.name if recorded, otherwise git (see validateRecordedOrigin)
-//
-// upgrade.ForceUpgrade skips these checks.
-func (r *PackageRevisionReconciler) validateSubpackageUpgradeUpstreams(ctx context.Context, upgrade *porchv1alpha2.PackageUpgradeSpec, oldUpstream, newUpstream *porchv1alpha2.PackageRevision, subpackageDir string, subpackageResources map[string]string) error {
-	if upgrade.ForceUpgrade {
-		return nil
-	}
-
-	if err := validateSamePackage(oldUpstream, newUpstream); err != nil {
-		return err
-	}
-
-	kptfile, err := kptfileFromResources(subpackageResources)
-	if err != nil {
-		return pkgerrors.Wrapf(err, "could not read the Kptfile of subpackage %q", subpackageDir)
-	}
-	upstream := kptfile.Upstream
-	if upstream != nil && upstream.Ref != nil && upstream.Ref.Name != "" {
-		return validateCurrentUpstreamName(oldUpstream, upstream.Ref.Name)
-	}
-	if upstream == nil || upstream.Git == nil {
-		return fmt.Errorf("subpackage %q has no upstream source", subpackageDir)
-	}
-
-	localOrigin, err := resolveGitOriginFromKptfile(upstream.Git)
-	if err != nil {
-		return pkgerrors.Wrapf(err, "error finding the upstream of subpackage %q", subpackageDir)
-	}
-	// The Kptfile doesn't record how the subpackage was cloned: accept either reading.
-	isRawGitClone := false
-	return r.validateRecordedOrigin(ctx, oldUpstream, localOrigin, upstream.Git.Directory, isRawGitClone)
-}
-
 // validateSamePackage checks that the new upstream is a revision of the same
 // package, in the same repository, as the old upstream.
 func validateSamePackage(oldUpstream, newUpstream *porchv1alpha2.PackageRevision) error {
@@ -313,7 +281,7 @@ func (r *PackageRevisionReconciler) findUpstreamNameFromSource(ctx context.Conte
 // validateCurrentUpstreamName checks that the old upstream is the named package revision.
 func validateCurrentUpstreamName(oldUpstream *porchv1alpha2.PackageRevision, expectedName string) error {
 	if oldUpstream.Name != expectedName {
-		return fmt.Errorf("current upstream package revision %q, specified in upgrade request, does not match the actual (local) upstream package revision %q",
+		return fmt.Errorf("current upstream package revision %q, recorded in the Kptfile, does not match the actual (local) upstream package revision %q",
 			oldUpstream.Name, expectedName)
 	}
 	return nil
@@ -349,11 +317,11 @@ func (r *PackageRevisionReconciler) resolveRegisteredOrigin(ctx context.Context,
 	blank := packageGitOrigin{}
 	lock := pr.Status.SelfLock
 	if lock == nil || lock.Git == nil {
-		return blank, fmt.Errorf("current upstream package revision %q, specified in upgrade request, has no git location to compare with the actual (local) upstream",
+		return blank, fmt.Errorf("current upstream package revision %q, recorded in the Kptfile, has no git location to compare with the actual (local) upstream",
 			pr.Name)
 	}
 	if pr.Status.Revision < 1 {
-		return blank, fmt.Errorf("current upstream package revision %q, specified in upgrade request, has no revision number", pr.Name)
+		return blank, fmt.Errorf("current upstream package revision %q, recorded in the Kptfile, has no revision number", pr.Name)
 	}
 
 	var repo configapi.Repository
@@ -374,15 +342,15 @@ func (r *PackageRevisionReconciler) resolveRegisteredOrigin(ctx context.Context,
 // compareUpstreamOrigins checks that the two origins are equal.
 func compareUpstreamOrigins(oldOrigin, localOrigin packageGitOrigin) error {
 	if oldOrigin.repoURL != localOrigin.repoURL {
-		return fmt.Errorf("current upstream repository %q, specified in upgrade request, does not match the actual (local) upstream repository %q",
+		return fmt.Errorf("current upstream repository %q, recorded in the Kptfile, does not match the actual (local) upstream repository %q",
 			oldOrigin.repoURL, localOrigin.repoURL)
 	}
 	if oldOrigin.pkgPath != localOrigin.pkgPath {
-		return fmt.Errorf("current upstream package %q, specified in upgrade request, does not match the actual (local) upstream package %q",
+		return fmt.Errorf("current upstream package %q, recorded in the Kptfile, does not match the actual (local) upstream package %q",
 			oldOrigin.pkgPath, localOrigin.pkgPath)
 	}
 	if oldOrigin.revision != localOrigin.revision {
-		return fmt.Errorf("current upstream revision (v%d), specified in upgrade request, does not match the actual (local) upstream revision (v%d)",
+		return fmt.Errorf("current upstream revision (v%d), recorded in the Kptfile, does not match the actual (local) upstream revision (v%d)",
 			oldOrigin.revision, localOrigin.revision)
 	}
 	return nil
@@ -419,6 +387,75 @@ func resolveGitOriginFromKptfile(git *kptfilev1.Git) (packageGitOrigin, error) {
 		pkgPath:  path.Join(strings.Trim(repoSpec.Git.Directory, "/"), strings.ReplaceAll(pkg, ".", "/")),
 		revision: revision,
 	}, nil
+}
+
+// getCurrentUpstream returns the published package revision named by the Kptfile's
+// upstream ref or, when it has no ref, the one whose self lock matches its git
+// upstream: by locked commit, or by git ref when no commit is locked.
+func (r *PackageRevisionReconciler) getCurrentUpstream(ctx context.Context, namespace, kptfile string) (*porchv1alpha2.PackageRevision, error) {
+	kf, err := kptfileutil.DecodeKptfile(strings.NewReader(kptfile))
+	if err != nil {
+		return nil, pkgerrors.Wrap(err, "failed to read Kptfile")
+	}
+	if kf.Upstream == nil {
+		return nil, errors.New("no upstream in Kptfile")
+	}
+	if kf.Upstream.Ref != nil && kf.Upstream.Ref.Name != "" {
+		return r.getPublishedPackageRevision(ctx, namespace, kf.Upstream.Ref.Name)
+	}
+	git := kf.Upstream.Git
+	if git == nil {
+		return nil, errors.New("no ref or git source in Kptfile upstream")
+	}
+	var commit string
+	if kf.UpstreamLock != nil && kf.UpstreamLock.Git != nil {
+		commit = kf.UpstreamLock.Git.Commit
+	}
+	var prs porchv1alpha2.PackageRevisionList
+	if err := r.List(ctx, &prs, client.InNamespace(namespace)); err != nil {
+		return nil, pkgerrors.Wrap(err, "failed to list package revisions")
+	}
+	var sameCommit *porchv1alpha2.PackageRevision
+	for i := range prs.Items {
+		pr := &prs.Items[i]
+		lock := pr.Status.SelfLock
+		if !porchv1alpha2.LifecycleIsPublished(pr.Spec.Lifecycle) || lock == nil || lock.Git == nil {
+			continue
+		}
+		if strings.TrimSuffix(lock.Git.Repo, ".git") != strings.TrimSuffix(git.Repo, ".git") || !isLockedDirectory(lock.Git, git.Directory) {
+			continue
+		}
+		if commit == "" {
+			if lock.Git.Ref == git.Ref {
+				return pr, nil
+			}
+			continue
+		}
+		if lock.Git.Commit != commit {
+			continue
+		}
+		// The main revision can be at the same commit as the tagged one.
+		if path.Base(lock.Git.Ref) == path.Base(git.Ref) {
+			return pr, nil
+		}
+		if sameCommit == nil {
+			sameCommit = pr
+		}
+	}
+	if sameCommit != nil {
+		return sameCommit, nil
+	}
+	return nil, fmt.Errorf("no published package revision matches Kptfile upstream repo %q directory %q ref %q commit %q", git.Repo, git.Directory, git.Ref, commit)
+}
+
+// isLockedDirectory reports whether directory is the package directory of a self
+// lock. A raw git clone records it relative to the repository root, a clone of a
+// registered package relative to the Repository's directory.
+func isLockedDirectory(lock *porchv1alpha2.GitLock, directory string) bool {
+	if lock.Directory == directory {
+		return true
+	}
+	return strings.HasSuffix(directory, "/"+lock.Directory) && lock.Ref == path.Join(directory, path.Base(lock.Ref))
 }
 
 // getUpgrade returns the upgrade spec for a source upgrade or a subpackage operation upgrade.
