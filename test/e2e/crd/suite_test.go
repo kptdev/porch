@@ -199,26 +199,43 @@ func detectAllInCluster() bool {
 		return false
 	}
 
-	// Check porch-controllers deployment. This runs the controllers
+	// Check porch-controllers workload. This runs the controllers
 	// (repository, packagerevision, packagevariant, packagevariantset).
 	// If missing or scaled to 0, controllers are running locally.
+	// The workload is normally a Deployment, but the sharding PoC runs it as a
+	// StatefulSet (deployments/sharding/), so accept either.
 	deploy := &appsv1.Deployment{}
-	err = k8sClient.Get(ctx, client.ObjectKey{
+	if err = k8sClient.Get(ctx, client.ObjectKey{
 		Namespace: "porch-system",
 		Name:      "porch-controllers",
-	}, deploy)
-	if err != nil {
-		return false
+	}, deploy); err == nil {
+		return deploy.Spec.Replicas != nil && *deploy.Spec.Replicas > 0
 	}
-	return deploy.Spec.Replicas != nil && *deploy.Spec.Replicas > 0
+
+	sts := &appsv1.StatefulSet{}
+	if err = k8sClient.Get(ctx, client.ObjectKey{
+		Namespace: "porch-system",
+		Name:      "porch-controllers",
+	}, sts); err == nil {
+		return sts.Spec.Replicas != nil && *sts.Spec.Replicas > 0
+	}
+
+	return false
 }
 
 // detectDetailedHighCardinalityMetrics reports whether porch-controllers was deployed with
 // PORCH_API_OPERATIONS_DETAILED enabled. Only a literal env value is read.
 func detectDetailedHighCardinalityMetrics(ctx context.Context) bool {
-	dep, err := kubeClient.AppsV1().Deployments("porch-system").Get(ctx, "porch-controllers", metav1.GetOptions{})
-	Expect(err).NotTo(HaveOccurred(), "failed to get porch-controllers deployment")
-	for _, c := range dep.Spec.Template.Spec.Containers {
+	var containers []corev1.Container
+	if dep, err := kubeClient.AppsV1().Deployments("porch-system").Get(ctx, "porch-controllers", metav1.GetOptions{}); err == nil {
+		containers = dep.Spec.Template.Spec.Containers
+	} else {
+		// The sharding PoC runs the controllers as a StatefulSet.
+		sts, stsErr := kubeClient.AppsV1().StatefulSets("porch-system").Get(ctx, "porch-controllers", metav1.GetOptions{})
+		Expect(stsErr).NotTo(HaveOccurred(), "failed to get porch-controllers deployment or statefulset")
+		containers = sts.Spec.Template.Spec.Containers
+	}
+	for _, c := range containers {
 		for _, e := range c.Env {
 			if e.Name == "PORCH_API_OPERATIONS_DETAILED" {
 				v, _ := strconv.ParseBool(e.Value)
