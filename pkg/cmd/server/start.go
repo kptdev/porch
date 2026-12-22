@@ -260,20 +260,9 @@ func (o *PorchServerOptions) assignDBCache(dbDriver, dataSource, dbHost, dbPort,
 		return fmt.Errorf("missing required environment variables: %v", missingVars)
 	}
 
-	// Build connection string based on the DB type
-	var connStr string
-	switch dbDriver {
-	case "pgx":
-		if dbSSLMode == "" || dbSSLMode == "disable" {
-			connStr = fmt.Sprintf("postgres://%s:%s@%s/%s?sslmode=disable", dbUser, dbUserPass, net.JoinHostPort(dbHost, dbPort), dbName)
-		} else {
-			connStr = fmt.Sprintf("postgres://%s@%s/%s?sslmode=%s", dbUser, net.JoinHostPort(dbHost, dbPort), dbName, dbSSLMode)
-		}
-
-	case "mysql":
-		connStr = fmt.Sprintf("%s:%s@tcp(%s:%s)/%s", dbUser, dbUserPass, dbHost, dbPort, dbName)
-	default:
-		return fmt.Errorf("unsupported DB driver: %s", dbDriver)
+	connStr, err := cachetypes.BuildDBCacheDataSource(dbDriver, dbUser, dbUserPass, dbHost, dbPort, dbName, dbSSLMode)
+	if err != nil {
+		return err
 	}
 
 	// Set the DB cache options

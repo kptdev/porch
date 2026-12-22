@@ -34,6 +34,7 @@ mkdir -p "${DEPLOYPORCHCONFIGDIR}"
   --enabled-reconcilers "${ENABLED_RECONCILERS}" \
   --fn-runner-warm-up-pod-cache "${FN_RUNNER_WARM_UP_POD_CACHE}" \
   --porch-cache-type "${PORCH_CACHE_TYPE}" \
+  --postgres-backend "${PORCH_POSTGRES_BACKEND}" \
   --db-push-drafts-to-git "${DB_PUSH_DRAFTS_TO_GIT}" \
   --async-rendering "${ASYNC_RENDERING}" \
   --create-v1alpha2-rpkg "${CREATE_V1ALPHA2_RPKG}" \
