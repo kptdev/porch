@@ -35,7 +35,8 @@ import (
 )
 
 const (
-	TestGitServerImage = "test-git-server"
+	TestGitServerImage    = "test-git-server"
+	TestGitServerImageEnv = "PORCH_E2E_GIT_SERVER_IMAGE"
 )
 
 func (t *TestSuite) CreateGitRepo() GitConfig {
@@ -49,8 +50,7 @@ func (t *TestSuite) CreateGitRepo() GitConfig {
 }
 
 func (t *TestSuite) createInClusterGitServer(exposeByLoadBalancer bool) GitConfig {
-	// Determine git-server image name. Use the same container registry and tag as the Porch server,
-	// replacing base image name with `git-server`. TODO: Make configurable?
+	// Use an explicit Git test server image when configured. Otherwise, derive it from the Porch image.
 
 	var porch appsv1.Deployment
 	t.GetF(client.ObjectKey{
@@ -58,7 +58,10 @@ func (t *TestSuite) createInClusterGitServer(exposeByLoadBalancer bool) GitConfi
 		Name:      "function-runner",
 	}, &porch)
 
-	gitImage := InferGitServerImage(porch.Spec.Template.Spec.Containers[0].Image)
+	gitImage := os.Getenv(TestGitServerImageEnv)
+	if gitImage == "" {
+		gitImage = InferGitServerImage(porch.Spec.Template.Spec.Containers[0].Image)
+	}
 
 	var deploymentKey = client.ObjectKey{
 		Namespace: t.Namespace,
