@@ -120,17 +120,17 @@ func (r *RepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	// If status was modified (e.g., ObservedRunOnceAt), persist it using SSA
 	if !decision.SyncNecessary {
+		// A full sync is in progress and writes the status when it finishes. Writing the
+		// status read at the start of this reconcile could overwrite that sync's result.
+		if decision.UseExponentialBackoff {
+			log.V(3).Info("Sync in progress, skipping status update and using exponential backoff for requeue")
+			return ctrl.Result{Requeue: true}, nil
+		}
+
 		// Update status if it changed (e.g., ObservedRunOnceAt was set)
-		// TODO (AI): this writes Ready=True even while a sync is in progress (Reconciling), possibly overwriting that condition
 		if err := r.updateRepoStatusWithBackoff(ctx, repo, RepositoryStatusReady, nil, nil); err != nil {
 			log.Error(err, "Failed to update repository status")
 			return ctrl.Result{}, err
-		}
-
-		// Use exponential backoff if requested (e.g., waiting for sync to complete)
-		if decision.UseExponentialBackoff {
-			log.V(3).Info("Using exponential backoff for requeue")
-			return ctrl.Result{Requeue: true}, nil
 		}
 
 		// Ensure we never return 0 or negative requeue interval

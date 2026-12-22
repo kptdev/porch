@@ -44,7 +44,7 @@ const (
 type SyncDecision struct {
 	Type                  OperationType
 	SyncNecessary         bool
-	UseExponentialBackoff bool          // Use controller backoff instead of fixed interval
+	UseExponentialBackoff bool          // Use controller backoff instead of fixed interval; set only while a full sync is in progress, when no status is written
 	DelayBeforeNextSync   time.Duration // Requeue interval (ignored if UseExponentialBackoff=true)
 }
 
@@ -53,6 +53,10 @@ type SyncResult struct {
 	Status       RepositoryStatus
 	Error        error
 	NextSyncTime *time.Time
+	// PkgRevSync says what to do with the PackageRevisionsSynced condition.
+	// The zero value leaves it unchanged (e.g. when the sync failed before the
+	// PackageRevision sync step).
+	PkgRevSync pkgRevSyncConditionUpdate
 }
 
 // Sync handles repository synchronization operations
@@ -64,7 +68,7 @@ type Sync struct {
 func (s *Sync) HandleSync(ctx context.Context, repo *api.Repository) SyncResult {
 	log := log.FromContext(ctx)
 
-	packageCount, commitHash, err := s.reconciler.syncRepository(ctx, repo)
+	packageCount, commitHash, pkgRevSync, err := s.reconciler.syncRepository(ctx, repo)
 
 	if err != nil {
 		repoURL, _, _ := getRepoFields(repo)
@@ -102,7 +106,7 @@ func (s *Sync) HandleSync(ctx context.Context, repo *api.Repository) SyncResult 
 	next := s.reconciler.calculateNextFullSyncTime(repo)
 	repo.Status.NextFullSyncTime = &metav1.Time{Time: next}
 
-	return SyncResult{Status: RepositoryStatusReady, Error: nil, NextSyncTime: &next}
+	return SyncResult{Status: RepositoryStatusReady, Error: nil, NextSyncTime: &next, PkgRevSync: pkgRevSync}
 }
 
 // PerformAsyncSync performs repository sync in background goroutine
@@ -111,7 +115,7 @@ func (s *Sync) PerformAsyncSync(ctx context.Context, repo *api.Repository) {
 
 	result := s.HandleSync(ctx, repo)
 
-	if statusErr := s.reconciler.updateRepoStatusWithBackoff(ctx, repo, result.Status, result.Error, result.NextSyncTime); statusErr != nil {
+	if statusErr := s.reconciler.updateRepoStatusWithPkgRevSync(ctx, repo, result.Status, result.Error, result.NextSyncTime, result.PkgRevSync); statusErr != nil {
 		if client.IgnoreNotFound(statusErr) == nil {
 			log.V(1).Info("Repository deleted during sync")
 			return
@@ -127,19 +131,23 @@ func (s *Sync) PerformAsyncSync(ctx context.Context, repo *api.Repository) {
 	}
 }
 
-// syncRepository performs repository synchronization and returns sync metadata
-func (r *RepositoryReconciler) syncRepository(ctx context.Context, repo *api.Repository) (packageCount int, commitHash string, err error) {
+// syncRepository performs repository synchronization and returns sync metadata.
+//
+// pkgRevSync describes the PackageRevisionsSynced condition outcome. It is
+// left as the zero value (keep unchanged) when the sync fails before reaching the
+// PackageRevision sync step, because Ready=False already reports those failures.
+func (r *RepositoryReconciler) syncRepository(ctx context.Context, repo *api.Repository) (packageCount int, commitHash string, pkgRevSync pkgRevSyncConditionUpdate, err error) {
 	log := log.FromContext(ctx)
 
 	// Reject before touching the cache, so a misconfigured repo never opens.
 	if err := r.v1alpha2Unavailable(repo); err != nil {
-		return 0, "", err
+		return 0, "", pkgRevSyncConditionUpdate{}, err
 	}
 
 	if err := r.Cache.CheckRepositoryConnectivity(ctx, repo); err != nil {
 		repoURL, _, _ := getRepoFields(repo)
 		log.Error(err, "Repository connectivity check failed", "repo", repo.Name, "repoURL", repoURL)
-		return 0, "", err
+		return 0, "", pkgRevSyncConditionUpdate{}, err
 	}
 
 	// Reject an incompatible rehome before opening: with createBranch=true, open
@@ -148,20 +156,20 @@ func (r *RepositoryReconciler) syncRepository(ctx context.Context, repo *api.Rep
 	if err := r.Cache.ValidateRepositoryHistory(ctx, repo); err != nil {
 		repoURL, _, _ := getRepoFields(repo)
 		log.Error(err, "Repository history validation failed", "repo", repo.Name, "repoURL", repoURL)
-		return 0, "", err
+		return 0, "", pkgRevSyncConditionUpdate{}, err
 	}
 
 	repoHandle, err := r.Cache.OpenRepository(ctx, repo)
 	if err != nil {
 		repoURL, _, _ := getRepoFields(repo)
 		log.Error(err, "Failed to open repository for sync", "repo", repo.Name, "repoURL", repoURL)
-		return 0, "", err
+		return 0, "", pkgRevSyncConditionUpdate{}, err
 	}
 
 	if err := repoHandle.Refresh(ctx); err != nil {
 		repoURL, branch, _ := getRepoFields(repo)
 		log.Error(err, "Repository refresh failed", "repo", repo.Name, "repoURL", repoURL, "branch", branch)
-		return 0, "", err
+		return 0, "", pkgRevSyncConditionUpdate{}, err
 	}
 
 	// For normal sync, discover all packages (git-backed; DB-backed if pushDraftsToGit=true)
@@ -169,18 +177,22 @@ func (r *RepositoryReconciler) syncRepository(ctx context.Context, repo *api.Rep
 	if err != nil {
 		repoURL, _, directory := getRepoFields(repo)
 		log.Error(err, "Repository package listing failed", "repo", repo.Name, "repoURL", repoURL, "directory", directory)
-		return 0, "", err
+		return 0, "", pkgRevSyncConditionUpdate{}, err
 	}
 
-	// For v1alpha2 migration, discover DB-only packages (Draft & Proposed) separately
-	if r.Cfg.CreateV1Alpha2Rpkg && repo.Annotations[api.AnnotationKeyV1Alpha2Migration] == api.AnnotationValueMigrationEnabled {
-		r.syncV1Alpha2Migration(ctx, repo, allPkgRevs)
+	// For v1alpha2 migration, discover DB-only packages (Draft & Proposed) separately.
+	// v1alpha2Unavailable above has already rejected an annotated repo the controller cannot sync.
+	if isMigrating(repo) {
+		pkgRevSync = setPkgRevSyncCondition(r.syncV1Alpha2Migration(ctx, repo, allPkgRevs))
+	} else {
+		// Not a v1alpha2 repo: no PackageRevisions are synced, so the condition does not apply.
+		pkgRevSync = removePkgRevSyncCondition()
 	}
 
 	// Get commit hash (best effort - don't fail sync if this fails)
 	commitHash, _ = repoHandle.BranchCommitHash(ctx)
 
-	return len(allPkgRevs), commitHash, nil
+	return len(allPkgRevs), commitHash, pkgRevSync, nil
 }
 
 // determineSyncDecision decides what operation is needed and when to requeue

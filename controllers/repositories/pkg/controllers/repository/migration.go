@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/kptdev/porch/api/porch/key"
@@ -187,11 +188,13 @@ func filterValidDraftsLogic(drafts []repository.PackageRevision) []repository.Pa
 
 // syncV1Alpha2Migration discovers and migrates v1alpha1 packages to v1alpha2 CRDs.
 // On DB discovery errors, migration is aborted to prevent deleteStalePackageRevisions from deleting existing CRDs.
-// Packages with invalid workspace names (DNS-1123 constraint) are filtered out and skipped.
+// Packages with invalid workspace names (DNS-1123 constraint) are not migrated and are reported as failures.
 //
 // When invalid workspace names are encountered, the user must recreate the package revision
 // with a valid workspace name (max 63 characters, lowercase, alphanumeric and hyphens only).
-func (r *RepositoryReconciler) syncV1Alpha2Migration(ctx context.Context, repo *configapi.Repository, discoveredPkgRevs []repository.PackageRevision) {
+//
+// It returns the PackageRevisionsSynced condition describing the outcome.
+func (r *RepositoryReconciler) syncV1Alpha2Migration(ctx context.Context, repo *configapi.Repository, discoveredPkgRevs []repository.PackageRevision) metav1.Condition {
 	log := log.FromContext(ctx)
 
 	v1Revs, err := r.discoverV1Alpha1Revisions(ctx, repo)
@@ -203,7 +206,7 @@ func (r *RepositoryReconciler) syncV1Alpha2Migration(ctx context.Context, repo *
 
 	if result.DBDiscoveryErr != nil {
 		log.Error(result.DBDiscoveryErr, "Aborting v1alpha2 migration due to DB discovery error", "repo", repo.Name)
-		return
+		return pkgRevSyncFailedCondition(repo, fmt.Errorf("failed to discover draft and proposed package revisions: %w", result.DBDiscoveryErr))
 	}
 	if result.SkippedCount > 0 {
 		log.Info("Migration skipped packages with invalid workspace names (DNS-1123 constraint)",
@@ -215,12 +218,24 @@ func (r *RepositoryReconciler) syncV1Alpha2Migration(ctx context.Context, repo *
 	// sync retries, and revisions already copied are kept.
 	if err := r.seedPRRStore(ctx, result.DBOnly); err != nil {
 		log.Error(err, "Aborting v1alpha2 migration: copying DB-only revisions to the PRRStore failed", "repo", repo.Name)
-		return
+		return pkgRevSyncFailedCondition(repo, fmt.Errorf("failed to copy draft and proposed package revisions to the PRRStore: %w", err))
 	}
 
-	if err := r.syncPackageRevisions(ctx, repo, result.AllPackageRevisions, v1Revs.Meta); err != nil {
+	syncResult, err := r.syncPackageRevisions(ctx, repo, result.AllPackageRevisions, v1Revs.Meta)
+	if err != nil {
 		log.Error(err, "Failed to sync v1alpha2 PackageRevisions during migration", "repo", repo.Name)
+		return pkgRevSyncFailedCondition(repo, err)
 	}
+	invalidStart := len(syncResult.Failures)
+	syncResult.addInvalidWorkspaceFailures(slices.Concat(discoveredPkgRevs, dbOnlyPkgRevs))
+	for _, failure := range syncResult.Failures[invalidStart:] {
+		log.Error(failure.Err, "Failed to migrate PackageRevision", "name", failure.Name)
+	}
+	if len(syncResult.Failures) > 0 {
+		log.Info("Some v1alpha2 PackageRevisions failed to sync", "repo", repo.Name,
+			"failed", len(syncResult.Failures), "total", syncResult.Total, "skipped", syncResult.Skipped)
+	}
+	return pkgRevSyncResultCondition(repo, syncResult)
 }
 
 // seedPRRStore copies DB-only Draft/Proposed revisions into the PRRStore as store-only
