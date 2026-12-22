@@ -28,6 +28,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
@@ -598,11 +599,13 @@ func TestV1Alpha2ClonePreRunEGitURL(t *testing.T) {
 	cmd.Flags().String("ref", "", "")
 	cmd.Flags().String("secret-ref", "", "")
 
-	err = r.preRunE(cmd, []string{"https://github.com/example/repo.git/path/to/pkg@main", "target-pkg"})
-	assert.NoError(t, err)
+	err = r.preRunE(cmd, []string{"https://github.com/example/repo.git/path/to/pkg@release/v1", "target-pkg"})
+	require.NoError(t, err)
 	assert.Equal(t, porchv1alpha2.RepositoryTypeGit, r.upstream.Type)
-	assert.NotNil(t, r.upstream.Git)
-	assert.Equal(t, "main", r.upstream.Git.Ref)
+	require.NotNil(t, r.upstream.Git)
+	assert.Equal(t, "https://github.com/example/repo.git", r.upstream.Git.Repo)
+	assert.Equal(t, "/path/to/pkg", r.upstream.Git.Directory)
+	assert.Equal(t, "release/v1", r.upstream.Git.Ref)
 }
 
 func TestV1Alpha2ClonePreRunEUpstreamRef(t *testing.T) {
