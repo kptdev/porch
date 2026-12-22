@@ -100,7 +100,7 @@ kubectl patch packagerevision my-repo-my-package-v1 \
   -p '{"spec": {"lifecycle": "Published"}}'
 ```
 
-Draft → Published (skipping Proposed) is rejected by default. Enable it with `--allow-direct-publication-from-draft` on porch-server and `--packagerevisions.allow-direct-publication-from-draft` on porch-controllers (both must match). See [Package Revision Lifecycle]({{% relref "/docs/2_concepts/package-revision-lifecycle" %}}).
+Draft → Published (skipping Proposed) is rejected by default. Enable it with `--allow-direct-publication-from-draft` on both porch-server and porch-controllers (both must match). See [Package Revision Lifecycle]({{% relref "/docs/2_concepts/package-revision-lifecycle" %}}).
 
 The controller transitions the package in Git (typically from a branch to a tag), assigns a revision number, and updates the `porch.kpt.dev/latest-revision` label.
 

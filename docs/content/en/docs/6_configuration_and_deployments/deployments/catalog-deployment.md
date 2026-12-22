@@ -28,7 +28,7 @@ These **optional** features must be configured **before** deployment if you need
 
 #### Porch Server
 - [OpenTelemetry]({{% relref "../configurations/opentelemetry" %}}) - Enable distributed tracing, metrics, and profiling (requires deployment env vars and annotations)
-- [Git Custom TLS]({{% relref "../configurations/components/porch-server-config/git-authentication#3-httpstls-configuration" %}}) - Enable custom TLS certificates for Git repositories (requires `--use-git-cabundle=true` arg)
+- [Git Custom TLS]({{% relref "../configurations/components/porch-server-config/git-authentication#3-httpstls-configuration" %}}) - Enable custom TLS certificates for Git repositories (requires `--use-user-cabundle=true` arg)
 - [Private Registries]({{% relref "../configurations/components/porch-server-config/private-registries-config" %}}) - Configure private container registries for function pods (requires deployment args and volume mounts)
 
 ### Post-deployment Configuration

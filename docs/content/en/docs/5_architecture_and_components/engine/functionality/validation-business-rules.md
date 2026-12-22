@@ -79,7 +79,7 @@ CreatePackageRevision
 
 Package revisions cannot be created already Published. They must start as Draft or Proposed. By default they then move
 Draft → Proposed → Published; Draft → Published is off unless `--allow-direct-publication-from-draft` is enabled on
-porch-server and `--packagerevisions.allow-direct-publication-from-draft` on porch-controllers. This keeps the review
+porch-server and `--allow-direct-publication-from-draft` on porch-controllers. This keeps the review
 path as the default and ensures packages have a successful render of their kpt pipeline, meaning that failed-render
 packages cannot progress further.
 

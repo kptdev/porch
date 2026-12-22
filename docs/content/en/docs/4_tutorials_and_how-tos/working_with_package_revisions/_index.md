@@ -57,7 +57,7 @@ PackageRevisions use the following lifecycle transitions:
 | **Published → DeletionProposed** | `porchctl rpkg propose-delete` | Mark for deletion, pending approval |
 | **DeletionProposed → Published** | `porchctl rpkg reject`         | Reject deletion proposal            |
 
-Draft → Published is rejected by default. Enable it with `--allow-direct-publication-from-draft` on porch-server and `--packagerevisions.allow-direct-publication-from-draft` on porch-controllers (both must match). `porchctl rpkg approve` can then publish a Draft when that policy is on; it still requires readiness gates to be met.
+Draft → Published is rejected by default. Enable it with `--allow-direct-publication-from-draft` on both porch-server and porch-controllers (both must match). `porchctl rpkg approve` can then publish a Draft when that policy is on; it still requires readiness gates to be met.
 
 ---
 
@@ -114,8 +114,8 @@ PackageRevisions are stored in Git repositories registered with Porch:
 
 **Git Branch Mapping:**
 
-- **Draft**: Stored in `draft/{workspace}` branch
-- **Proposed**: Stored in `proposed/{workspace}` branch  
+- **Draft**: Stored in `drafts/{package}/{workspace}` branch
+- **Proposed**: Stored in `proposed/{package}/{workspace}` branch  
 - **Published**: Tagged as `{workspace}` and stored in main branch
 
 Porch differentiates two types of repositories: "blueprint" and "deployment". Blueprint repositories are meant to contain upstream package templates for cloning, while deployment repositories should store deployment-ready packages. The latter are marked with the `--deployment` flag.

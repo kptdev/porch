@@ -165,7 +165,7 @@ func kptfileFromResources(resources map[string]string) (kptfilev1.KptFile, error
 	}
 	kf, err := kptfileutil.DecodeKptfile(strings.NewReader(kfString))
 	if err != nil {
-		return kptfilev1.KptFile{}, fmt.Errorf("decode Kptfile: %w", err)
+		return kptfilev1.KptFile{}, fmt.Errorf("error decoding Kptfile: %w", err)
 	}
 	return *kf, nil
 }
@@ -212,6 +212,16 @@ func shouldRefreshRenderedWithoutRender(pr *porchv1alpha2.PackageRevision) bool 
 		return false
 	}
 	return true
+}
+
+// renderFailure returns the message of the Rendered condition and whether it is False.
+func renderFailure(pr *porchv1alpha2.PackageRevision) (string, bool) {
+	for _, c := range pr.Status.Conditions {
+		if c.Type == porchv1alpha2.ConditionRendered {
+			return c.Message, c.Status == metav1.ConditionFalse
+		}
+	}
+	return "", false
 }
 
 // isPushOnRenderFailure returns true if the PR opts into persisting resources on render failure.
@@ -436,9 +446,10 @@ func renderRequestChanged() predicate.Predicate {
 	}
 }
 
-// validateRenderStateBeforePublish verifies render is complete before publishing.
+// validateRenderStateBeforePublish verifies render is complete and succeeded before publishing.
 // Second layer of defense against rendering races; webhook provides first layer.
-func (r *PackageRevisionReconciler) validateRenderStateBeforePublish(pr *porchv1alpha2.PackageRevision) error {
+// current is the lifecycle the package has now.
+func (r *PackageRevisionReconciler) validateRenderStateBeforePublish(pr *porchv1alpha2.PackageRevision, current porchv1alpha2.PackageRevisionLifecycle) error {
 	// No render operation in progress
 	if pr.Status.RenderingPrrResourceVersion != "" {
 		return fmt.Errorf("render in progress")
@@ -453,6 +464,16 @@ func (r *PackageRevisionReconciler) validateRenderStateBeforePublish(pr *porchv1
 
 	if observed != requested {
 		return fmt.Errorf("render not yet observed (observed=%q, requested=%q)", observed, requested)
+	}
+
+	// Last render failed. setRenderFailed also records the request as observed,
+	// so the version check above does not catch this.
+	// Only gates Draft and Proposed: a package that is already published
+	// (DeletionProposed -> Published) keeps the render state it was published with.
+	if current == porchv1alpha2.PackageRevisionLifecycleDraft || current == porchv1alpha2.PackageRevisionLifecycleProposed {
+		if message, failed := renderFailure(pr); failed {
+			return fmt.Errorf("render failed: %s", message)
+		}
 	}
 
 	return nil

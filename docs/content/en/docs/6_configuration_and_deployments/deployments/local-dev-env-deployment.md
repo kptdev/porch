@@ -87,8 +87,8 @@ porchctl version
 ### Porch API
 
 ```bash
-# Port forward to access Porch API
-kubectl port-forward -n porch-system svc/api 8080:8080
+# Port forward to access the Porch aggregated API server (HTTPS)
+kubectl port-forward -n porch-system svc/api 8443:443
 ```
 
 ## Clean Up

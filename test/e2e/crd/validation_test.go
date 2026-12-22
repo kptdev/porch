@@ -138,17 +138,15 @@ var _ = Describe("Webhook Validation", Ordered, Label("validation"), func() {
 			})
 		})
 
-		It("should allow CREATE with Proposed lifecycle", func() {
+		It("should reject CREATE with Proposed lifecycle", func() {
 			By("creating a package with Proposed lifecycle")
-			pr := newPackageRevision(env.Namespace, env.RepoName, "proposed-allowed", "v1",
+			pr := newPackageRevision(env.Namespace, env.RepoName, "proposed-rejected", "v1",
 				withInit("proposed test"))
 			pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecycleProposed
 
-			Expect(k8sClient.Create(env.Ctx, pr)).To(Succeed())
-			waitForReady(env.Ctx, pr)
-			DeferCleanup(func() {
-				k8sClient.Delete(env.Ctx, pr) //nolint:errcheck
-			})
+			err := k8sClient.Create(env.Ctx, pr)
+			Expect(apierrors.IsForbidden(err)).To(BeTrue(), "expected a webhook denial, got: %v", err)
+			Expect(err.Error()).To(ContainSubstring("lifecycle must be Draft on creation"))
 		})
 
 		It("should reject UPDATE: Published → Draft", func() {

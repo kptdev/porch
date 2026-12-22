@@ -271,7 +271,7 @@ These flags are available for all `rpkg` subcommands:
 
 ### API version behaviour
 
-Setting `--api-version=v1alpha2` (or `PORCHCTL_API_VERSION=v1alpha2`) switches `rpkg clone` and `rpkg upgrade` to use the `porch.kpt.dev/v1alpha2` API. The flag has no effect on other subcommands.
+Setting `--api-version=v1alpha2` (or `PORCHCTL_API_VERSION=v1alpha2`) switches `rpkg init`, `clone`, `copy`, `get`, `propose`, `approve`, `reject`, `propose-delete`, `del` and `upgrade` to use the `porch.kpt.dev/v1alpha2` API. `rpkg pull` and `rpkg push` use the PackageRevisionResources API and are not affected by the flag.
 
 The key behavioural differences are:
 
@@ -281,11 +281,11 @@ Sets `spec.subpackageOperation.cloneFrom` on the parent `PackageRevision` and up
 
 **`rpkg upgrade --subpackage-dir` (v1alpha2)**
 
-Sets `spec.subpackageOperation.upgrade` on the parent `PackageRevision` and updates it. The controller reconciles the upgrade asynchronously. The `--workspace` flag must not be specified (it is not applicable to subpackage upgrades).
+Sets `spec.subpackageOperation.upgrade` on the parent `PackageRevision` and updates it. The controller reconciles the upgrade asynchronously. The `--workspace` flag must not be specified (it is not applicable to subpackage upgrades). `--force` sets `spec.subpackageOperation.upgrade.forceUpgrade`.
 
 **`rpkg upgrade` without `--subpackage-dir` (v1alpha2)**
 
-Creates a new `PackageRevision` with `spec.source.upgrade` populated (rather than appending an upgrade task). The `--workspace` flag is still required and names the new package revision.
+Creates a new `PackageRevision` with `spec.source.upgrade` populated (rather than appending an upgrade task). The `--workspace` flag is still required and names the new package revision. `--force` sets `spec.source.upgrade.forceUpgrade`.
 
 ---
 
@@ -348,7 +348,6 @@ porchctl rpkg clone SOURCE_PACKAGE NAME [flags]
 | `--workspace string` | Workspace name for new package | `v1` (must not be explicitly specified together with `--subpackage-dir`) |
 | `--directory string` | Directory within upstream repository (Git only) | |
 | `--ref string` | Branch, tag, or SHA in upstream repository (Git only) | |
-| `--strategy string` | Update strategy: `resource-merge`, `fast-forward`, `force-delete-replace`, `copy-merge` | `resource-merge` |
 | `--secret-ref string` | Secret name for basic auth (Git only) | |
 | `--subpackage-dir string` | Directory path into which the upstream package will be cloned as an independent subpackage. When set, `NAME` refers to the parent package revision (which must be in Draft state), and `--repository`/`--workspace` must not be specified. | |
 
@@ -362,8 +361,7 @@ Note that **--subpackage-dir** paths must follow the
 # Clone from existing package
 porchctl rpkg clone example-repo.example-package-name.example-workspace example-package-name-2 \
   --repository=example-repo-2 \
-  --workspace=example-workspace-2 \
-  --strategy=force-delete-replace
+  --workspace=example-workspace-2
 
 # Clone from Git repository
 porchctl rpkg clone https://github.com/repo/blueprint.git example-downstream-package \

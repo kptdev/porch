@@ -396,6 +396,7 @@ func TestUpdateV1Alpha2WritesWithoutRenderAndPatchesAnnotation(t *testing.T) {
 			pr := args.Get(2).(*porchv1alpha2.PackageRevision)
 			pr.Name = testPRRName
 			pr.Namespace = testPRRNamespace
+			pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecycleDraft
 		}).Return(nil)
 	mockClient.On("Patch", mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything).
 		Run(func(args mock.Arguments) {
@@ -458,35 +459,45 @@ func TestUpdateV1Alpha2ReturnsInternalErrorWhenEngineUpdateFails(t *testing.T) {
 	require.ErrorContains(t, err, "v1alpha2 write failed")
 }
 
-func TestUpdateV1Alpha2RejectsPushToPublishedPackage(t *testing.T) {
-	// given a Published PackageRevision, a PRR update must be rejected (immutable).
-	mockClient, _ := setupResourcesTest(t)
-	mockPRRStore := mockprrstore.NewMockPRRStore(t)
-	stubRepositoryGet(mockClient, v1alpha2Repository())
+func TestUpdateV1Alpha2RejectsPushToNonDraftPackage(t *testing.T) {
+	// Only Drafts accept pushes, as in v1alpha1: render is Draft-only, so a push to a
+	// Proposed package would never render and would block publishing.
+	for _, lifecycle := range []porchv1alpha2.PackageRevisionLifecycle{
+		porchv1alpha2.PackageRevisionLifecycleProposed,
+		porchv1alpha2.PackageRevisionLifecyclePublished,
+		porchv1alpha2.PackageRevisionLifecycleDeletionProposed,
+	} {
+		t.Run(string(lifecycle), func(t *testing.T) {
+			mockClient, _ := setupResourcesTest(t)
+			mockPRRStore := mockprrstore.NewMockPRRStore(t)
+			stubRepositoryGet(mockClient, v1alpha2Repository())
 
-	mockClient.On("Get", mock.Anything, mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything).
-		Run(func(args mock.Arguments) {
-			pr := args.Get(2).(*porchv1alpha2.PackageRevision)
-			pr.Name = testPRRName
-			pr.Namespace = testPRRNamespace
-			pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecyclePublished
-		}).Return(nil)
+			mockClient.On("Get", mock.Anything, mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything).
+				Run(func(args mock.Arguments) {
+					pr := args.Get(2).(*porchv1alpha2.PackageRevision)
+					pr.Name = testPRRName
+					pr.Namespace = testPRRNamespace
+					pr.Spec.Lifecycle = lifecycle
+				}).Return(nil)
 
-	packagerevisionresources.store = mockPRRStore
+			packagerevisionresources.store = mockPRRStore
 
-	// when
-	result, created, err := packagerevisionresources.Update(
-		namespacedPRRContext(),
-		testPRRName,
-		testUpdatedObjectInfo(map[string]string{kptfilev1.KptFileName: "new"}),
-		nil, nil, false, &metav1.UpdateOptions{})
+			// when
+			result, created, err := packagerevisionresources.Update(
+				namespacedPRRContext(),
+				testPRRName,
+				testUpdatedObjectInfo(map[string]string{kptfilev1.KptFileName: "new"}),
+				nil, nil, false, &metav1.UpdateOptions{})
 
-	// then: rejected with Forbidden; no write attempted.
-	require.Nil(t, result)
-	assert.False(t, created)
-	require.Error(t, err)
-	assert.True(t, apierrors.IsForbidden(err))
-	mockPRRStore.AssertNotCalled(t, "WriteResources", mock.Anything, mock.Anything, mock.Anything)
+			// then: rejected with Forbidden; no write attempted.
+			require.Nil(t, result)
+			assert.False(t, created)
+			require.Error(t, err)
+			assert.True(t, apierrors.IsForbidden(err))
+			assert.Contains(t, err.Error(), "package must be Draft")
+			mockPRRStore.AssertNotCalled(t, "WriteResources", mock.Anything, mock.Anything, mock.Anything)
+		})
+	}
 }
 
 func TestDiffNewAndChanged(t *testing.T) {

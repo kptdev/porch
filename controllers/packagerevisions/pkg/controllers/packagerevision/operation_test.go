@@ -17,9 +17,11 @@ package packagerevision
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
+	kptfilev1 "github.com/kptdev/kpt/api/kptfile/v1"
 	"github.com/kptdev/porch/api/porch/key"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -52,9 +54,41 @@ func publishedUpstream(name string) porchv1alpha2.PackageRevision {
 	}
 }
 
+// cloneSourceOf returns the source of a package cloned from the named upstream
+// package revision.
+func cloneSourceOf(upstreamName string) *porchv1alpha2.PackageSource {
+	return &porchv1alpha2.PackageSource{CloneFrom: &porchv1alpha2.UpstreamPackage{
+		UpstreamRef: &porchv1alpha2.PackageRevisionRef{Name: upstreamName},
+	}}
+}
+
+// expectReadableCurrentPackage makes published package "downstream.pkg.v1", cloned from
+// "upstream.pkg.v1", available to look up and read.
+func expectReadableCurrentPackage(t *testing.T, mc *mockclient.MockClient, cache *mockrepository.MockPackageContentAccess) {
+	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "downstream.pkg.v1"}, &porchv1alpha2.PackageRevision{}).
+		RunAndReturn(func(_ context.Context, k client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+			pr := obj.(*porchv1alpha2.PackageRevision)
+			pr.Name = k.Name
+			pr.Namespace = "default"
+			pr.Spec.PackageName = "pkg"
+			pr.Spec.RepositoryName = "downstream"
+			pr.Spec.WorkspaceName = "v1"
+			pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecyclePublished
+			pr.Spec.Source = cloneSourceOf("upstream.pkg.v1")
+			return nil
+		})
+	content := mockrepository.NewMockPackageContent(t)
+	content.EXPECT().GetResourceContents(mock.Anything).Return(map[string]string{
+		"Kptfile": currentKptfile,
+	}, nil)
+	cache.EXPECT().GetPackageContent(mock.Anything, key.RepositoryKey{Namespace: "default", Name: "downstream"}, "pkg", "v1").Return(content, nil)
+}
+
 type sourceStepCase struct {
 	spec      porchv1alpha2.PackageRevisionSpec
 	reconcile func(*PackageRevisionReconciler, context.Context, *porchv1alpha2.PackageRevision) (*ctrl.Result, error)
+	// pendingSince, when set, starts the step inside a transient-retry streak that began then.
+	pendingSince time.Time
 }
 
 func sourceStepCases() map[string]sourceStepCase {
@@ -102,6 +136,12 @@ func runSourceStep(t *testing.T, cache repository.PackageContentAccess, tc sourc
 	}
 	pr.Spec.WorkspaceName = "ws-1"
 	pr.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecycleDraft
+	if !tc.pendingSince.IsZero() {
+		pr.Status.Conditions = []metav1.Condition{{
+			Type: porchv1alpha2.ConditionReady, Status: metav1.ConditionFalse,
+			Reason: transientRetryReasonInternal, LastTransitionTime: metav1.NewTime(tc.pendingSince),
+		}}
+	}
 
 	mockClient := mockclient.NewMockClient(t)
 	if tc.reconcile == nil {
@@ -406,8 +446,8 @@ func TestFinalizeDraftMarkerNotConfirmed(t *testing.T) {
 
 			last := h.readyPatches[len(h.readyPatches)-1]
 			assert.Equal(t, tc.wantReason, readyOf(last).Reason)
-			assert.Empty(t, h.renderPatches, "render is not marked until the marker is confirmed")
 			if tc.wantRequeue {
+				assert.Empty(t, h.renderPatches, "render is not marked until the marker is confirmed")
 				require.NoError(t, err)
 				assert.Equal(t, &ctrl.Result{RequeueAfter: reconciledRetryInterval}, result)
 				assert.Equal(t, "init", last.CreationSource, "the retry keeps re-asserting the marker")
@@ -415,7 +455,97 @@ func TestFinalizeDraftMarkerNotConfirmed(t *testing.T) {
 			} else {
 				assert.Nil(t, result)
 				assert.ErrorContains(t, err, tc.wantErrorMsg)
+				// A terminal failure marks Rendered=False, written by the render field manager.
+				require.Len(t, h.renderPatches, 1)
+				require.Len(t, h.renderPatches[0].Conditions, 1)
+				rendered := h.renderPatches[0].Conditions[0]
+				assert.Equal(t, porchv1alpha2.ConditionRendered, rendered.Type)
+				assert.Equal(t, metav1.ConditionFalse, rendered.Status)
+				assert.Equal(t, porchv1alpha2.ReasonFailed, rendered.Reason)
 			}
 		})
 	}
+}
+
+// TestDraftCallsRequeueWhileCacheMissesRepository covers kptdev/porch#1386: a
+// draft call in a source step whose repository is missing from the cache must
+// requeue in the transient-retry state, as the cache lookups do, not fail. The
+// attempt still counts as an error in the operation metric.
+func TestDraftCallsRequeueWhileCacheMissesRepository(t *testing.T) {
+	missing := fmt.Errorf("%w: default/my-repo", repository.ErrRepositoryNotFound)
+	initSource := sourceStepCase{spec: porchv1alpha2.PackageRevisionSpec{
+		Source: &porchv1alpha2.PackageSource{Init: &porchv1alpha2.PackageInitSpec{}}}}
+
+	for name, tc := range map[string]struct {
+		step      sourceStepCase
+		operation string
+		expect    func(*testing.T, *mockrepository.MockPackageContentAccess)
+	}{
+		"create new draft": {
+			step:      initSource,
+			operation: "InitPackageRevision",
+			expect: func(_ *testing.T, cache *mockrepository.MockPackageContentAccess) {
+				cache.EXPECT().CreateNewDraft(mock.Anything, mock.Anything, "my-pkg", "ws-1", "Draft").Return(nil, missing)
+			},
+		},
+		"close draft": {
+			step:      initSource,
+			operation: "InitPackageRevision",
+			expect: func(_ *testing.T, cache *mockrepository.MockPackageContentAccess) {
+				draft := &fakeDraftSlim{}
+				cache.EXPECT().CreateNewDraft(mock.Anything, mock.Anything, "my-pkg", "ws-1", "Draft").Return(draft, nil)
+				cache.EXPECT().CloseDraft(mock.Anything, mock.Anything, draft, 0).Return(missing)
+			},
+		},
+		"create draft from existing": {
+			step:      sourceStepCases()["subpackage clone"],
+			operation: "Subpackage ClonePackageRevision",
+			expect: func(t *testing.T, cache *mockrepository.MockPackageContentAccess) {
+				content := mockrepository.NewMockPackageContent(t)
+				content.EXPECT().GetResourceContents(mock.Anything).Return(map[string]string{
+					"Kptfile": "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: my-pkg\n",
+				}, nil)
+				content.EXPECT().GetLock(mock.Anything).Return(kptfilev1.Upstream{}, kptfilev1.Locator{}, nil)
+				cache.EXPECT().GetPackageContent(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(content, nil)
+				cache.EXPECT().CreateDraftFromExisting(mock.Anything, mock.Anything, "my-pkg", "ws-1").Return(nil, missing)
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			reader := setupMetricsReader(t)
+			cache := mockrepository.NewMockPackageContentAccess(t)
+			tc.expect(t, cache)
+
+			ready, result := runSourceStep(t, cache, tc.step)
+
+			assert.Contains(t, ready.Message, "not found")
+			assert.Equal(t, transientRetryReasonInternal, ready.Reason, "a draft call on a repository missing from the cache must stay in transient retry")
+			require.NotNil(t, result)
+			assert.Equal(t, reconciledRetryInterval, result.RequeueAfter)
+			assert.Equal(t, map[string]uint64{"error": 1}, recordedOutcomes(t, reader, tc.operation))
+		})
+	}
+}
+
+// TestDraftCallFailsPastDeadlineWhileCacheMissesRepository checks that a repository
+// still missing from the cache once TransientErrorRetryDeadline has passed fails the
+// source step instead of requeuing forever.
+func TestDraftCallFailsPastDeadlineWhileCacheMissesRepository(t *testing.T) {
+	reader := setupMetricsReader(t)
+	cache := mockrepository.NewMockPackageContentAccess(t)
+	draft := &fakeDraftSlim{}
+	cache.EXPECT().CreateNewDraft(mock.Anything, mock.Anything, "my-pkg", "ws-1", "Draft").Return(draft, nil)
+	cache.EXPECT().CloseDraft(mock.Anything, mock.Anything, draft, 0).
+		Return(fmt.Errorf("%w: default/my-repo", repository.ErrRepositoryNotFound))
+
+	ready, result := runSourceStep(t, cache, sourceStepCase{
+		spec: porchv1alpha2.PackageRevisionSpec{
+			Source: &porchv1alpha2.PackageSource{Init: &porchv1alpha2.PackageInitSpec{}}},
+		pendingSince: time.Now().Add(-2 * defaultTransientErrorRetryDeadline.Duration),
+	})
+
+	assert.Equal(t, porchv1alpha2.ReasonFailed, ready.Reason)
+	assert.Contains(t, ready.Message, "not found")
+	assert.Nil(t, result)
+	assert.Equal(t, map[string]uint64{"error": 1}, recordedOutcomes(t, reader, "InitPackageRevision"))
 }

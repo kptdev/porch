@@ -16,9 +16,6 @@ package packagerevision
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"maps"
 
 	kptfilev1 "github.com/kptdev/kpt/api/kptfile/v1"
@@ -60,17 +57,26 @@ func (r *PackageRevisionReconciler) reconcilePackageMetadata(ctx context.Context
 	}
 
 	// Apply metadata changes and sync to draft. Returns false if Kptfile already matches spec.
-	result, err := r.applyAndWriteMetadata(ctx, repoKey, pr, resources, kf)
+	written, err := r.applyAndWriteMetadata(ctx, repoKey, pr, resources, kf)
 	if err != nil {
 		return nil, nil
 	}
-	r.recordSyncedPackageMetadata(ctx, pr, pr.Spec.PackageMetadata)
 
-	if result {
-		return r.triggerRenderIfNeeded(ctx, pr)
+	// The render-request patch below refreshes pr from the server, which can carry a newer edit.
+	synced := pr.Spec.PackageMetadata.DeepCopy()
+
+	// Request the render before recording the hash. The webhook blocks leaving Draft while either
+	// the hash is unrecorded or a render is pending, so the order leaves no window to propose a
+	// package whose render can then never run.
+	var result *ctrl.Result
+	if written {
+		result, _ = r.triggerRenderIfNeeded(ctx, pr)
 	}
-
-	return nil, nil
+	// Status-only changes don't trigger a reconcile, and the webhook needs this hash to allow a propose.
+	if !r.recordSyncedPackageMetadata(ctx, pr, synced) && result == nil {
+		return &ctrl.Result{RequeueAfter: reconciledRetryInterval}, nil
+	}
+	return result, nil
 }
 
 // packageMetadataSyncDue reports whether pr holds a spec.packageMetadata edit that should be
@@ -102,33 +108,16 @@ func packageMetadataSyncDue(ctx context.Context, pr *porchv1alpha2.PackageRevisi
 // packageMetadataEdited reports whether spec.packageMetadata changed since it was last synced
 // with the Kptfile.
 func packageMetadataEdited(pr *porchv1alpha2.PackageRevision) bool {
-	return packageMetadataHash(pr.Spec.PackageMetadata) != pr.Status.SyncedPackageMetadataHash
+	return porchv1alpha2.PackageMetadataHash(pr.Spec.PackageMetadata) != pr.Status.SyncedPackageMetadataHash
 }
 
-// packageMetadataHash returns a stable hash of pm, or "" for nil. A nil map (unmanaged) and an
-// empty map (clear) hash differently, matching applyMetadataMap.
-func packageMetadataHash(pm *porchv1alpha2.PackageMetadata) string {
-	if pm == nil {
-		return ""
-	}
-	// No omitempty, so nil marshals as null and empty as {}. Map keys are sorted.
-	b, err := json.Marshal(struct {
-		Labels      map[string]string `json:"labels"`
-		Annotations map[string]string `json:"annotations"`
-	}{pm.Labels, pm.Annotations})
-	if err != nil {
-		return ""
-	}
-	sum := sha256.Sum256(b)
-	return "sha256:" + hex.EncodeToString(sum[:])
-}
-
-// recordSyncedPackageMetadata records pm as synced with the Kptfile. Best-effort and not
-// atomic with the spec copy, so a failure leaves the next reconcile treating spec as an edit.
-func (r *PackageRevisionReconciler) recordSyncedPackageMetadata(ctx context.Context, pr *porchv1alpha2.PackageRevision, pm *porchv1alpha2.PackageMetadata) {
-	hash := packageMetadataHash(pm)
+// recordSyncedPackageMetadata records pm as synced with the Kptfile and reports whether the
+// recorded hash is now current. Not atomic with the spec copy, so a failure leaves the next
+// reconcile treating spec as an edit.
+func (r *PackageRevisionReconciler) recordSyncedPackageMetadata(ctx context.Context, pr *porchv1alpha2.PackageRevision, pm *porchv1alpha2.PackageMetadata) bool {
+	hash := porchv1alpha2.PackageMetadataHash(pm)
 	if hash == "" || hash == pr.Status.SyncedPackageMetadataHash {
-		return
+		return true
 	}
 	obj := &porchv1alpha2.PackageRevision{
 		TypeMeta:   metav1.TypeMeta{Kind: "PackageRevision", APIVersion: porchv1alpha2.SchemeGroupVersion.Identifier()},
@@ -137,9 +126,10 @@ func (r *PackageRevisionReconciler) recordSyncedPackageMetadata(ctx context.Cont
 	}
 	if err := r.Status().Patch(ctx, obj, client.Apply, client.FieldOwner(fieldManagerPRControllerMetadataSync), client.ForceOwnership); err != nil {
 		log.FromContext(ctx).Error(err, "failed to record synced packageMetadata")
-		return
+		return false
 	}
 	pr.Status.SyncedPackageMetadataHash = hash
+	return true
 }
 
 // readAndParseKptfile reads all package resources and parses the Kptfile.

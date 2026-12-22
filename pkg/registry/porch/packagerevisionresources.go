@@ -448,8 +448,8 @@ func (r *packageRevisionResources) updateV1Alpha2(ctx context.Context, namespace
 		return nil, false, apierrors.NewInternalError(fmt.Errorf("PRRStore not initialized for v1alpha2 repository"))
 	}
 
-	// Published packages are immutable: reject resource pushes to a PackageRevision
-	// that is Published or DeletionProposed. Draft/Proposed are the only mutable states.
+	// Only Drafts accept resource pushes, as in v1alpha1. Render and the Kptfile-to-CR mirror are
+	// Draft-only, so a push to a Proposed package would never render and would block publishing.
 	var pr porchv1alpha2.PackageRevision
 	if err := r.coreClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &pr); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -457,10 +457,10 @@ func (r *packageRevisionResources) updateV1Alpha2(ctx context.Context, namespace
 		}
 		return nil, false, apierrors.NewInternalError(fmt.Errorf("get PackageRevision %s: %w", name, err))
 	}
-	if porchv1alpha2.LifecycleIsPublished(pr.Spec.Lifecycle) {
+	if pr.Spec.Lifecycle != porchv1alpha2.PackageRevisionLifecycleDraft {
 		return nil, false, apierrors.NewForbidden(
 			porchapi.PackageRevisionResourcesGVR.GroupResource(), name,
-			fmt.Errorf("cannot update resources on a %s PackageRevision; only Draft or Proposed packages are mutable", pr.Spec.Lifecycle))
+			fmt.Errorf("cannot update resources on a %s PackageRevision; package must be Draft", pr.Spec.Lifecycle))
 	}
 
 	// Get old resources from PRRStore (source of truth for v1alpha2)

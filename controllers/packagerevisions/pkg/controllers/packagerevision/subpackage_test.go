@@ -17,6 +17,7 @@ package packagerevision
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -1539,16 +1540,17 @@ func TestReconcileSubpackageUpgradeOnProposedParent(t *testing.T) {
 
 			cache := mockrepository.NewMockPackageContentAccess(t)
 			addedIn := map[string]string{"v1": "old", "v2": "new"}
-			published := func(ws string) *mockrepository.MockPackageContent {
-				expectGetPR(mc, "upstream.pkg."+ws, "upstream", ws, porchv1alpha2.PackageRevisionLifecyclePublished)
+			published := func(revision int) *mockrepository.MockPackageContent {
+				ws := fmt.Sprintf("v%d", revision)
+				expectGetPR(mc, upstreamPR("upstream", "pkg", revision))
 				return expectContent(t, cache, "upstream", ws, map[string]string{
 					"Kptfile":             upstreamKptfile,
 					addedIn[ws] + ".yaml": configMap(addedIn[ws]),
 				})
 			}
-			expectNewUpstreamLock(published("v2"))
+			expectNewUpstreamLock(published(2))
 			if tc.lastUpgradedTo == "v1" {
-				published("v1")
+				published(1)
 			}
 
 			parent := mockrepository.NewMockPackageContent(t)

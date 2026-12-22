@@ -460,6 +460,12 @@ func withUpgradeStrategy(newUpstream, currentPkg string, strategy porchv1alpha2.
 	}
 }
 
+func withUpgradeSpec(upgrade porchv1alpha2.PackageUpgradeSpec) prOption {
+	return func(pr *porchv1alpha2.PackageRevision) {
+		pr.Spec.Source = &porchv1alpha2.PackageSource{Upgrade: &upgrade}
+	}
+}
+
 // --- Wait helpers ---
 
 func waitForReady(ctx context.Context, pr *porchv1alpha2.PackageRevision) {
@@ -487,6 +493,17 @@ func waitForReadyFalse(ctx context.Context, pr *porchv1alpha2.PackageRevision) {
 		g.Expect(pr.Status.Conditions).To(ContainElement(SatisfyAll(
 			HaveField("Type", Equal(porchv1alpha2.ConditionReady)),
 			HaveField("Status", Equal(metav1.ConditionFalse)),
+		)))
+	}).WithTimeout(defaultTimeout).WithPolling(defaultInterval).Should(Succeed())
+}
+
+func waitForReadyFalseWithMessageContaining(ctx context.Context, pr *porchv1alpha2.PackageRevision, messageSubstring string) {
+	Eventually(func(g Gomega) {
+		g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pr), pr)).To(Succeed())
+		g.Expect(pr.Status.Conditions).To(ContainElement(SatisfyAll(
+			HaveField("Type", Equal(porchv1alpha2.ConditionReady)),
+			HaveField("Status", Equal(metav1.ConditionFalse)),
+			HaveField("Message", ContainSubstring(messageSubstring)),
 		)))
 	}).WithTimeout(defaultTimeout).WithPolling(defaultInterval).Should(Succeed())
 }

@@ -73,7 +73,7 @@ The diagram below shows the typical flow of a package revision through its lifec
 3. **Review** → Team reviews the changes
 4. **Published** → Changes are approved and committed
 
-This is the default path. Draft → Published (skipping Proposed) is off unless `--allow-direct-publication-from-draft` is enabled on porch-server and `--packagerevisions.allow-direct-publication-from-draft` on porch-controllers.
+This is the default path. Draft → Published (skipping Proposed) is off unless `--allow-direct-publication-from-draft` is enabled on both porch-server and porch-controllers.
 
 **Rejection workflow:**
 - If changes are rejected during review, the package revision returns to Draft stage
@@ -94,7 +94,7 @@ Valid state transitions:
 - Published → DeletionProposed
 - DeletionProposed → Deleted (on approval)
 - DeletionProposed → Published (on rejection)
-- Draft → Published, only when `--allow-direct-publication-from-draft` is enabled on **porch-server** and `--packagerevisions.allow-direct-publication-from-draft` is enabled on **porch-controllers** (both default to `false`; both must match)
+- Draft → Published, only when `--allow-direct-publication-from-draft` is enabled on both **porch-server** and **porch-controllers** (both default to `false`; both must match)
 
 Invalid transitions:
 - Draft → Published when those flags are off (the default; propose first)
@@ -103,7 +103,7 @@ Invalid transitions:
 ## Key Points
 
 - Lifecycle stages control when a package revision can be modified or deployed
-- Proposed and DeletionProposed are approval gates; Proposed can be skipped only when both allow-direct-publication-from-draft flags are true
+- Proposed and DeletionProposed are approval gates; Proposed can be skipped only when `--allow-direct-publication-from-draft` is true on both porch-server and porch-controllers
 - Only Draft package revisions can be modified
 - Published package revisions are immutable and deployment-ready
 - The default workflow helps ensure changes are reviewed and approved before being finalized

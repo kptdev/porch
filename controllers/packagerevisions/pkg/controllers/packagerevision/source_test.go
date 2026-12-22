@@ -719,20 +719,6 @@ upstreamLock:
 
 const upstreamKptfile = "apiVersion: kpt.dev/v1\nkind: Kptfile\nmetadata:\n  name: pkg\n"
 
-func expectGetPR(mc *mockclient.MockClient, name, repo, workspace string, lifecycle porchv1alpha2.PackageRevisionLifecycle) {
-	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: name}, &porchv1alpha2.PackageRevision{}).
-		RunAndReturn(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
-			pr := obj.(*porchv1alpha2.PackageRevision)
-			pr.Name = name
-			pr.Namespace = "default"
-			pr.Spec.PackageName = "pkg"
-			pr.Spec.RepositoryName = repo
-			pr.Spec.WorkspaceName = workspace
-			pr.Spec.Lifecycle = lifecycle
-			return nil
-		})
-}
-
 func expectContent(t *testing.T, cache *mockrepository.MockPackageContentAccess, repo, workspace string, resources map[string]string) *mockrepository.MockPackageContent {
 	content := mockrepository.NewMockPackageContent(t)
 	content.EXPECT().GetResourceContents(mock.Anything).Return(resources, nil)
@@ -767,9 +753,9 @@ func upgradeToV2() *porchv1alpha2.PackageRevision {
 
 func TestApplySourceUpgrade(t *testing.T) {
 	mc := mockclient.NewMockClient(t)
-	expectGetPR(mc, "downstream.pkg.v1", "downstream", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
-	expectGetPR(mc, "upstream.pkg.v1", "upstream", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
-	expectGetPR(mc, "upstream.pkg.v2", "upstream", "v2", porchv1alpha2.PackageRevisionLifecyclePublished)
+	expectGetPR(mc, downstreamPR("v1", cloneSourceOf("upstream.pkg.v1"), nil))
+	expectGetPR(mc, upstreamPR("upstream", "pkg", 1))
+	expectGetPR(mc, upstreamPR("upstream", "pkg", 2))
 
 	cache := mockrepository.NewMockPackageContentAccess(t)
 	expectContent(t, cache, "downstream", "v1", map[string]string{
@@ -802,7 +788,7 @@ func TestApplySourceUpgrade(t *testing.T) {
 	assert.Contains(t, resources["Kptfile"], "name: upstream.pkg.v2")
 }
 
-func TestApplySourceUpgradeOldUpstreamFromGitLocator(t *testing.T) {
+func TestApplySourceUpgradeCurrentUpstreamFromGitLocator(t *testing.T) {
 	selfLock := func(dir, ref, commit string) *porchv1alpha2.Locator {
 		return &porchv1alpha2.Locator{Type: "git", Git: &porchv1alpha2.GitLock{
 			Repo: "https://example.com/upstream", Directory: dir, Ref: ref, Commit: commit}}
@@ -840,8 +826,8 @@ func TestApplySourceUpgradeOldUpstreamFromGitLocator(t *testing.T) {
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			mc := mockclient.NewMockClient(t)
-			expectGetPR(mc, "downstream.pkg.v1", "downstream", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
-			expectGetPR(mc, "upstream.pkg.v2", "upstream", "v2", porchv1alpha2.PackageRevisionLifecyclePublished)
+			expectGetPR(mc, downstreamPR("v1", cloneSourceOf("upstream.pkg.v1"), nil))
+			expectGetPR(mc, upstreamPR("upstream", "pkg", 2))
 			mc.EXPECT().List(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevisionList"), mock.Anything).
 				Run(func(_ context.Context, list client.ObjectList, _ ...client.ListOption) {
 					list.(*porchv1alpha2.PackageRevisionList).Items = tc.candidates
@@ -870,7 +856,7 @@ func TestApplySourceUpgradeOldUpstreamFromGitLocator(t *testing.T) {
 	}
 }
 
-func TestApplySourceUpgradeOldUpstreamUnresolved(t *testing.T) {
+func TestApplySourceUpgradeCurrentUpstreamUnresolved(t *testing.T) {
 	tests := map[string]struct {
 		kptfile string
 		list    bool
@@ -889,7 +875,7 @@ func TestApplySourceUpgradeOldUpstreamUnresolved(t *testing.T) {
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			mc := mockclient.NewMockClient(t)
-			expectGetPR(mc, "downstream.pkg.v1", "downstream", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
+			expectGetPR(mc, downstreamPR("v1", cloneSourceOf("upstream.pkg.v1"), nil))
 			if tc.list {
 				mc.EXPECT().List(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevisionList"), mock.Anything).Return(nil)
 			}
@@ -904,9 +890,9 @@ func TestApplySourceUpgradeOldUpstreamUnresolved(t *testing.T) {
 	}
 }
 
-func TestApplySourceUpgradeOldUpstreamNotFound(t *testing.T) {
+func TestApplySourceUpgradeCurrentUpstreamNotFound(t *testing.T) {
 	mc := mockclient.NewMockClient(t)
-	expectGetPR(mc, "downstream.pkg.v1", "downstream", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
+	expectGetPR(mc, downstreamPR("v1", cloneSourceOf("upstream.pkg.v1"), nil))
 	mc.EXPECT().Get(mock.Anything, client.ObjectKey{Namespace: "default", Name: "upstream.pkg.v1"}, &porchv1alpha2.PackageRevision{}).
 		Return(assert.AnError)
 	cache := mockrepository.NewMockPackageContentAccess(t)
@@ -920,9 +906,11 @@ func TestApplySourceUpgradeOldUpstreamNotFound(t *testing.T) {
 
 func TestApplySourceUpgradeNewUpstreamNotPublished(t *testing.T) {
 	mc := mockclient.NewMockClient(t)
-	expectGetPR(mc, "downstream.pkg.v1", "downstream", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
-	expectGetPR(mc, "upstream.pkg.v1", "upstream", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
-	expectGetPR(mc, "upstream.pkg.v2", "upstream", "v2", porchv1alpha2.PackageRevisionLifecycleDraft)
+	expectGetPR(mc, downstreamPR("v1", cloneSourceOf("upstream.pkg.v1"), nil))
+	expectGetPR(mc, upstreamPR("upstream", "pkg", 1))
+	draftV2 := upstreamPR("upstream", "pkg", 2)
+	draftV2.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecycleDraft
+	expectGetPR(mc, draftV2)
 	cache := mockrepository.NewMockPackageContentAccess(t)
 	expectContent(t, cache, "downstream", "v1", map[string]string{"Kptfile": currentKptfile})
 
@@ -945,9 +933,9 @@ func TestApplySourceUpgradeCurrentPackageNotFound(t *testing.T) {
 
 func TestApplySourceUpgradeReadResourcesError(t *testing.T) {
 	mc := mockclient.NewMockClient(t)
-	expectGetPR(mc, "downstream.pkg.v1", "downstream", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
-	expectGetPR(mc, "upstream.pkg.v1", "upstream", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
-	expectGetPR(mc, "upstream.pkg.v2", "upstream", "v2", porchv1alpha2.PackageRevisionLifecyclePublished)
+	expectGetPR(mc, downstreamPR("v1", cloneSourceOf("upstream.pkg.v1"), nil))
+	expectGetPR(mc, upstreamPR("upstream", "pkg", 1))
+	expectGetPR(mc, upstreamPR("upstream", "pkg", 2))
 	cache := mockrepository.NewMockPackageContentAccess(t)
 	expectContent(t, cache, "downstream", "v1", map[string]string{"Kptfile": currentKptfile})
 	cache.EXPECT().GetPackageContent(mock.Anything, key.RepositoryKey{Namespace: "default", Name: "upstream"}, "pkg", "v1").
@@ -960,9 +948,9 @@ func TestApplySourceUpgradeReadResourcesError(t *testing.T) {
 
 func TestApplySourceUpgradeGetLockError(t *testing.T) {
 	mc := mockclient.NewMockClient(t)
-	expectGetPR(mc, "downstream.pkg.v1", "downstream", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
-	expectGetPR(mc, "upstream.pkg.v1", "upstream", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
-	expectGetPR(mc, "upstream.pkg.v2", "upstream", "v2", porchv1alpha2.PackageRevisionLifecyclePublished)
+	expectGetPR(mc, downstreamPR("v1", cloneSourceOf("upstream.pkg.v1"), nil))
+	expectGetPR(mc, upstreamPR("upstream", "pkg", 1))
+	expectGetPR(mc, upstreamPR("upstream", "pkg", 2))
 	cache := mockrepository.NewMockPackageContentAccess(t)
 	expectContent(t, cache, "downstream", "v1", map[string]string{"Kptfile": currentKptfile})
 	expectContent(t, cache, "upstream", "v1", map[string]string{"Kptfile": upstreamKptfile})
@@ -978,9 +966,11 @@ func TestUpgradeSubpackageReadsSubpackageKptfile(t *testing.T) {
 	parentKptfile := strings.ReplaceAll(currentKptfile, "upstream.pkg.v1", "parent-upstream.v1")
 
 	mc := mockclient.NewMockClient(t)
-	expectGetPR(mc, "downstream.pkg.v2", "downstream", "v2", porchv1alpha2.PackageRevisionLifecycleDraft)
-	expectGetPR(mc, "upstream.pkg.v1", "upstream", "v1", porchv1alpha2.PackageRevisionLifecyclePublished)
-	expectGetPR(mc, "upstream.pkg.v2", "upstream", "v2", porchv1alpha2.PackageRevisionLifecyclePublished)
+	parent := downstreamPR("v2", nil, nil)
+	parent.Spec.Lifecycle = porchv1alpha2.PackageRevisionLifecycleDraft
+	expectGetPR(mc, parent)
+	expectGetPR(mc, upstreamPR("upstream", "pkg", 1))
+	expectGetPR(mc, upstreamPR("upstream", "pkg", 2))
 
 	cache := mockrepository.NewMockPackageContentAccess(t)
 	expectContent(t, cache, "downstream", "v2", map[string]string{
@@ -1281,15 +1271,24 @@ func TestReconcileInitSourceCreateDraftFails(t *testing.T) {
 		Return(nil, errors.New("repo not found"))
 
 	mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+	// Ready and Rendered are written by different field managers, in separate patches.
+	var applied []metav1.Condition
+	owners := map[string]client.FieldOwner{}
 	mockStatusWriter.EXPECT().Patch(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision"), mock.Anything, mock.Anything, mock.Anything).
-		Run(func(_ context.Context, obj client.Object, _ client.Patch, _ ...client.SubResourcePatchOption) {
+		Run(func(_ context.Context, obj client.Object, _ client.Patch, opts ...client.SubResourcePatchOption) {
 			pr := obj.(*porchv1alpha2.PackageRevision)
-			// Should have both Ready=False and Rendered=False
-			assert.Len(t, pr.Status.Conditions, 2)
+			// Each field manager writes its own condition in a separate patch.
+			assert.Len(t, pr.Status.Conditions, 1)
+
+			var owner client.FieldOwner
+			for _, o := range opts {
+				if fo, ok := o.(client.FieldOwner); ok {
+					owner = fo
+				}
+			}
 			for _, c := range pr.Status.Conditions {
-				assert.Equal(t, metav1.ConditionFalse, c.Status)
-				assert.Equal(t, porchv1alpha2.ReasonFailed, c.Reason)
-				assert.Contains(t, c.Message, "repo not found")
+				applied = append(applied, c)
+				owners[c.Type] = owner
 			}
 		}).Return(nil)
 	mockClient.EXPECT().Status().Return(mockStatusWriter)
@@ -1299,6 +1298,22 @@ func TestReconcileInitSourceCreateDraftFails(t *testing.T) {
 
 	assert.NoError(t, err)
 	assert.Equal(t, ctrl.Result{}, result)
+	// Should have both Ready=False and Rendered=False
+	require.Len(t, applied, 2)
+
+	// Order of applying the conditions is specially important for Rendered and Ready
+	require.Equal(t, porchv1alpha2.ConditionRendered, applied[0].Type, "Condition \"Rendered\" should be applied first")
+	require.Equal(t, porchv1alpha2.ConditionReady, applied[1].Type, "Condition \"Ready\" should be applied second")
+
+	for _, c := range applied {
+		assert.Equal(t, metav1.ConditionFalse, c.Status)
+		assert.Equal(t, porchv1alpha2.ReasonFailed, c.Reason)
+		assert.Contains(t, c.Message, "repo not found")
+	}
+	// Each condition is written only by the field manager that owns it, so a later
+	// apply carrying only Ready cannot strip fields from Rendered.
+	assert.Equal(t, client.FieldOwner(fieldManagerPRController), owners[porchv1alpha2.ConditionReady])
+	assert.Equal(t, client.FieldOwner(fieldManagerPRControllerRender), owners[porchv1alpha2.ConditionRendered])
 }
 
 func TestSourceFailureDoesNotWriteCreationSource(t *testing.T) {

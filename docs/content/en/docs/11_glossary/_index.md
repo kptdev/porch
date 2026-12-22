@@ -63,7 +63,7 @@ Terms related to package revision lifecycle stages and state transitions.
 
 ### Lifecycle
 
-The current stage of a PackageRevision in Porch's orchestration process. Package revisions typically move through stages (Draft → Proposed → Published) with approval gates between them. Direct Draft → Published is off by default (enable `--allow-direct-publication-from-draft` on porch-server and `--packagerevisions.allow-direct-publication-from-draft` on porch-controllers). The lifecycle controls when a package can be modified or deployed.
+The current stage of a PackageRevision in Porch's orchestration process. Package revisions typically move through stages (Draft → Proposed → Published) with approval gates between them. Direct Draft → Published is off by default (enable `--allow-direct-publication-from-draft` on porch-server and `--allow-direct-publication-from-draft` on porch-controllers). The lifecycle controls when a package can be modified or deployed.
 
 *See also*: [Draft](#draft), [Proposed](#proposed), [Published](#published), [DeletionProposed](#deletionproposed)
 

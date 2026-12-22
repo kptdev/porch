@@ -189,9 +189,13 @@ porchctl repo sync <repo> --run-once "2024-12-01T15:00:00Z"
 
 ### Enable Verbose Logging
 ```bash
-# Increase controller log level
-kubectl patch deployment porch-controllers -n porch-system -p '{"spec":{"template":{"spec":{"containers":[{"name":"porch-controllers","args":["--v=2"]}]}}}}'
+# Increase the controller-runtime log verbosity (default 2).
+# This appends one argument and keeps the existing ones; the deployment restarts.
+kubectl patch deployment porch-controllers -n porch-system --type=json \
+  -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--log-verbosity=3"}]'
 ```
+
+`--log-verbosity` controls the controller-runtime logger, which the repository reconciler and the webhooks log through. klog's `-v` does not affect those lines. See [Porch Controllers]({{% relref "/docs/6_configuration_and_deployments/configurations/components/porch-controllers-config" %}}). To undo the change, remove the argument again or set it back to `2`.
 
 ### Monitor Repository Events
 ```bash

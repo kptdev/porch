@@ -130,12 +130,14 @@ kubectl get crds | grep porch
 Manually delete them:
 
 ```bash
-kubectl delete crd packagerevisions.porch.kpt.dev
-kubectl delete crd packagerevisionresources.porch.kpt.dev
 kubectl delete crd repositories.config.porch.kpt.dev
-kubectl delete crd functions.config.porch.kpt.dev
+kubectl delete crd functionconfigs.config.porch.kpt.dev
+kubectl delete crd servicetemplates.config.porch.kpt.dev
+kubectl delete crd packagerevs.config.porch.kpt.dev
 kubectl delete crd packagevariants.config.porch.kpt.dev
 kubectl delete crd packagevariantsets.config.porch.kpt.dev
+# Only present if v1alpha2 PackageRevision support was installed
+kubectl delete crd packagerevisions.porch.kpt.dev
 ```
 
 ## Complete Cluster Cleanup

@@ -42,6 +42,10 @@ The relationship between Porch repositories and Git repositories is one-to-many:
 - **One Git URL can back many Repository resources.** Several Repository resources can
   reference the same URL and branch, provided their directories do not clash under the rules
   above.
+- **URLs are compared exactly, character for character.** `https://host/a/b.git` and
+  `https://host/a-b.git` are different URLs, and so are `http` and `https` spellings of one
+  remote, or one with and without a trailing `.git`. They do not conflict with each other, and
+  they get separate clones and locks.
 
 This matters because Porch locks Git access by URL, not by Repository resource. See the next
 section.
@@ -65,6 +69,27 @@ together, during the same maintenance window.
 
 Rehoming several different old URLs in the same window is fine. Each group of repositories
 sharing one old URL must move together to a single new URL.
+
+## Where the local clone is stored
+
+Each Git URL is cloned into its own directory under `git/` in the cache directory (`--cache-directory` on porch-server, `--repositories.cache-directory` on porch-controllers).
+
+The directory name is built from the exact URL:
+
+- the URL with `/` and `:` replaced by `-`, then
+- `-` and the first 16 hex characters of the SHA-256 of the URL.
+
+For example, `https://github.com/example-org/blueprints.git` is cloned into:
+
+```text
+https---github.com-example-org-blueprints.git-b5e9ee0654e2ce7d
+```
+
+The hash keeps URLs that only look alike (`.../a/b.git` and `.../a-b.git`) in separate directories. Porch removes a directory when the last Repository using that URL is closed.
+
+{{% alert title="Note" color="primary" %}}
+Older Porch versions named the directory without the hash. After an upgrade, Porch does not reuse those directories and clones each repository again on its next sync. The old directories are not removed automatically, so delete them to free the space if the cache directory is on a persistent volume.
+{{% /alert %}}
 
 ## Maintenance window
 
@@ -188,8 +213,18 @@ The porchctl paths below match on these URLs, so each can miss an upstream after
   URL can therefore hide available updates. v1alpha2 discovery matches by name, except for raw
   Git URL clones.
 
-Everything else uses names. Upgrading a main package created by a clone or an upgrade uses
-names only, in both API versions.
+Everything else for a main package uses names.
+
+Porch also compares URLs when it handles a subpackage upgrade request, before merging:
+
+- **v1alpha2:** only for subpackages cloned from a raw Git URL, whose Kptfiles have no `upstream.ref`. Others are matched
+  by name. After a rehome the old upstream may not be found, and `--force` does not help.
+- **v1alpha1:** for all subpackages, including those with `upstream.ref`. The URL in the
+  subpackage Kptfile's `upstream.git` is compared with the current URL of the old upstream's
+  Repository. After a rehome they differ, and the upgrade is rejected with
+  `invalid upstream package reference`.
+
+For v1alpha1, `porchctl rpkg upgrade --force` skips this validation.
 
 ## How Porch resolves packages after a rehome
 

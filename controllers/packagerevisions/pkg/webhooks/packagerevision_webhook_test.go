@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/kptdev/porch/api/porch/v1alpha2"
@@ -35,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	admissionv1 "k8s.io/api/admission/v1"
+	authenticationv1 "k8s.io/api/authentication/v1"
 )
 
 // TestUnmarshalPackageRevisionEdgeCases tests JSON unmarshaling with edge cases.
@@ -273,10 +275,18 @@ func TestValidateLifecycleTransition(t *testing.T) {
 func TestValidateRenderRacePrevention(t *testing.T) {
 	validator := NewPackageRevisionValidator(nil, configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
 
+	renderFailed := []metav1.Condition{{
+		Type:    v1alpha2.ConditionRendered,
+		Status:  metav1.ConditionFalse,
+		Reason:  v1alpha2.ReasonRenderFailed,
+		Message: "function failed",
+	}}
+
 	tests := []struct {
 		name    string
+		from    v1alpha2.PackageRevisionLifecycle
 		pr      *v1alpha2.PackageRevision
-		wantErr bool
+		wantErr string
 	}{
 		{
 			name: "rendering in progress",
@@ -285,7 +295,8 @@ func TestValidateRenderRacePrevention(t *testing.T) {
 					RenderingPrrResourceVersion: "v1",
 				},
 			},
-			wantErr: true,
+			from:    v1alpha2.PackageRevisionLifecycleDraft,
+			wantErr: "render is in progress",
 		},
 		{
 			name: "render complete",
@@ -299,15 +310,63 @@ func TestValidateRenderRacePrevention(t *testing.T) {
 					},
 				},
 			},
-			wantErr: false,
+			from: v1alpha2.PackageRevisionLifecycleDraft,
+		},
+		{
+			name: "last render failed, draft",
+			pr: &v1alpha2.PackageRevision{
+				Status: v1alpha2.PackageRevisionStatus{
+					ObservedPrrResourceVersion: "v1",
+					Conditions:                 renderFailed,
+				},
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{
+						v1alpha2.AnnotationRenderRequest: "v1",
+					},
+				},
+			},
+			from:    v1alpha2.PackageRevisionLifecycleDraft,
+			wantErr: "last render failed: function failed",
+		},
+		{
+			name: "last render failed, proposed",
+			pr: &v1alpha2.PackageRevision{
+				Status: v1alpha2.PackageRevisionStatus{
+					Conditions: renderFailed,
+				},
+			},
+			from:    v1alpha2.PackageRevisionLifecycleProposed,
+			wantErr: "last render failed",
+		},
+		{
+			name: "last render failed, already published",
+			pr: &v1alpha2.PackageRevision{
+				Status: v1alpha2.PackageRevisionStatus{
+					Conditions: renderFailed,
+				},
+			},
+			from: v1alpha2.PackageRevisionLifecycleDeletionProposed,
+		},
+		{
+			name: "render pending",
+			pr: &v1alpha2.PackageRevision{
+				Status: v1alpha2.PackageRevisionStatus{
+					Conditions: []metav1.Condition{{
+						Type:   v1alpha2.ConditionRendered,
+						Status: metav1.ConditionUnknown,
+						Reason: v1alpha2.ReasonPending,
+					}},
+				},
+			},
+			from: v1alpha2.PackageRevisionLifecycleDraft,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validator.validateRenderRacePrevention(tt.pr)
-			if tt.wantErr {
-				assert.Error(t, err)
+			err := validator.validateRenderRacePrevention(tt.from, tt.pr)
+			if tt.wantErr != "" {
+				assert.ErrorContains(t, err, tt.wantErr)
 			} else {
 				assert.NoError(t, err)
 			}
@@ -976,7 +1035,7 @@ func TestValidateCreateInvalidLifecycle(t *testing.T) {
 
 	_, err := validator.ValidateCreate(context.Background(), pr)
 	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "Draft or Proposed")
+	assert.Contains(t, err.Error(), "lifecycle must be Draft on creation")
 }
 
 // TestValidateCreateMissingLifecycle tests ValidateCreate rejects missing lifecycle for user-created packages.
@@ -1105,7 +1164,8 @@ func TestValidateCreateUserCreatedDraft(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-// TestValidateCreateUserCreatedProposed tests ValidateCreate accepts Proposed for user-created packages.
+// TestValidateCreateUserCreatedProposed tests ValidateCreate rejects Proposed for user-created packages,
+// because source, metadata sync and render only run on Drafts.
 func TestValidateCreateUserCreatedProposed(t *testing.T) {
 	scheme := runtime.NewScheme()
 	v1alpha2.AddToScheme(scheme)
@@ -1138,7 +1198,8 @@ func TestValidateCreateUserCreatedProposed(t *testing.T) {
 	}
 
 	_, err := validator.ValidateCreate(context.Background(), pr)
-	assert.NoError(t, err)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "lifecycle must be Draft on creation")
 }
 
 // TestValidateCreateUserCreatedMissingRepository tests ValidateCreate rejects missing repository for user-created packages.
@@ -1183,6 +1244,46 @@ func TestValidateUpdateInvalidTransition(t *testing.T) {
 	_, err := validator.ValidateUpdate(context.Background(), oldPR, newPR)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid transition")
+}
+
+// TestValidateUpdateLastRenderFailed tests ValidateUpdate blocks Draft and Proposed packages
+// whose last render failed, and allows the other transitions.
+func TestValidateUpdateLastRenderFailed(t *testing.T) {
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true})
+
+	tests := []struct {
+		from, to v1alpha2.PackageRevisionLifecycle
+		wantErr  bool
+	}{
+		{v1alpha2.PackageRevisionLifecycleDraft, v1alpha2.PackageRevisionLifecycleProposed, true},
+		{v1alpha2.PackageRevisionLifecycleDraft, v1alpha2.PackageRevisionLifecyclePublished, true},
+		{v1alpha2.PackageRevisionLifecycleProposed, v1alpha2.PackageRevisionLifecyclePublished, true},
+		{v1alpha2.PackageRevisionLifecycleProposed, v1alpha2.PackageRevisionLifecycleDraft, false},
+		{v1alpha2.PackageRevisionLifecycleDeletionProposed, v1alpha2.PackageRevisionLifecyclePublished, false},
+		{v1alpha2.PackageRevisionLifecyclePublished, v1alpha2.PackageRevisionLifecycleDeletionProposed, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(string(tt.from)+" to "+string(tt.to), func(t *testing.T) {
+			status := v1alpha2.PackageRevisionStatus{
+				Conditions: []metav1.Condition{{
+					Type:    v1alpha2.ConditionRendered,
+					Status:  metav1.ConditionFalse,
+					Reason:  v1alpha2.ReasonRenderFailed,
+					Message: "function failed",
+				}},
+			}
+			oldPR := &v1alpha2.PackageRevision{Spec: v1alpha2.PackageRevisionSpec{Lifecycle: tt.from}, Status: status}
+			newPR := &v1alpha2.PackageRevision{Spec: v1alpha2.PackageRevisionSpec{Lifecycle: tt.to}, Status: status}
+
+			_, err := validator.ValidateUpdate(context.Background(), oldPR, newPR)
+			if tt.wantErr {
+				assert.ErrorContains(t, err, "last render failed")
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
 }
 
 // TestValidateUpdateNoLifecycleChange tests ValidateUpdate allows when lifecycle unchanged.
@@ -2153,4 +2254,373 @@ func TestSubpackageOperationChangedForceUpgrade(t *testing.T) {
 	assert.False(t, subpackageOperationChanged(op(false), op(false)))
 	assert.True(t, subpackageOperationChanged(op(false), op(true)))
 	assert.True(t, subpackageOperationChanged(op(true), op(false)))
+}
+
+const (
+	testControllerUser = "system:serviceaccount:porch-system:porch-controllers"
+	testOtherUser      = "kubernetes-admin"
+)
+
+func metadataPR(lc v1alpha2.PackageRevisionLifecycle, meta *v1alpha2.PackageMetadata) *v1alpha2.PackageRevision {
+	return &v1alpha2.PackageRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: "repo.pkg.ws", Namespace: "default"},
+		Spec: v1alpha2.PackageRevisionSpec{
+			RepositoryName:  "repo",
+			PackageName:     "pkg",
+			WorkspaceName:   "ws",
+			Lifecycle:       lc,
+			PackageMetadata: meta,
+		},
+	}
+}
+
+func labelsMeta(kv ...string) *v1alpha2.PackageMetadata {
+	labels := map[string]string{}
+	for i := 0; i+1 < len(kv); i += 2 {
+		labels[kv[i]] = kv[i+1]
+	}
+	return &v1alpha2.PackageMetadata{Labels: labels}
+}
+
+func updateRequest(t *testing.T, username string, oldPR, newPR *v1alpha2.PackageRevision) admission.Request {
+	t.Helper()
+	oldBytes, err := json.Marshal(oldPR)
+	assert.NoError(t, err)
+	newBytes, err := json.Marshal(newPR)
+	assert.NoError(t, err)
+	return admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Update,
+			UserInfo:  authenticationv1.UserInfo{Username: username},
+			OldObject: runtime.RawExtension{Raw: oldBytes},
+			Object:    runtime.RawExtension{Raw: newBytes},
+		},
+	}
+}
+
+// TestPackageMetadataUpdateByLifecycle runs the same spec.packageMetadata edit through
+// the webhook for each lifecycle and for both a user and the controllers.
+func TestPackageMetadataUpdateByLifecycle(t *testing.T) {
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), configtypes.LifecycleOptions{}).
+		WithControllerUsername(testControllerUser)
+
+	tests := []struct {
+		name       string
+		oldLC      v1alpha2.PackageRevisionLifecycle
+		newLC      v1alpha2.PackageRevisionLifecycle
+		oldMeta    *v1alpha2.PackageMetadata
+		newMeta    *v1alpha2.PackageMetadata
+		username   string
+		wantDenied bool
+	}{
+		{
+			name:  "user edits Draft",
+			oldLC: v1alpha2.PackageRevisionLifecycleDraft, newLC: v1alpha2.PackageRevisionLifecycleDraft,
+			oldMeta: nil, newMeta: labelsMeta("a", "1"), username: testOtherUser,
+		},
+		{
+			name:  "user edits Proposed",
+			oldLC: v1alpha2.PackageRevisionLifecycleProposed, newLC: v1alpha2.PackageRevisionLifecycleProposed,
+			oldMeta: nil, newMeta: labelsMeta("a", "1"), username: testOtherUser, wantDenied: true,
+		},
+		{
+			name:  "user edits Published",
+			oldLC: v1alpha2.PackageRevisionLifecyclePublished, newLC: v1alpha2.PackageRevisionLifecyclePublished,
+			oldMeta: labelsMeta("a", "1"), newMeta: labelsMeta("a", "2"), username: testOtherUser, wantDenied: true,
+		},
+		{
+			name:  "user removes all metadata from Published",
+			oldLC: v1alpha2.PackageRevisionLifecyclePublished, newLC: v1alpha2.PackageRevisionLifecyclePublished,
+			oldMeta: labelsMeta("a", "1"), newMeta: nil, username: testOtherUser, wantDenied: true,
+		},
+		{
+			name:  "user edits DeletionProposed",
+			oldLC: v1alpha2.PackageRevisionLifecycleDeletionProposed, newLC: v1alpha2.PackageRevisionLifecycleDeletionProposed,
+			oldMeta: nil, newMeta: labelsMeta("a", "1"), username: testOtherUser, wantDenied: true,
+		},
+		{
+			name:  "user edits while moving Draft to Proposed",
+			oldLC: v1alpha2.PackageRevisionLifecycleDraft, newLC: v1alpha2.PackageRevisionLifecycleProposed,
+			oldMeta: nil, newMeta: labelsMeta("a", "1"), username: testOtherUser, wantDenied: true,
+		},
+		{
+			name:  "user edits while moving Proposed back to Draft",
+			oldLC: v1alpha2.PackageRevisionLifecycleProposed, newLC: v1alpha2.PackageRevisionLifecycleDraft,
+			oldMeta: nil, newMeta: labelsMeta("a", "1"), username: testOtherUser,
+		},
+		{
+			name:  "controllers seed Published",
+			oldLC: v1alpha2.PackageRevisionLifecyclePublished, newLC: v1alpha2.PackageRevisionLifecyclePublished,
+			oldMeta: nil, newMeta: labelsMeta("a", "1"), username: testControllerUser,
+		},
+		{
+			name:  "user without a controller name is not exempt",
+			oldLC: v1alpha2.PackageRevisionLifecyclePublished, newLC: v1alpha2.PackageRevisionLifecyclePublished,
+			oldMeta: nil, newMeta: labelsMeta("a", "1"), username: "", wantDenied: true,
+		},
+		{
+			name:  "no metadata change on Published",
+			oldLC: v1alpha2.PackageRevisionLifecyclePublished, newLC: v1alpha2.PackageRevisionLifecyclePublished,
+			oldMeta: labelsMeta("a", "1"), newMeta: labelsMeta("a", "1"), username: testOtherUser,
+		},
+		{
+			name:  "nil and empty metadata are the same",
+			oldLC: v1alpha2.PackageRevisionLifecyclePublished, newLC: v1alpha2.PackageRevisionLifecyclePublished,
+			oldMeta: nil, newMeta: &v1alpha2.PackageMetadata{}, username: testOtherUser,
+		},
+		{
+			name:  "lifecycle change without metadata change",
+			oldLC: v1alpha2.PackageRevisionLifecyclePublished, newLC: v1alpha2.PackageRevisionLifecycleDeletionProposed,
+			oldMeta: labelsMeta("a", "1"), newMeta: labelsMeta("a", "1"), username: testOtherUser,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oldPR := metadataPR(tt.oldLC, tt.oldMeta)
+			newPR := metadataPR(tt.newLC, tt.newMeta)
+
+			resp := validator.handleUpdate(context.Background(), updateRequest(t, tt.username, oldPR, newPR))
+
+			if tt.wantDenied {
+				assert.False(t, resp.Allowed, "expected the request to be denied")
+				assert.Contains(t, resp.Result.Message, "spec.packageMetadata can only be changed while the package is a Draft")
+			} else {
+				assert.True(t, resp.Allowed, "expected the request to be allowed: %v", resp.Result)
+			}
+		})
+	}
+}
+
+// TestValidateUpdateWithoutUserIsNotExempt checks the public ValidateUpdate, which has no user.
+func TestValidateUpdateWithoutUserIsNotExempt(t *testing.T) {
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), configtypes.LifecycleOptions{}).
+		WithControllerUsername(testControllerUser)
+
+	oldPR := metadataPR(v1alpha2.PackageRevisionLifecyclePublished, nil)
+	newPR := metadataPR(v1alpha2.PackageRevisionLifecyclePublished, labelsMeta("a", "1"))
+
+	_, err := validator.ValidateUpdate(context.Background(), oldPR, newPR)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "package metadata validation failed")
+}
+
+// TestPackageMetadataChanged covers the nil handling of the comparison.
+func TestPackageMetadataChanged(t *testing.T) {
+	assert.False(t, packageMetadataChanged(nil, nil))
+	assert.False(t, packageMetadataChanged(nil, &v1alpha2.PackageMetadata{}))
+	assert.False(t, packageMetadataChanged(&v1alpha2.PackageMetadata{Labels: map[string]string{}}, nil))
+	assert.True(t, packageMetadataChanged(nil, labelsMeta("a", "1")))
+	assert.True(t, packageMetadataChanged(labelsMeta("a", "1"), labelsMeta("a", "2")))
+	assert.True(t, packageMetadataChanged(
+		&v1alpha2.PackageMetadata{Annotations: map[string]string{"x": "1"}}, &v1alpha2.PackageMetadata{}))
+}
+
+// TestValidateCreateNames checks the package and workspace name rules on CREATE,
+// for both user-created (Source set) and repo-discovered (Source nil) revisions.
+func TestValidateCreateNames(t *testing.T) {
+	// newFakeClientBuilder registers the v1alpha2 types and the indexes the webhook queries.
+	builder := newFakeClientBuilder()
+	assert.NoError(t, configapi.AddToScheme(clientgoscheme.Scheme))
+	repo := &configapi.Repository{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "test-repo", Namespace: "default",
+			Annotations: map[string]string{configapi.AnnotationKeyV1Alpha2Migration: configapi.AnnotationValueMigrationEnabled},
+		},
+	}
+	validator := NewPackageRevisionValidator(
+		builder.WithObjects(repo).Build(),
+		configtypes.LifecycleOptions{})
+
+	tests := []struct {
+		name      string
+		pkg       string
+		workspace string
+		wantErr   string // empty means the create is allowed
+	}{
+		{name: "plain names", pkg: "pkg", workspace: "ws1"},
+		{name: "dashes", pkg: "my-pkg", workspace: "my-ws-1"},
+		{name: "nested package path", pkg: "parent/child", workspace: "ws1"},
+		{name: "63 character workspace", pkg: "pkg", workspace: strings.Repeat("a", 63)},
+		{name: "dot in workspace", pkg: "pkg", workspace: "dot.ws", wantErr: "spec.workspaceName"},
+		{name: "version-like workspace", pkg: "pkg", workspace: "v1.2", wantErr: "spec.workspaceName"},
+		{name: "uppercase workspace", pkg: "pkg", workspace: "Bad", wantErr: "spec.workspaceName"},
+		{name: "underscore workspace", pkg: "pkg", workspace: "bad_ws", wantErr: "spec.workspaceName"},
+		{name: "64 character workspace", pkg: "pkg", workspace: strings.Repeat("a", 64), wantErr: "spec.workspaceName"},
+		{name: "leading dash workspace", pkg: "pkg", workspace: "-ws", wantErr: "spec.workspaceName"},
+		{name: "dot in package", pkg: "pk.g", workspace: "ws1", wantErr: "spec.packageName"},
+		{name: "uppercase package", pkg: "Pkg", workspace: "ws1", wantErr: "spec.packageName"},
+		{name: "double slash in package", pkg: "a//b", workspace: "ws1", wantErr: "spec.packageName"},
+		{name: "dot in package path part", pkg: "parent/ch.ild", workspace: "ws1", wantErr: "spec.packageName"},
+	}
+
+	sources := map[string]*v1alpha2.PackageSource{
+		"user-created":    {Init: &v1alpha2.PackageInitSpec{}},
+		"repo-discovered": nil,
+	}
+
+	for kind, source := range sources {
+		for _, tt := range tests {
+			t.Run(kind+"/"+tt.name, func(t *testing.T) {
+				pr := &v1alpha2.PackageRevision{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-repo.x.y", Namespace: "default"},
+					Spec: v1alpha2.PackageRevisionSpec{
+						RepositoryName: "test-repo",
+						PackageName:    tt.pkg,
+						WorkspaceName:  tt.workspace,
+						Lifecycle:      v1alpha2.PackageRevisionLifecycleDraft,
+						Source:         source,
+					},
+				}
+
+				_, err := validator.ValidateCreate(context.Background(), pr)
+
+				if tt.wantErr == "" {
+					assert.NoError(t, err)
+					return
+				}
+				assert.Error(t, err)
+				assert.Contains(t, err.Error(), "name validation failed")
+				assert.Contains(t, err.Error(), tt.wantErr)
+			})
+		}
+	}
+}
+
+// TestValidateCreateNestedPackageNameLength checks that a nested package whose path and basename
+// are each valid, but whose combined length is over 63, is refused on user create (as in v1alpha1)
+// and accepted for repo-discovered revisions (as in the Git layer).
+func TestValidateCreateNestedPackageNameLength(t *testing.T) {
+	builder := newFakeClientBuilder()
+	assert.NoError(t, configapi.AddToScheme(clientgoscheme.Scheme))
+	repo := &configapi.Repository{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "test-repo", Namespace: "default",
+			Annotations: map[string]string{configapi.AnnotationKeyV1Alpha2Migration: configapi.AnnotationValueMigrationEnabled},
+		},
+	}
+	validator := NewPackageRevisionValidator(builder.WithObjects(repo).Build(), configtypes.LifecycleOptions{})
+
+	nested := strings.Repeat("d", 40) + "/" + strings.Repeat("b", 40)
+	tooLongBase := "parent/" + strings.Repeat("b", 64)
+	tests := []struct {
+		name        string
+		pkg         string
+		source      *v1alpha2.PackageSource
+		wantAllowed bool
+	}{
+		{name: "user-created 40/40 nested", pkg: nested, source: &v1alpha2.PackageSource{Init: &v1alpha2.PackageInitSpec{}}},
+		{name: "repo-discovered 40/40 nested", pkg: nested, wantAllowed: true},
+		{name: "repo-discovered basename over 63", pkg: tooLongBase},
+		{name: "repo-discovered path over 63", pkg: strings.Repeat("d", 64) + "/pkg"},
+		{name: "repo-discovered empty basename", pkg: "parent/"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pr := &v1alpha2.PackageRevision{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-repo.x.y", Namespace: "default"},
+				Spec: v1alpha2.PackageRevisionSpec{
+					RepositoryName: "test-repo",
+					PackageName:    tt.pkg,
+					WorkspaceName:  "ws1",
+					Lifecycle:      v1alpha2.PackageRevisionLifecycleDraft,
+					Source:         tt.source,
+				},
+			}
+
+			_, err := validator.ValidateCreate(context.Background(), pr)
+
+			if tt.wantAllowed {
+				assert.NoError(t, err)
+				return
+			}
+			assert.Error(t, err)
+			assert.Contains(t, err.Error(), "spec.packageName")
+		})
+	}
+}
+
+// TestValidateUpdateIgnoresNames checks that a package that already exists with a name
+// that would be refused today can still be updated, so it stays editable and deletable.
+func TestValidateUpdateIgnoresNames(t *testing.T) {
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), configtypes.LifecycleOptions{})
+
+	oldPR := metadataPR(v1alpha2.PackageRevisionLifecycleDraft, nil)
+	oldPR.Spec.WorkspaceName = "dot.ws"
+	newPR := oldPR.DeepCopy()
+	newPR.Spec.Lifecycle = v1alpha2.PackageRevisionLifecycleProposed
+
+	_, err := validator.ValidateUpdate(context.Background(), oldPR, newPR)
+	assert.NoError(t, err)
+}
+
+// TestLeavingDraftRequiresSyncedPackageMetadata covers the check that stops a Draft from being
+// proposed while its spec.packageMetadata edit is not yet in the Kptfile.
+func TestLeavingDraftRequiresSyncedPackageMetadata(t *testing.T) {
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), configtypes.LifecycleOptions{AllowDirectPublicationFromDraft: true}).
+		WithControllerUsername(testControllerUser)
+	meta := labelsMeta("a", "1")
+
+	tests := []struct {
+		name       string
+		oldLC      v1alpha2.PackageRevisionLifecycle
+		newLC      v1alpha2.PackageRevisionLifecycle
+		meta       *v1alpha2.PackageMetadata
+		syncedHash string
+		wantDenied bool
+	}{
+		{name: "synced edit can be proposed", oldLC: v1alpha2.PackageRevisionLifecycleDraft, newLC: v1alpha2.PackageRevisionLifecycleProposed,
+			meta: meta, syncedHash: v1alpha2.PackageMetadataHash(meta)},
+		{name: "unsynced edit cannot be proposed", oldLC: v1alpha2.PackageRevisionLifecycleDraft, newLC: v1alpha2.PackageRevisionLifecycleProposed,
+			meta: meta, syncedHash: v1alpha2.PackageMetadataHash(labelsMeta("a", "0")), wantDenied: true},
+		{name: "never-synced edit cannot be proposed", oldLC: v1alpha2.PackageRevisionLifecycleDraft, newLC: v1alpha2.PackageRevisionLifecycleProposed,
+			meta: meta, wantDenied: true},
+		{name: "unsynced edit cannot be published directly", oldLC: v1alpha2.PackageRevisionLifecycleDraft, newLC: v1alpha2.PackageRevisionLifecyclePublished,
+			meta: meta, wantDenied: true},
+		{name: "no metadata needs no sync", oldLC: v1alpha2.PackageRevisionLifecycleDraft, newLC: v1alpha2.PackageRevisionLifecycleProposed},
+		{name: "only leaving Draft is checked", oldLC: v1alpha2.PackageRevisionLifecycleProposed, newLC: v1alpha2.PackageRevisionLifecyclePublished,
+			meta: meta},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oldPR := metadataPR(tt.oldLC, tt.meta)
+			oldPR.Status.SyncedPackageMetadataHash = tt.syncedHash
+			newPR := metadataPR(tt.newLC, tt.meta)
+			newPR.Status.SyncedPackageMetadataHash = tt.syncedHash
+
+			resp := validator.handleUpdate(context.Background(), updateRequest(t, testOtherUser, oldPR, newPR))
+
+			if tt.wantDenied {
+				assert.False(t, resp.Allowed, "expected the request to be denied")
+				assert.Contains(t, resp.Result.Message, "spec.packageMetadata change is written to the Kptfile")
+			} else {
+				assert.True(t, resp.Allowed, "expected the request to be allowed: %v", resp.Result)
+			}
+		})
+	}
+}
+
+// A typed client (porchctl rpkg propose) drops an empty labels map because of omitempty. The
+// stored object still has it, and that is what was synced, so the propose must be allowed.
+func TestLeavingDraftAllowsTypedUpdateOfSyncedEmptyMap(t *testing.T) {
+	validator := NewPackageRevisionValidator(newFakeClientBuilder().Build(), configtypes.LifecycleOptions{}).
+		WithControllerUsername(testControllerUser)
+
+	stored := metadataPR(v1alpha2.PackageRevisionLifecycleDraft, &v1alpha2.PackageMetadata{})
+	stored.Status.SyncedPackageMetadataHash = v1alpha2.PackageMetadataHash(&v1alpha2.PackageMetadata{Labels: map[string]string{}})
+	typed := metadataPR(v1alpha2.PackageRevisionLifecycleProposed, &v1alpha2.PackageMetadata{Labels: map[string]string{}})
+	typed.Status.SyncedPackageMetadataHash = stored.Status.SyncedPackageMetadataHash
+
+	req := updateRequest(t, testOtherUser, stored, typed)
+	// json.Marshal drops the empty map too, so put it back into the stored object only.
+	oldRaw := strings.Replace(string(req.OldObject.Raw), `"packageMetadata":{}`, `"packageMetadata":{"labels":{}}`, 1)
+	require.Contains(t, oldRaw, `"labels":{}`)
+	req.OldObject.Raw = []byte(oldRaw)
+	require.NotContains(t, string(req.Object.Raw), `"labels"`, "the typed update must not carry the empty map")
+
+	resp := validator.handleUpdate(context.Background(), req)
+
+	assert.True(t, resp.Allowed, "expected the request to be allowed: %v", resp.Result)
 }
