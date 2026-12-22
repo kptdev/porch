@@ -432,7 +432,7 @@ func (r *packageRevisions) checkIfUpstreamIsReferenced(ctx context.Context, apiP
 	downstream, err := r.cad.FindAllUpstreamReferencesInRepositories(ctx, ns, apiPkgRev.Name)
 	if err != nil {
 		klog.Warningf("[API] Failed to check if upstream is referenced for PackageRevision %s: %v", apiPkgRev.Name, err)
-		return apierrors.NewInternalError(fmt.Errorf("failed to check upstream references: %w", err))
+		return WrapIfNotApiError(fmt.Errorf("failed to check upstream references: %w", err))
 	}
 
 	if downstream != "" {
