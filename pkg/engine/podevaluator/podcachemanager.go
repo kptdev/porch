@@ -1,4 +1,4 @@
-// Copyright 2025 The kpt Authors
+// Copyright 2025-2026 The kpt Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -366,6 +367,7 @@ func (pcm *podCacheManager) retrieveFunctionPods(ctx context.Context) error {
 
 // warmupCache starts preloading 1 pod in the background for each FunctionConfig that has a podExecutor.
 //
+// The first prefix without "*" selects the repository, because a glob does not name one.
 // Tags[0] selects the warmup image.
 // "*" or a semver constraint lists registry tags and picks the highest matching release.
 // An empty tag leaves the repository untagged.
@@ -385,12 +387,19 @@ func (pcm *podCacheManager) warmupCache(defaultImagePrefix string) error {
 	for _, entry := range pcm.functionConfigMap.List() {
 		if entry.Spec.PodExecutor != nil && len(entry.Spec.PodExecutor.Tags) > 0 {
 			tag := entry.Spec.PodExecutor.Tags[0]
-			repository := entry.Spec.Image
-			if len(entry.Spec.Prefixes) > 0 && entry.Spec.Prefixes[0] != "" {
-				repository = imageutil.Join(entry.Spec.Prefixes[0], repository)
-			} else {
-				repository = imageutil.Join(defaultImagePrefix, repository)
+			prefix := defaultImagePrefix
+			if len(entry.Spec.Prefixes) > 0 {
+				i := slices.IndexFunc(entry.Spec.Prefixes, func(p string) bool { return !strings.Contains(p, "*") })
+				if i == -1 {
+					klog.V(3).Infof("Skipping warmup for %q: every prefix is a glob", entry.Spec.Image)
+					skipped++
+					continue
+				}
+				if entry.Spec.Prefixes[i] != "" {
+					prefix = entry.Spec.Prefixes[i]
+				}
 			}
+			repository := imageutil.Join(prefix, entry.Spec.Image)
 
 			ctx, cancel := context.WithTimeout(context.Background(), warmupTagResolveTimeout)
 			image, err := resolvePodExecutorWarmupImage(ctx, pcm.podManager.regClientTagResolver(), repository, tag)

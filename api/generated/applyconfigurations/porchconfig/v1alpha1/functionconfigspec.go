@@ -19,7 +19,10 @@ package v1alpha1
 // FunctionConfigSpecApplyConfiguration represents a declarative configuration of the FunctionConfigSpec type for use
 // with apply.
 type FunctionConfigSpecApplyConfiguration struct {
-	Image          *string                                 `json:"image,omitempty"`
+	Image *string `json:"image,omitempty"`
+	// Prefixes is a list of registry prefixes to match. Each entry must match the whole prefix.
+	// An empty string stands for the default image prefix. "*" matches any run of characters
+	// except "/" (e.g. "repo-*.example.com/krm-functions"), and may be used more than once.
 	Prefixes       []string                                `json:"prefixes,omitempty"`
 	PodExecutor    *PodExecutorConfigApplyConfiguration    `json:"podExecutor,omitempty"`
 	BinaryExecutor *BinaryExecutorConfigApplyConfiguration `json:"binaryExecutor,omitempty"`
