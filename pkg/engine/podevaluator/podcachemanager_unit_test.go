@@ -1,4 +1,4 @@
-// Copyright 2025 The kpt Authors
+// Copyright 2025-2026 The kpt Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -427,6 +427,33 @@ func TestWarmupCache(t *testing.T) {
 		require.Contains(t, pcm.functions, image)
 		assert.NotContains(t, pcm.functions, imageutil.Join(defaultPrefix, "apply-setters:v0.2.2"))
 		waitForWarmupClients(t, readyCh, 1)
+	})
+
+	t.Run("uses the first prefix without a glob", func(t *testing.T) {
+		literalPrefix := "example.com/catalog"
+		image := imageutil.Join(literalPrefix, "apply-setters:v0.2.2")
+		store := fnconf.NewFunctionConfigStore(defaultPrefix)
+		store.UpsertFunctionConfig("apply-setters", warmupPodExecutorConfig("apply-setters", []string{"repo-*.example.com/catalog", literalPrefix, ""}, []string{"v0.2.2"}))
+		pcm, readyCh := newWarmupTestPCM(store)
+		storeWarmupImageMetadata(pcm, image)
+
+		err := pcm.warmupCache(defaultPrefix)
+
+		require.NoError(t, err)
+		assert.Len(t, pcm.functions, 1)
+		require.Contains(t, pcm.functions, image)
+		waitForWarmupClients(t, readyCh, 1)
+	})
+
+	t.Run("skips configs whose prefixes are all globs", func(t *testing.T) {
+		store := fnconf.NewFunctionConfigStore(defaultPrefix)
+		store.UpsertFunctionConfig("apply-setters", warmupPodExecutorConfig("apply-setters", []string{"repo-*.example.com/catalog"}, []string{"v0.2.2"}))
+		pcm, _ := newWarmupTestPCM(store)
+
+		err := pcm.warmupCache(defaultPrefix)
+
+		require.NoError(t, err)
+		assert.Empty(t, pcm.functions)
 	})
 
 	t.Run("leaves the repository untagged when the first tag is empty", func(t *testing.T) {

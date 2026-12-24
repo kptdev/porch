@@ -35,7 +35,14 @@ If two FunctionConfig objects claim the same `spec.image` under different names,
 `spec.prefixes` lists registry prefixes that should match.
 An empty string in that list stands for the process default prefix
 (`--default-image-prefix` on porch-server and function-runner, `DEFAULT_IMAGE_PREFIX` on porch-controllers; both default to `ghcr.io/kptdev/krm-functions-catalog`).
+Each entry must match the whole prefix. `*` matches any run of characters except `/`, including none, and can appear more than once:
+`repo-*.my-registry.net/krm-*` covers `repo-releases.my-registry.net/krm-functions`.
+`*` also matches dots and colons, so `registry.example*` matches `registry.example.evil.com`, and `repo-*-cache.net` matches `repo-a.evil-cache.net`.
+To stay within one domain, write that whole domain literally after the last `*` in the host name, as in `repo-*.my-registry.net`.
 A function image is used with a given executor only when its registry prefix matches this list **and** its tag satisfies at least one of that executor's semver constraints.
+There are two exceptions. The Go executor does not check the prefix when the Kptfile function sets the separate `tag` field.
+The pod executor never checks it: `podExecutor` settings, including template overrides such as `serviceAccountName`, are chosen by the image's base name, and some of them also by its tag.
+Do not rely on `spec.prefixes` to limit which registries can use those settings.
 
 Each executor's `tags` list holds [semver constraints](https://github.com/Masterminds/semver#checking-version-constraints) such as `~0.4`, `>= v0.4.0 < v0.5.0`, or an exact `v0.4.1`, and any other valid image tag such as `latest`.
 An empty list matches no versions. The special value `*` matches every version and is allowed only on `podExecutor`.
@@ -62,11 +69,11 @@ They can set `serviceAccountName`, a pod `securityContext`, and resource / env /
 The base templates themselves are documented in [Pod Templates]({{% relref "/docs/6_configuration_and_deployments/configurations/components/porch-server-config/pod-templates" %}}).
 
 If `--warm-up-pod-cache` is true (the default), porch-server pre-creates one pod per FunctionConfig that has a `podExecutor` with at least one tag.
-It uses the first prefix and `spec.image` to build the repository name, then resolves `tags[0]`.
+It uses the first prefix without `*` and `spec.image` to build the repository name, then resolves `tags[0]`.
 `*` or a semver constraint lists registry tags and picks the highest matching release.
 An empty tag leaves the image untagged.
 A semver version, or any other valid image tag such as `latest`, is used as-is.
-Warmup for an entry is skipped when tag resolution fails (for example the registry is unreachable, no tag matches, or the tag is not a valid image tag).
+Warmup for an entry is skipped when every prefix contains `*`, or when tag resolution fails (for example the registry is unreachable, no tag matches, or the tag is not a valid image tag).
 
 ### Binary executor
 

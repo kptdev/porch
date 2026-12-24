@@ -43,7 +43,10 @@ type FunctionConfigList struct {
 // +kubebuilder:validation:XValidation:message="At least one configuration must be specified",rule="has(self.podExecutor) || has(self.binaryExecutor) || has(self.goExecutor)"
 type FunctionConfigSpec struct {
 	// +kubebuilder:validation:MinLength=1
-	Image          string                `json:"image"`
+	Image string `json:"image"`
+	// Prefixes is a list of registry prefixes to match. Each entry must match the whole prefix.
+	// An empty string stands for the default image prefix. "*" matches any run of characters
+	// except "/" (e.g. "repo-*.example.com/krm-functions"), and may be used more than once.
 	Prefixes       []string              `json:"prefixes,omitempty"`
 	PodExecutor    *PodExecutorConfig    `json:"podExecutor,omitempty"`
 	BinaryExecutor *BinaryExecutorConfig `json:"binaryExecutor,omitempty"`

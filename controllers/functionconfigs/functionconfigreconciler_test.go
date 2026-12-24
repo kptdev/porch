@@ -20,6 +20,7 @@ import (
 	"time"
 
 	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
+	imageutil "github.com/kptdev/porch/pkg/util/image"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -814,5 +815,98 @@ func TestWildcardTagMatchesAnyVersion(t *testing.T) {
 		processor, found := store.GetProcessorFromCache("ghcr.io/kptdev/krm-functions-catalog/set-namespace:" + version)
 		assert.True(t, found, "wildcard should match version %s", version)
 		assert.NotNil(t, processor)
+	}
+}
+
+func TestPrefixGlobs(t *testing.T) {
+	const multiStar = "some-repo-*.my-registry-*-cache.net/krm-functions"
+
+	cases := map[string]struct {
+		prefixes []string
+		prefix   string
+		want     bool
+	}{
+		"single star":                         {[]string{"some-repo-*.my-registry.net/krm-functions"}, "some-repo-releases.my-registry.net/krm-functions", true},
+		"multiple stars":                      {[]string{multiStar}, "some-repo-inprogress.my-registry-eu-cache.net/krm-functions", true},
+		"star matches empty string":           {[]string{"some-repo*.my-registry.net/krm-functions"}, "some-repo.my-registry.net/krm-functions", true},
+		"star matches a whole path segment":   {[]string{"my-registry.net/*/krm-functions"}, "my-registry.net/team-a/krm-functions", true},
+		"later entry matches":                 {[]string{"", "some-repo-*.my-registry.net"}, "some-repo-a.my-registry.net", true},
+		"default prefix still matches":        {[]string{"some-repo-*.my-registry.net", ""}, "ghcr.io/kptdev/krm-functions-catalog", true},
+		"only some stars satisfied":           {[]string{multiStar}, "some-repo-inprogress.my-registry-eu.net/krm-functions", false},
+		"star does not cross a slash":         {[]string{"my-registry.net/*"}, "my-registry.net/team-a/krm-functions", false},
+		"double star does not cross a slash":  {[]string{"my-registry.net/**"}, "my-registry.net/team-a/krm-functions", false},
+		"other registry with pattern in path": {[]string{"some-repo-*.my-registry.net/krm-functions"}, "some-repo-x.evil.example/a.my-registry.net/krm-functions", false},
+		"pattern is anchored at the start":    {[]string{"some-repo-*.my-registry.net"}, "evil.example/some-repo-a.my-registry.net", false},
+		"pattern is anchored at the end":      {[]string{"some-repo-*.my-registry.net"}, "some-repo-a.my-registry.net/extra", false},
+		"dot stays literal":                   {[]string{"some-repo-*.my-registry.net"}, "some-repo-a.my-registryXnet", false},
+		"bare star matches a single segment":  {[]string{"*"}, "my-registry", true},
+		"bare star needs a single segment":    {[]string{"*"}, "my-registry.net/krm-functions", false},
+		"no star is an exact match":           {[]string{"my-registry.net/krm"}, "my-registry.net/krm-functions", false},
+		"no star matches itself":              {[]string{"my-registry.net/krm"}, "my-registry.net/krm", true},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			obj := &configapi.FunctionConfig{
+				ObjectMeta: metav1.ObjectMeta{Name: "set-namespace", Namespace: testNamespace},
+				Spec: configapi.FunctionConfigSpec{
+					Image:          "set-namespace",
+					Prefixes:       tc.prefixes,
+					BinaryExecutor: &configapi.BinaryExecutorConfig{Tags: []string{"v0.4.1"}, Path: "set-namespace"},
+					GoExecutor:     &configapi.GoExecutorConfig{Tags: []string{"v0.4.1"}},
+				},
+			}
+			store := NewFunctionConfigStore(defaultImagePrefix)
+			store.UpdateBinaryCache(&obj.Spec)
+			store.UpdateExecCache(obj.Name, obj)
+
+			image := imageutil.Join(tc.prefix, "set-namespace:v0.4.1")
+			_, found := store.GetBinaryFromCache(image)
+			assert.Equal(t, tc.want, found, "binary executor lookup of %s", image)
+			_, found = store.GetProcessorFromCache(image)
+			assert.Equal(t, tc.want, found, "go executor lookup of %s", image)
+		})
+	}
+}
+
+// An image without a prefix is looked up as "" for binaries and as the default prefix for Go
+// processors, so a "*" entry must give the same answer for both.
+func TestGlobPrefixWithUnprefixedImage(t *testing.T) {
+	for defaultPrefix, globs := range map[string]map[string]bool{
+		"ghcr.io/kptdev/krm-functions-catalog": {
+			"*":                               false,
+			"**":                              false,
+			"ghcr.io/*":                       false,
+			"ghcr.io/*/krm-functions-catalog": true,
+			"*/*/*":                           true,
+		},
+		"localhost:5000": {
+			"*":      true,
+			"**":     true,
+			"local*": true,
+			"other*": false,
+		},
+	} {
+		for prefix, want := range globs {
+			t.Run(prefix+" with default "+defaultPrefix, func(t *testing.T) {
+				obj := &configapi.FunctionConfig{
+					ObjectMeta: metav1.ObjectMeta{Name: "set-namespace", Namespace: testNamespace},
+					Spec: configapi.FunctionConfigSpec{
+						Image:          "set-namespace",
+						Prefixes:       []string{prefix},
+						BinaryExecutor: &configapi.BinaryExecutorConfig{Tags: []string{"v0.4.1"}, Path: "set-namespace"},
+						GoExecutor:     &configapi.GoExecutorConfig{Tags: []string{"v0.4.1"}},
+					},
+				}
+				store := NewFunctionConfigStore(defaultPrefix)
+				store.UpdateBinaryCache(&obj.Spec)
+				store.UpdateExecCache(obj.Name, obj)
+
+				_, found := store.GetBinaryFromCache("set-namespace:v0.4.1")
+				assert.Equal(t, want, found, "binary executor lookup")
+				_, found = store.GetProcessorFromCache("set-namespace:v0.4.1")
+				assert.Equal(t, want, found, "go executor lookup")
+			})
+		}
 	}
 }
