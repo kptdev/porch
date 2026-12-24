@@ -40,6 +40,9 @@ Each entry must match the whole prefix. `*` matches any run of characters except
 `*` also matches dots and colons, so `registry.example*` matches `registry.example.evil.com`, and `repo-*-cache.net` matches `repo-a.evil-cache.net`.
 To stay within one domain, write that whole domain literally after the last `*` in the host name, as in `repo-*.my-registry.net`.
 A function image is used with a given executor only when its registry prefix matches this list **and** its tag satisfies at least one of that executor's semver constraints.
+There are two exceptions. The Go executor does not check the prefix when the Kptfile function sets the separate `tag` field.
+The pod executor never checks it: `podExecutor` settings, including template overrides such as `serviceAccountName`, are chosen by the image's base name, and some of them also by its tag.
+Do not rely on `spec.prefixes` to limit which registries can use those settings.
 
 Each executor's `tags` list holds [semver constraints](https://github.com/Masterminds/semver#checking-version-constraints) such as `~0.4`, `>= v0.4.0 < v0.5.0`, or an exact `v0.4.1`, and any other valid image tag such as `latest`.
 An empty list matches no versions. The special value `*` matches every version and is allowed only on `podExecutor`.

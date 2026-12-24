@@ -871,12 +871,23 @@ func TestPrefixGlobs(t *testing.T) {
 
 // An image without a prefix is looked up as "" for binaries and as the default prefix for Go
 // processors, so a "*" entry must give the same answer for both.
-func TestBareStarPrefixWithUnprefixedImage(t *testing.T) {
-	for defaultPrefix, want := range map[string]bool{
-		defaultImagePrefix: false,
-		"localhost:5000":   true,
+func TestGlobPrefixWithUnprefixedImage(t *testing.T) {
+	for defaultPrefix, globs := range map[string]map[string]bool{
+		"ghcr.io/kptdev/krm-functions-catalog": {
+			"*":                               false,
+			"**":                              false,
+			"ghcr.io/*":                       false,
+			"ghcr.io/*/krm-functions-catalog": true,
+			"*/*/*":                           true,
+		},
+		"localhost:5000": {
+			"*":      true,
+			"**":     true,
+			"local*": true,
+			"other*": false,
+		},
 	} {
-		for _, prefix := range []string{"*", "**"} {
+		for prefix, want := range globs {
 			t.Run(prefix+" with default "+defaultPrefix, func(t *testing.T) {
 				obj := &configapi.FunctionConfig{
 					ObjectMeta: metav1.ObjectMeta{Name: "set-namespace", Namespace: testNamespace},

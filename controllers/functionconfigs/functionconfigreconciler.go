@@ -154,12 +154,19 @@ func (s *FunctionConfigStore) generateRegexPattern(prefixes []string) *regexp.Re
 
 // prefixPattern turns a non-empty prefix into a regular expression in which "*" matches anything but "/".
 func (s *FunctionConfigStore) prefixPattern(prefix string) string {
+	pattern := strings.ReplaceAll(regexp.QuoteMeta(prefix), `\*`, "[^/]*")
+	if !strings.Contains(prefix, "*") {
+		return pattern
+	}
 	// Binary lookups see an unprefixed image as "", Go lookups as the default prefix.
-	// "*" matches no default prefix that contains "/", so it must not match "" either.
-	if strings.Trim(prefix, "*") == "" && strings.Contains(s.defaultImagePrefix, "/") {
+	// To give both the same answer, a glob matches "" only if it matches the default prefix.
+	if regexp.MustCompile("^" + pattern + "$").MatchString(s.defaultImagePrefix) {
+		return pattern + "|"
+	}
+	if strings.Trim(prefix, "*") == "" {
 		return "[^/]+"
 	}
-	return strings.ReplaceAll(regexp.QuoteMeta(prefix), `\*`, "[^/]*")
+	return pattern
 }
 
 func (s *FunctionConfigStore) UpdateBinaryCache(spec *configapi.FunctionConfigSpec) {
