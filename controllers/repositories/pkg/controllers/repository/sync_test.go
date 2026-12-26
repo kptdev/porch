@@ -25,9 +25,12 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
 	api "github.com/kptdev/porch/api/porchconfig/v1alpha1"
 	configtypes "github.com/kptdev/porch/config/types"
+	"github.com/kptdev/porch/pkg/repository"
 	mockclient "github.com/kptdev/porch/test/mockery/mocks/external/sigs.k8s.io/controller-runtime/pkg/client"
 	cachetypes "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/cache/types"
 	mockRepo "github.com/kptdev/porch/test/mockery/mocks/porch/pkg/repository"
@@ -607,7 +610,7 @@ func TestSyncRepository(t *testing.T) {
 				Cache: mockCache,
 			}
 
-			_, _, err := r.syncRepository(ctx, repo)
+			_, _, _, err := r.syncRepository(ctx, repo)
 
 			if tt.expectedError != "" {
 				require.Error(t, err)
@@ -1865,6 +1868,288 @@ func TestInitializeSyncLimiter(t *testing.T) {
 
 			assert.Equal(t, tt.expectedCapacity, r.Cfg.MaxConcurrentSyncs)
 			assert.Equal(t, tt.expectedCapacity, cap(r.syncLimiter))
+		})
+	}
+}
+
+// TestSyncRepositoryPkgRevSyncCondition verifies which PackageRevisionsSynced
+// outcome a full sync produces for each repository/controller configuration.
+func TestSyncRepositoryPkgRevSyncCondition(t *testing.T) {
+	ctx := context.Background()
+	allFilter := repository.ListPackageRevisionFilter{}
+
+	tests := []struct {
+		name               string
+		annotated          bool
+		createV1Alpha2     bool
+		dbDiscoveryErr     error
+		crListErr          error
+		discovered         []repository.PackageRevision
+		crItems            []porchv1alpha2.PackageRevision
+		deleteErr          error
+		connectivityErr    error
+		wantKeep           bool
+		wantRemove         bool
+		wantStatus         metav1.ConditionStatus
+		wantReason         string
+		wantMessageContain string
+	}{
+		{
+			name:            "sync fails before CR sync keeps the condition",
+			annotated:       true,
+			createV1Alpha2:  true,
+			connectivityErr: errors.New("unreachable"),
+			wantKeep:        true,
+		},
+		{
+			name:           "repo not annotated removes the condition",
+			createV1Alpha2: true,
+			wantRemove:     true,
+		},
+		{
+			// Rejected by v1alpha2Unavailable before the cache is touched; Ready=False reports it.
+			name:      "annotated but v1alpha2 creation disabled fails the sync and keeps the condition",
+			annotated: true,
+			wantKeep:  true,
+		},
+		{
+			name:               "DB discovery error is SyncFailed",
+			annotated:          true,
+			createV1Alpha2:     true,
+			dbDiscoveryErr:     errors.New("db down"),
+			wantStatus:         metav1.ConditionFalse,
+			wantReason:         api.ReasonSyncFailed,
+			wantMessageContain: "db down",
+		},
+		{
+			name:               "listing existing PackageRevisions fails is SyncFailed",
+			annotated:          true,
+			createV1Alpha2:     true,
+			crListErr:          errors.New("etcd unavailable"),
+			wantStatus:         metav1.ConditionFalse,
+			wantReason:         api.ReasonSyncFailed,
+			wantMessageContain: "etcd unavailable",
+		},
+		{
+			name:           "failed PackageRevision delete is PartialSyncFailure",
+			annotated:      true,
+			createV1Alpha2: true,
+			crItems: []porchv1alpha2.PackageRevision{{
+				ObjectMeta: metav1.ObjectMeta{Name: "stale-pr", Namespace: "test-ns", Labels: map[string]string{RepositoryLabel: "test-repo"}},
+			}},
+			deleteErr:          errors.New("delete denied"),
+			wantStatus:         metav1.ConditionFalse,
+			wantReason:         api.ReasonPartialSyncFailure,
+			wantMessageContain: "1 of 1 PackageRevisions failed to sync: stale-pr: delete denied",
+		},
+		{
+			// Not migrated, so the condition must not report SyncComplete.
+			name:               "package with an invalid workspace name is PartialSyncFailure",
+			annotated:          true,
+			createV1Alpha2:     true,
+			discovered:         []repository.PackageRevision{newFakePkgRev("bad-pkg", "invalid_1", porchv1alpha2.PackageRevisionLifecyclePublished)},
+			wantStatus:         metav1.ConditionFalse,
+			wantReason:         api.ReasonPartialSyncFailure,
+			wantMessageContain: `1 of 1 PackageRevisions failed to sync: my-repo.bad-pkg.invalid_1: invalid workspace name "invalid_1"`,
+		},
+		{
+			name:               "clean CR sync is SyncComplete",
+			annotated:          true,
+			createV1Alpha2:     true,
+			wantStatus:         metav1.ConditionTrue,
+			wantReason:         api.ReasonSyncComplete,
+			wantMessageContain: "0 of 0 PackageRevisions synced",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := createTestRepo("test-repo", "test-ns")
+			// The repository key used for v1alpha1 discovery needs the repository type.
+			repo.Spec.Type = api.RepositoryTypeGit
+			if tt.annotated {
+				repo.Annotations = map[string]string{api.AnnotationKeyV1Alpha2Migration: api.AnnotationValueMigrationEnabled}
+			}
+
+			mockCache := cachetypes.NewMockCache(t)
+			mockClient := mockclient.NewMockClient(t)
+			mockRepository := mockRepo.NewMockRepository(t)
+
+			// An annotated repo with v1alpha2 disabled is rejected before the cache is touched.
+			rejectedEarly := tt.annotated && !tt.createV1Alpha2
+			if !rejectedEarly {
+				mockCache.EXPECT().CheckRepositoryConnectivity(ctx, repo).Return(tt.connectivityErr)
+			}
+			if !rejectedEarly && tt.connectivityErr == nil {
+				mockCache.EXPECT().ValidateRepositoryHistory(ctx, repo).Return(nil)
+				mockCache.EXPECT().OpenRepository(ctx, repo).Return(mockRepository, nil)
+				mockRepository.EXPECT().Refresh(ctx).Return(nil)
+				mockRepository.EXPECT().ListPackageRevisions(ctx, allFilter).Return(tt.discovered, nil)
+				mockRepository.EXPECT().BranchCommitHash(ctx).Return("abc123", nil)
+
+				if tt.annotated {
+					// v1alpha1 revisions (including DB-only drafts) are discovered through the cache.
+					mockCache.EXPECT().ListPackageRevisions(ctx, mock.Anything).Return(nil, tt.dbDiscoveryErr)
+					if tt.dbDiscoveryErr == nil {
+						mockClient.EXPECT().List(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevisionList"), mock.Anything, mock.Anything).
+							Run(func(_ context.Context, list client.ObjectList, _ ...client.ListOption) {
+								list.(*porchv1alpha2.PackageRevisionList).Items = tt.crItems
+							}).Return(tt.crListErr)
+						for range tt.crItems {
+							mockClient.EXPECT().Delete(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision")).Return(tt.deleteErr).Once()
+						}
+					}
+				}
+			}
+
+			r := &RepositoryReconciler{Client: mockClient, Cache: mockCache, Cfg: configtypes.RepositoryController{
+				CreateV1Alpha2Rpkg: tt.createV1Alpha2,
+				CacheType:          "DB",
+			}}
+			_, _, pkgRevSync, err := r.syncRepository(ctx, repo)
+
+			switch {
+			case tt.wantKeep:
+				require.Error(t, err)
+				assert.Equal(t, pkgRevSyncConditionUpdate{}, pkgRevSync)
+			case tt.wantRemove:
+				require.NoError(t, err)
+				assert.True(t, pkgRevSync.remove)
+				assert.Nil(t, pkgRevSync.condition)
+			default:
+				require.NoError(t, err, "PackageRevision sync problems must not fail the repository sync")
+				require.NotNil(t, pkgRevSync.condition)
+				assert.Equal(t, api.RepositoryPackageRevisionsSynced, pkgRevSync.condition.Type)
+				assert.Equal(t, tt.wantStatus, pkgRevSync.condition.Status)
+				assert.Equal(t, tt.wantReason, pkgRevSync.condition.Reason)
+				assert.Contains(t, pkgRevSync.condition.Message, tt.wantMessageContain)
+			}
+		})
+	}
+}
+
+// pkgRevSyncRetryRepo returns a Ready repository whose last full sync ended
+// sinceSync ago with PackageRevisionsSynced in status/reason since sinceTransition ago.
+func pkgRevSyncRetryRepo(now time.Time, status metav1.ConditionStatus, reason string, sinceTransition, sinceSync time.Duration) *api.Repository {
+	repo := createTestRepo("test-repo", "test-ns")
+	repo.Status = api.RepositoryStatus{
+		ObservedGeneration: repo.Generation,
+		LastFullSyncTime:   &metav1.Time{Time: now.Add(-sinceSync)},
+		Conditions: []metav1.Condition{
+			{
+				Type:               api.RepositoryReady,
+				Status:             metav1.ConditionTrue,
+				Reason:             api.ReasonReady,
+				LastTransitionTime: metav1.NewTime(now.Add(-time.Minute)),
+			},
+			{
+				Type:               api.RepositoryPackageRevisionsSynced,
+				Status:             status,
+				Reason:             reason,
+				LastTransitionTime: metav1.NewTime(now.Add(-sinceTransition)),
+			},
+		},
+	}
+	return repo
+}
+
+func TestDetermineSyncDecisionRetriesAfterPkgRevSyncFailure(t *testing.T) {
+	now := time.Now()
+	tests := []struct {
+		name            string
+		status          metav1.ConditionStatus
+		reason          string
+		sinceTransition time.Duration
+		sinceSync       time.Duration
+		wantFullSync    bool
+	}{
+		{"first partial failure retries after 5m", metav1.ConditionFalse, api.ReasonPartialSyncFailure, 6 * time.Minute, 6 * time.Minute, true},
+		{"first partial failure waits 5m", metav1.ConditionFalse, api.ReasonPartialSyncFailure, 4 * time.Minute, 4 * time.Minute, false},
+		{"first SyncFailed retries after 5m", metav1.ConditionFalse, api.ReasonSyncFailed, 6 * time.Minute, 6 * time.Minute, true},
+		{"delay grows with the failure streak", metav1.ConditionFalse, api.ReasonPartialSyncFailure, 35 * time.Minute, 15 * time.Minute, false},
+		{"grown delay elapses", metav1.ConditionFalse, api.ReasonPartialSyncFailure, 41 * time.Minute, 21 * time.Minute, true},
+		{"delay is capped at 30m", metav1.ConditionFalse, api.ReasonPartialSyncFailure, 3 * time.Hour, 31 * time.Minute, true},
+		{"capped delay not yet elapsed", metav1.ConditionFalse, api.ReasonPartialSyncFailure, 3 * time.Hour, 29 * time.Minute, false},
+		{"clean sync does not retry", metav1.ConditionTrue, api.ReasonSyncComplete, 10 * time.Minute, 10 * time.Minute, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := pkgRevSyncRetryRepo(now, tt.status, tt.reason, tt.sinceTransition, tt.sinceSync)
+			r := &RepositoryReconciler{Cfg: configtypes.RepositoryController{FullSyncFrequency: configtypes.DurationFrom(time.Hour), HealthCheckFrequency: configtypes.DurationFrom(5 * time.Minute)}}
+			r.coldStartRepos.Store(repo.Namespace+"/"+repo.Name, true)
+
+			decision := r.determineSyncDecision(context.Background(), repo)
+
+			if tt.wantFullSync {
+				assert.Equal(t, OperationFullSync, decision.Type)
+				assert.True(t, decision.SyncNecessary)
+			} else {
+				assert.False(t, decision.SyncNecessary)
+				assert.LessOrEqual(t, decision.DelayBeforeNextSync, r.Cfg.HealthCheckFrequency.Duration)
+			}
+		})
+	}
+}
+
+func TestGetRequeueIntervalWakesForPkgRevSyncRetry(t *testing.T) {
+	now := time.Now()
+	repo := pkgRevSyncRetryRepo(now, metav1.ConditionFalse, api.ReasonPartialSyncFailure, 3*time.Minute, 3*time.Minute)
+	r := &RepositoryReconciler{Cfg: configtypes.RepositoryController{FullSyncFrequency: configtypes.DurationFrom(time.Hour), HealthCheckFrequency: configtypes.DurationFrom(10 * time.Minute)}}
+
+	assert.InDelta(t, (2 * time.Minute).Seconds(), r.getRequeueInterval(repo).Seconds(), 2)
+}
+
+func TestHandleSyncSchedulesPkgRevSyncRetry(t *testing.T) {
+	ctx := context.Background()
+	staleCR := porchv1alpha2.PackageRevision{
+		ObjectMeta: metav1.ObjectMeta{Name: "stale-pr", Namespace: "test-ns", Labels: map[string]string{RepositoryLabel: "test-repo"}},
+	}
+
+	tests := []struct {
+		name     string
+		deleteOK bool
+		wantNext time.Duration
+	}{
+		{"failing again backs off by the failure streak", false, 20 * time.Minute},
+		{"clean sync resets to the normal schedule", true, time.Hour},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			now := time.Now()
+			// The previous full syncs have been failing for 20 minutes.
+			repo := pkgRevSyncRetryRepo(now, metav1.ConditionFalse, api.ReasonPartialSyncFailure, 20*time.Minute, 10*time.Minute)
+			repo.Annotations = map[string]string{api.AnnotationKeyV1Alpha2Migration: api.AnnotationValueMigrationEnabled}
+			repo.Spec = api.RepositorySpec{Type: api.RepositoryTypeGit, Git: &api.GitRepository{Repo: "https://example.com/repo.git"}}
+
+			mockCache := cachetypes.NewMockCache(t)
+			mockClient := mockclient.NewMockClient(t)
+			mockRepository := mockRepo.NewMockRepository(t)
+			mockCache.EXPECT().CheckRepositoryConnectivity(ctx, repo).Return(nil)
+			mockCache.EXPECT().ValidateRepositoryHistory(ctx, repo).Return(nil)
+			mockCache.EXPECT().OpenRepository(ctx, repo).Return(mockRepository, nil)
+			mockCache.EXPECT().ListPackageRevisions(ctx, mock.Anything).Return(nil, nil)
+			mockRepository.EXPECT().Refresh(ctx).Return(nil)
+			mockRepository.EXPECT().ListPackageRevisions(ctx, mock.Anything).Return(nil, nil)
+			mockRepository.EXPECT().BranchCommitHash(ctx).Return("abc123", nil)
+			mockClient.EXPECT().List(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevisionList"), mock.Anything, mock.Anything).
+				Run(func(_ context.Context, list client.ObjectList, _ ...client.ListOption) {
+					list.(*porchv1alpha2.PackageRevisionList).Items = []porchv1alpha2.PackageRevision{staleCR}
+				}).Return(nil)
+			var deleteErr error
+			if !tt.deleteOK {
+				deleteErr = errors.New("delete denied")
+			}
+			mockClient.EXPECT().Delete(mock.Anything, mock.AnythingOfType("*v1alpha2.PackageRevision")).Return(deleteErr)
+
+			r := &RepositoryReconciler{Client: mockClient, Cache: mockCache, Cfg: configtypes.RepositoryController{CreateV1Alpha2Rpkg: true, CacheType: "DB", FullSyncFrequency: configtypes.DurationFrom(time.Hour)}}
+			result := (&Sync{reconciler: r}).HandleSync(ctx, repo)
+
+			require.NoError(t, result.Error)
+			require.NotNil(t, result.NextSyncTime)
+			assert.InDelta(t, tt.wantNext.Seconds(), time.Until(*result.NextSyncTime).Seconds(), 2)
+			assert.Equal(t, *result.NextSyncTime, repo.Status.NextFullSyncTime.Time)
 		})
 	}
 }

@@ -877,11 +877,12 @@ func TestSyncRepository_V1Alpha2UnavailableDoesNotTouchTheCache(t *testing.T) {
 	mockCache := cachetypes.NewMockCache(t) // no expectations: any call fails the test
 	r := &RepositoryReconciler{Cache: mockCache, Cfg: configtypes.RepositoryController{CacheType: "DB"}}
 
-	count, hash, err := r.syncRepository(context.Background(), repoWithAnnotation(configapi.AnnotationValueMigrationEnabled))
+	count, hash, pkgRevSync, err := r.syncRepository(context.Background(), repoWithAnnotation(configapi.AnnotationValueMigrationEnabled))
 
 	require.ErrorIs(t, err, errV1Alpha2Unavailable)
 	assert.Zero(t, count)
 	assert.Empty(t, hash)
+	assert.Equal(t, pkgRevSyncConditionUpdate{}, pkgRevSync, "the PackageRevisionsSynced condition is left unchanged")
 }
 
 // The failure is reported as an error status with a long retry, not a tight loop.
