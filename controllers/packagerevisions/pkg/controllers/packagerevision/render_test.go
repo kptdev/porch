@@ -17,6 +17,7 @@ package packagerevision
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -35,6 +36,8 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -1678,6 +1681,110 @@ func TestReconcileRenderPipelineFailureWithPushWriteFails(t *testing.T) {
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "render pipeline failed")
 	assert.Nil(t, result)
+}
+
+// TestReconcileRenderFunctionRunnerErrors checks that only a render that could not reach
+// the function runner is retried, and only until TransientErrorRetryDeadline.
+func TestReconcileRenderFunctionRunnerErrors(t *testing.T) {
+	const retryDelay = 2 * time.Second
+	unavailable := fmt.Errorf("func eval failed: %w", status.Error(codes.Unavailable, "connection refused"))
+	tests := map[string]struct {
+		pipelineErr  error
+		pendingSince time.Time
+		wantRequeue  bool
+	}{
+		"unavailable within the deadline requeues": {
+			pipelineErr: unavailable,
+			wantRequeue: true,
+		},
+		"unavailable past the deadline fails": {
+			pipelineErr:  unavailable,
+			pendingSince: time.Now().Add(-2 * defaultTransientErrorRetryDeadline.Duration),
+		},
+		"function failure with transient-looking text fails": {
+			pipelineErr: status.Error(codes.Internal, "configmap not found: connection refused"),
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			mockContent := mockrepository.NewMockPackageContent(t)
+			mockContent.EXPECT().GetResourceContents(mock.Anything).Return(map[string]string{"Kptfile": "original"}, nil)
+			mockCache := mockrepository.NewMockPackageContentAccess(t)
+			mockCache.EXPECT().GetPackageContent(mock.Anything, testRepoKey, "my-pkg", "ws-1").Return(mockContent, nil)
+
+			pr := renderTestPR("v1", "", "", "", metav1.ConditionUnknown)
+			pr.Annotations[porchv1alpha2.PushOnFnRenderFailureKey] = porchv1alpha2.PushOnFnRenderFailureValue
+			if !tt.pendingSince.IsZero() {
+				pr.Status.Conditions = append(pr.Status.Conditions, metav1.Condition{
+					Type:               porchv1alpha2.ConditionReady,
+					Status:             metav1.ConditionFalse,
+					Reason:             transientRetryReasonInternal,
+					LastTransitionTime: metav1.NewTime(tt.pendingSince),
+				})
+			}
+
+			mockReader := mockclient.NewMockReader(t)
+			mockReader.EXPECT().Get(mock.Anything, client.ObjectKeyFromObject(pr), mock.Anything).
+				Run(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) {
+					pr.DeepCopyInto(obj.(*porchv1alpha2.PackageRevision))
+				}).Return(nil)
+
+			var observed string
+			conditions := map[string]metav1.Condition{}
+			mockStatusWriter := mockclient.NewMockSubResourceWriter(t)
+			mockStatusWriter.EXPECT().Patch(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+				Run(func(_ context.Context, obj client.Object, _ client.Patch, _ ...client.SubResourcePatchOption) {
+					applied := obj.(*porchv1alpha2.PackageRevision).Status
+					for _, c := range applied.Conditions {
+						conditions[c.Type] = c
+						if c.Type == porchv1alpha2.ConditionRendered {
+							observed = applied.ObservedPrrResourceVersion
+						}
+					}
+				}).Return(nil)
+			mockClient := mockclient.NewMockClient(t)
+			mockClient.EXPECT().Status().Return(mockStatusWriter)
+
+			partialWritten := false
+			mockPRRStore := mockprrstore.NewMockPRRStore(t)
+			mockPRRStore.EXPECT().GetResourceVersion(mock.Anything, mock.Anything).Return("", nil)
+			mockPRRStore.EXPECT().WriteResourcesIfUnchanged(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+				Run(func(context.Context, key.PackageRevisionKey, map[string]string, string) {
+					partialWritten = true
+				}).Return("", false, nil).Maybe()
+
+			r := &PackageRevisionReconciler{
+				Client:        mockClient,
+				ContentAccess: mockCache,
+				Renderer:      &mockRenderer{resources: map[string]string{"Kptfile": "partial"}, pipelineErr: tt.pipelineErr},
+				apiReader:     mockReader,
+				PRRStore:      mockPRRStore,
+				Cfg: configtypes.PackageRevisionController{
+					RenderRequeueDelay:          configtypes.DurationFrom(retryDelay),
+					TransientErrorRetryDeadline: defaultTransientErrorRetryDeadline,
+				},
+			}
+
+			result, err := r.reconcileRender(t.Context(), pr, testRepoKey)
+
+			rendered, ready := conditions[porchv1alpha2.ConditionRendered], conditions[porchv1alpha2.ConditionReady]
+			if tt.wantRequeue {
+				require.NoError(t, err)
+				assert.Equal(t, &ctrl.Result{RequeueAfter: retryDelay}, result)
+				assert.Empty(t, observed, "the render request must stay pending")
+				assert.Equal(t, metav1.ConditionUnknown, rendered.Status)
+				assert.Equal(t, transientRetryReasonInternal, ready.Reason)
+				assert.False(t, partialWritten, "a retried render must not write partial output")
+				return
+			}
+			require.ErrorIs(t, err, tt.pipelineErr)
+			assert.Nil(t, result)
+			assert.Equal(t, "v1", observed)
+			assert.Equal(t, metav1.ConditionFalse, rendered.Status)
+			assert.Equal(t, porchv1alpha2.ReasonRenderFailed, ready.Reason)
+			assert.True(t, partialWritten)
+		})
+	}
 }
 
 func TestRenderWithConcurrencyLimitRequeues(t *testing.T) {
