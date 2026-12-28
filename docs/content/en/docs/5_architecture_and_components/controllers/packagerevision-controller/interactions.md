@@ -73,7 +73,7 @@ If neither address is set, only builtin Go functions are available. Container-ba
 
 The controller creates a `kptRenderer` during initialization. During render, it writes package resources to an in-memory filesystem, invokes the renderer (builtin → optional Function Runner with `exec_path` → porch-server pod evaluator), and reads the results back.
 
-Concurrency is bounded by the `max-concurrent-renders` setting. If evaluation fails, the Rendered condition is set to False with the error message. The controller does not retry failed renders automatically; it waits for the next trigger (annotation change or manual requeue).
+Concurrency is bounded by the `max-concurrent-renders` setting. If evaluation fails, the Rendered condition is set to False with the error message. If the function runner or pod evaluator is unreachable, the render is retried for up to `transient-error-retry-deadline` (default 1m). The controller does not retry other failed renders automatically; it waits for the next trigger (annotation change or manual requeue).
 
 ## PackageVariant and PackageVariantSet Controllers
 

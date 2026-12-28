@@ -26,6 +26,8 @@ import (
 	"github.com/kptdev/porch/api/porch/key"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
 	"github.com/kptdev/porch/pkg/repository"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -274,6 +276,13 @@ func (r *PackageRevisionReconciler) executeRender(ctx context.Context, pr *porch
 	}
 
 	if err = result.err; err != nil {
+		// Match the gRPC code, not the text: a function's own failure message can contain anything.
+		if status.Code(err) == codes.Unavailable {
+			if retry := r.requeueUntilDeadline(ctx, pr, err, "render pipeline", "awaiting function runner"); retry != nil {
+				retry.RequeueAfter = r.Cfg.RenderRequeueDelay.Duration
+				return retry, nil
+			}
+		}
 		log.Error(result.err, "render pipeline failed", "fnResults", result.results)
 		if isPushOnRenderFailure(pr) {
 			log.Info("persisting partial resources (push-on-render-failure)")
@@ -308,10 +317,16 @@ func (r *PackageRevisionReconciler) executeRender(ctx context.Context, pr *porch
 // Otherwise, return nil (treat as terminal failure). Prevents infinite retries by
 // escalating persistent transient errors to terminal failures after deadline.
 func (r *PackageRevisionReconciler) requeueOrFailRender(ctx context.Context, pr *porchv1alpha2.PackageRevision, err error, op string) *ctrl.Result {
-	log := log.FromContext(ctx)
 	if !repository.IsTransientError(err) {
 		return nil
 	}
+	return r.requeueUntilDeadline(ctx, pr, err, op, "awaiting content")
+}
+
+// requeueUntilDeadline marks the render pending with message and requeues it, or returns nil
+// once transient errors have persisted past the deadline.
+func (r *PackageRevisionReconciler) requeueUntilDeadline(ctx context.Context, pr *porchv1alpha2.PackageRevision, err error, op, message string) *ctrl.Result {
+	log := log.FromContext(ctx)
 	if pendingExpired(pr, r.Cfg.TransientErrorRetryDeadline) {
 		log.Error(err, "transient error persisted past deadline; failing",
 			"op", op, "deadline", r.Cfg.TransientErrorRetryDeadline)
@@ -319,7 +334,7 @@ func (r *PackageRevisionReconciler) requeueOrFailRender(ctx context.Context, pr 
 	}
 	r.updateStatus(ctx, pr, nil, "", "", transientRetryCondition(pr, err.Error()))
 	_ = r.updateRenderStatus(ctx, pr, pr.Status.RenderingPrrResourceVersion, "",
-		renderedCondition(pr.Generation, metav1.ConditionUnknown, porchv1alpha2.ReasonPending, "awaiting content"))
+		renderedCondition(pr.Generation, metav1.ConditionUnknown, porchv1alpha2.ReasonPending, message))
 	log.V(3).Info("transient error; requeuing", "op", op, "error", err.Error())
 	return &ctrl.Result{RequeueAfter: reconciledRetryInterval}
 }

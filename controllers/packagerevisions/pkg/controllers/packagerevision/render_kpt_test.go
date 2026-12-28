@@ -19,6 +19,7 @@ import (
 	"errors"
 	"io"
 	iofs "io/fs"
+	"net"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -27,8 +28,12 @@ import (
 	kptfilev1 "github.com/kptdev/kpt/api/kptfile/v1"
 	"github.com/kptdev/kpt/api/runneroptions"
 	"github.com/kptdev/kpt/pkg/fn"
+	"github.com/kptdev/porch/controllers/functionconfigs"
+	"github.com/kptdev/porch/pkg/engine"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"sigs.k8s.io/kustomize/kyaml/filesys"
 )
 
@@ -178,6 +183,28 @@ func TestKptRendererPipelineFailure(t *testing.T) {
 			assert.Contains(t, result.resources["cm.yaml"], "cm-original", "the unrendered package is read back")
 		})
 	}
+}
+
+// TestKptRendererUnreachableFunctionRunner checks that the gRPC code of a failed call to
+// the function runner survives kpt's error wrapping; executeRender retries on it.
+func TestKptRendererUnreachableFunctionRunner(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	address := listener.Addr().String()
+	require.NoError(t, listener.Close())
+
+	runtime, err := engine.NewMultiFunctionRuntime(t.Context(), engine.MultiFunctionRuntimeOptions{
+		PodEvaluatorAddress: address,
+		FunctionConfigStore: &functionconfigs.FunctionConfigStore{},
+	})
+	require.NoError(t, err)
+	opts := runneroptions.RunnerOptions{}
+	opts.InitDefaults("")
+
+	result, err := newKptRenderer(runtime, opts).Render(t.Context(), pipelinePackage())
+
+	require.NoError(t, err)
+	assert.Equal(t, codes.Unavailable, status.Code(result.err), "got: %v", result.err)
 }
 
 func TestReadResourcesFromFS(t *testing.T) {
