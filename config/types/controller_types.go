@@ -70,7 +70,7 @@ type RepositoryController struct {
 type PackageRevisionController struct {
 	MaxConcurrentReconciles int      `default:"50" usage:"Maximum number of concurrent PackageRevision reconciles"`
 	MaxConcurrentRenders    int      `default:"20" usage:"Maximum number of concurrent renders (0 = unbounded)"`
-	RenderRequeueDelay      Duration `default:"2s" usage:"Delay before requeuing when render concurrency limit is reached"`
+	RenderRequeueDelay      Duration `default:"2s" usage:"Delay before requeuing when render concurrency limit is reached or the function runner is unreachable"`
 	// TODO: move to global, duplicated in Server and RepositoryController.
 	RepoOperationRetryAttempts int `default:"3" usage:"Number of retry attempts for git operations"`
 	// TransientErrorRetryDeadline bounds how long a transient failure (content cache,

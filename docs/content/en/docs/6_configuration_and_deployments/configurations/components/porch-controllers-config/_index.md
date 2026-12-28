@@ -127,7 +127,7 @@ args:
 |-----------|---------|-------------|
 | `max-concurrent-reconciles` | 50 | Maximum parallel reconciles |
 | `max-concurrent-renders` | 20 | Maximum parallel render operations |
-| `render-requeue-delay` | 2s | Delay before requeue when render concurrency limit is reached |
+| `render-requeue-delay` | 2s | Delay before requeue when render concurrency limit is reached or the function runner is unreachable |
 | `repo-operation-retry-attempts` | 3 | Retry count for git operations on transient failures |
 
 The gRPC message size (`--max-request-body-size`, default `6MiB`, accepts a size with a unit or a number of bytes) and direct publication (`--allow-direct-publication-from-draft`, default `false`) are global flags with no `packagerevisions.` prefix. Direct publication must match porch-server. For kind/dev deploys, set `ALLOW_DIRECT_PUBLICATION_FROM_DRAFT=true`. See [Package Revision Lifecycle]({{% relref "/docs/2_concepts/package-revision-lifecycle" %}}).

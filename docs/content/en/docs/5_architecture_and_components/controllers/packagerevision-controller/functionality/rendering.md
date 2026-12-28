@@ -41,4 +41,4 @@ The `Rendered` condition reflects the current state:
 | False | Rendering failed (error message in `message` field) |
 | Unknown | Rendering is in progress |
 
-The controller does not retry failed renders automatically. Once a render fails, the observed version is recorded so the same content will not re-trigger. A new content push (which updates the render-request annotation) is required to trigger another render attempt.
+If the function runner or pod evaluator is unreachable, the controller retries the render for up to `transient-error-retry-deadline` (default 1m) before marking it failed. It does not retry other failed renders automatically. Once a render fails, the observed version is recorded so the same content will not re-trigger. A new content push (which updates the render-request annotation) is required to trigger another render attempt.
