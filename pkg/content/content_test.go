@@ -50,6 +50,47 @@ func TestGetPackageContent(t *testing.T) {
 	assert.Equal(t, testPkg, content.Key().PkgKey.Package)
 }
 
+func TestGetPackageContent_ReadsFromWhereTheRepositoryKeepsContent(t *testing.T) {
+	fromRevision := map[string]string{"Kptfile": "from revision"}
+	fromStore := map[string]string{"Kptfile": "from store"}
+
+	for name, v1alpha2 := range map[string]bool{"v1alpha1": false, "v1alpha2": true} {
+		t.Run(name, func(t *testing.T) {
+			mockCache := mockcachetypes.NewMockCache(t)
+			mockRepo := mockrepository.NewMockRepository(t)
+			mockPkgRev := mockrepository.NewMockPackageRevision(t)
+			store := mockprrstore.NewMockPRRReader(t)
+			prKey := key.PackageRevisionKey{PkgKey: key.PackageKey{RepoKey: testFullRepoKey, Package: testPkg}, WorkspaceName: testWS}
+
+			mockRepo.EXPECT().ListPackageRevisions(mock.Anything, mock.Anything).
+				Return([]repository.PackageRevision{mockPkgRev}, nil)
+			mockPkgRev.EXPECT().Key().Return(prKey)
+			mockPkgRev.EXPECT().Lifecycle(mock.Anything).Return(porchapi.PackageRevisionLifecyclePublished)
+
+			var repo repository.Repository = mockRepo
+			want := fromRevision
+			if v1alpha2 {
+				repo = &seederRepo{MockRepository: mockRepo}
+				want = fromStore
+				store.EXPECT().GetResources(mock.Anything, prKey).Return(fromStore, nil)
+			} else {
+				store.EXPECT().GetResources(mock.Anything, prKey).Return(map[string]string{}, nil).Maybe()
+				mockPkgRev.EXPECT().GetResources(mock.Anything).Return(&porchapi.PackageRevisionResources{
+					Spec: porchapi.PackageRevisionResourcesSpec{Resources: fromRevision},
+				}, nil).Maybe()
+			}
+			mockCache.EXPECT().GetRepositories().Return([]*configapi.Repository{testRepoSpec})
+			mockCache.EXPECT().GetRepository(testFullRepoKey).Return(repo)
+
+			content, err := NewAccessor(mockCache, store).GetPackageContent(t.Context(), testRepoKey, testPkg, testWS)
+			require.NoError(t, err)
+			got, err := content.GetResourceContents(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, want, got)
+		})
+	}
+}
+
 func TestGetPackageContent_RepoNotFound(t *testing.T) {
 	mockCache := mockcachetypes.NewMockCache(t)
 	mockGetRepoNotFound(mockCache)

@@ -64,9 +64,17 @@ func NewAccessor(cache cachetypes.Cache, prrStore prrstore.PRRReader) repository
 }
 
 func (c *accessor) GetPackageContent(ctx context.Context, repoKey key.RepositoryKey, pkg, workspace string) (repository.PackageContent, error) {
+	repo, err := c.getRepository(repoKey)
+	if err != nil {
+		return nil, err
+	}
 	pkgRev, err := c.findPackageRevision(ctx, repoKey, pkg, workspace)
 	if err != nil {
 		return nil, err
+	}
+	if _, ok := repo.(draftSeeder); !ok {
+		// A v1alpha1 repository keeps its content in the revision, not in the PRRStore.
+		return &packageContentWrapper{inner: pkgRev}, nil
 	}
 	return &packageContentWrapper{inner: pkgRev, prrStore: c.prrStore}, nil
 }
