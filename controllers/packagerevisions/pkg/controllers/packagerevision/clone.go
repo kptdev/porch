@@ -24,6 +24,9 @@ import (
 	porchapi "github.com/kptdev/porch/api/porch"
 	"github.com/kptdev/porch/api/porch/key"
 	porchv1alpha2 "github.com/kptdev/porch/api/porch/v1alpha2"
+	configapi "github.com/kptdev/porch/api/porchconfig/v1alpha1"
+	"github.com/kptdev/porch/pkg/repository"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -44,23 +47,12 @@ func (r *PackageRevisionReconciler) clonePackage(ctx context.Context, pr *porchv
 }
 
 func (r *PackageRevisionReconciler) cloneFromUpstreamRef(ctx context.Context, pr *porchv1alpha2.PackageRevision, ref *porchv1alpha2.PackageRevisionRef) (map[string]string, error) {
-	log := log.FromContext(ctx)
-	var sourcePR porchv1alpha2.PackageRevision
-	if err := r.Get(ctx, client.ObjectKey{Namespace: pr.Namespace, Name: ref.Name}, &sourcePR); err != nil {
-		return nil, fmt.Errorf("failed to get upstream package %q: %w", ref.Name, err)
-	}
-
-	if !porchv1alpha2.LifecycleIsPublished(sourcePR.Spec.Lifecycle) {
-		return nil, fmt.Errorf("upstream package %q must be published", ref.Name)
-	}
-
-	log.V(1).Info("cloning from upstream ref", "upstream", ref.Name)
-
-	repoKey := key.RepositoryKey{Namespace: pr.Namespace, Name: sourcePR.Spec.RepositoryName}
-	content, err := r.ContentAccess.GetPackageContent(ctx, repoKey, sourcePR.Spec.PackageName, sourcePR.Spec.WorkspaceName)
+	content, err := r.getUpstreamContent(ctx, pr.Namespace, ref.Name)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get upstream package content: %w", err)
+		return nil, err
 	}
+
+	log.FromContext(ctx).V(1).Info("cloning from upstream ref", "upstream", ref.Name)
 
 	resources, err := content.GetResourceContents(ctx)
 	if err != nil {
@@ -75,13 +67,66 @@ func (r *PackageRevisionReconciler) cloneFromUpstreamRef(ctx context.Context, pr
 	// Record the upstream PR name so a later upgrade resolves by name, not by the
 	// git URL (which goes stale on rehome). Registered-repo clone only; applies to
 	// both top-level and subpackage clones.
-	upstream.Ref = &kptfilev1.UpstreamRef{Name: sourcePR.Name}
+	upstream.Ref = &kptfilev1.UpstreamRef{Name: ref.Name}
 
 	if err := kptops.UpdateKptfileUpstream(r.getClonePackagename(pr), resources, upstream, lock); err != nil {
 		return nil, fmt.Errorf("failed to update Kptfile upstream: %w", err)
 	}
 
 	return resources, nil
+}
+
+// getUpstreamContent returns the content of the published upstream package revision with the given name.
+func (r *PackageRevisionReconciler) getUpstreamContent(ctx context.Context, namespace, name string) (repository.PackageContent, error) {
+	var sourcePR porchv1alpha2.PackageRevision
+	if err := r.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &sourcePR); err != nil {
+		err = fmt.Errorf("failed to get upstream package %q: %w", name, err)
+		if apierrors.IsNotFound(err) {
+			return r.getV1Alpha1UpstreamContent(ctx, namespace, name, err)
+		}
+		return nil, err
+	}
+
+	if !porchv1alpha2.LifecycleIsPublished(sourcePR.Spec.Lifecycle) {
+		return nil, fmt.Errorf("upstream package %q must be published", name)
+	}
+
+	repoKey := key.RepositoryKey{Namespace: namespace, Name: sourcePR.Spec.RepositoryName}
+	content, err := r.ContentAccess.GetPackageContent(ctx, repoKey, sourcePR.Spec.PackageName, sourcePR.Spec.WorkspaceName)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get upstream package content: %w", err)
+	}
+	return content, nil
+}
+
+// getV1Alpha1UpstreamContent looks an upstream up in the content cache, as packages in v1alpha1
+// repositories have no v1alpha2 PackageRevision. It returns notFoundErr if name does not
+// belong to a v1alpha1 repository.
+func (r *PackageRevisionReconciler) getV1Alpha1UpstreamContent(ctx context.Context, namespace, name string, notFoundErr error) (repository.PackageContent, error) {
+	prKey, err := key.PkgRevK8sName2Key(namespace, name)
+	if err != nil {
+		return nil, notFoundErr
+	}
+
+	var repo configapi.Repository
+	if err := r.Get(ctx, client.ObjectKey{Namespace: namespace, Name: prKey.RKey().Name}, &repo); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, notFoundErr
+		}
+		return nil, fmt.Errorf("failed to get repository of upstream package %q: %w", name, err)
+	}
+	if repo.Annotations[configapi.AnnotationKeyV1Alpha2Migration] == configapi.AnnotationValueMigrationEnabled {
+		return nil, notFoundErr
+	}
+
+	content, err := r.ContentAccess.GetPackageContent(ctx, prKey.RKey(), prKey.PKey().ToPkgPathname(), prKey.WorkspaceName)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get upstream package content: %w", err)
+	}
+	if !porchv1alpha2.LifecycleIsPublished(porchv1alpha2.PackageRevisionLifecycle(content.Lifecycle(ctx))) {
+		return nil, fmt.Errorf("upstream package %q must be published", name)
+	}
+	return content, nil
 }
 
 func (r *PackageRevisionReconciler) cloneFromGit(ctx context.Context, pr *porchv1alpha2.PackageRevision, gitSpec *porchv1alpha2.GitPackage) (map[string]string, error) {

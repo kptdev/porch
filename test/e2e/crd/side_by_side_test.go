@@ -273,9 +273,23 @@ var _ = Describe("SideBySide", Ordered, Label("migration"), func() {
 	})
 
 	Context("Cross-Version Clone", func() {
-		// Issue 35: upstreamRef fails cross-version because the PR controller
-		// looks up a v1alpha2 CRD that doesn't exist for v1alpha1 repos.
-		// The git URL workaround bypasses CRD lookup entirely.
+		It("should clone from a v1alpha1 repo into a v1alpha2 repo via upstreamRef", func() {
+			By("creating and publishing a package in the v1alpha1 repo")
+			v1Pr := createAndPublishV1Alpha1Package(env.Ctx, env.Namespace, v1Repo, "cross-ref-src", "v1")
+
+			By("cloning into the v1alpha2 repo via upstreamRef")
+			pr := newPackageRevision(env.Namespace, v2Repo, "cross-ref-clone", "v1", withCloneFromRef(v1Pr.name))
+			Expect(k8sClient.Create(env.Ctx, pr)).To(Succeed())
+			waitForReady(env.Ctx, pr)
+
+			By("verifying the upstream content was cloned")
+			Expect(pr.Status.CreationSource).To(Equal("clone"))
+			resources := getPRRResources(env.Ctx, env.Namespace, pr.Name)
+			Expect(resources).To(HaveKeyWithValue("Kptfile", And(
+				ContainSubstring("description: cross-ref-src"),
+				ContainSubstring("name: "+v1Pr.name),
+			)))
+		})
 
 		It("should clone from a v1alpha1 repo into a v1alpha2 repo via git URL", func() {
 			By("creating and publishing a package in the v1alpha1 repo")

@@ -40,6 +40,8 @@ spec:
         name: upstream-repo-base-pkg-v1
 ```
 
+The upstream can also be a published package in a v1alpha1 repository in the same namespace. Use its v1alpha1 PackageRevision name, `<repository>.<package path>.<workspace>`, with each `/` in the package path written as `.`.
+
 **From a raw Git URL:**
 
 ```yaml
